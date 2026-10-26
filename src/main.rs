@@ -173,7 +173,7 @@ impl App {
             diff_rows: Vec::new(),
             original_note: None,
             modified_note: None,
-            active_pane: Pane::Commits,
+            active_pane: Pane::Files,
             diff_vertical: 0,
             diff_horizontal: 0,
         };
