@@ -2,6 +2,7 @@ use std::{
     env, fs,
     io::{self, ErrorKind, Stdout},
     path::{Path, PathBuf},
+    sync::LazyLock,
     time::Duration,
 };
 
@@ -21,6 +22,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 use similar::{ChangeTag, TextDiff};
+use syntect::{easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet};
 
 #[derive(Clone, Copy)]
 enum ChangeGroup {
@@ -40,10 +42,21 @@ struct AlignedRow {
     original_number: Option<usize>,
     original_text: String,
     original_changed: bool,
+    original_tokens: Vec<CodeToken>,
     modified_number: Option<usize>,
     modified_text: String,
     modified_changed: bool,
+    modified_tokens: Vec<CodeToken>,
 }
+
+#[derive(Clone)]
+struct CodeToken {
+    text: String,
+    color: Color,
+}
+
+static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
+static THEME_SET: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
 
 struct FileVersions {
     original: Option<Vec<u8>>,
@@ -79,6 +92,7 @@ struct Modal {
     title: String,
     message: String,
     scroll: u16,
+    rendering: bool,
 }
 
 struct App {
@@ -89,6 +103,7 @@ struct App {
     patch_lines: Vec<PatchLine>,
     selected_patch: usize,
     modal: Option<Modal>,
+    comparison_pending: bool,
     diff_rows: Vec<AlignedRow>,
     original_note: Option<String>,
     modified_note: Option<String>,
@@ -154,6 +169,7 @@ impl App {
             patch_lines: Vec::new(),
             selected_patch: 0,
             modal: None,
+            comparison_pending: false,
             diff_rows: Vec::new(),
             original_note: None,
             modified_note: None,
@@ -187,6 +203,17 @@ impl App {
             title,
             message: self.message(),
             scroll: 0,
+            rendering: false,
+        });
+    }
+
+    fn schedule_comparison_render(&mut self) {
+        self.comparison_pending = true;
+        self.modal = Some(Modal {
+            title: "Rendering".to_owned(),
+            message: "Rendering".to_owned(),
+            scroll: 0,
+            rendering: true,
         });
     }
 
@@ -198,7 +225,8 @@ impl App {
         self.selected_file = 0;
         self.diff_vertical = 0;
         self.diff_horizontal = 0;
-        self.refresh_comparison(repo)
+        self.schedule_comparison_render();
+        Ok(())
     }
 
     fn refresh_comparison(&mut self, repo: &Repository) -> Result<()> {
@@ -213,12 +241,23 @@ impl App {
             }];
             self.selected_patch = 0;
             self.diff_vertical = 0;
+            self.comparison_pending = false;
+            if self.modal.as_ref().is_some_and(|modal| modal.rendering) {
+                self.modal = None;
+            }
             return Ok(());
         };
 
         let (original_text, original_note) = content_for_review(original);
         let (modified_text, modified_note) = content_for_review(modified);
         self.diff_rows = align_file_lines(&original_text, &modified_text);
+        if let Some(path) = self
+            .files
+            .get(self.selected_file)
+            .map(|file| file.repo_path.clone())
+        {
+            highlight_aligned_rows(&mut self.diff_rows, &path);
+        }
         self.patch_lines = if original_note
             .as_deref()
             .is_some_and(|note| note.starts_with("[binary file:"))
@@ -245,6 +284,10 @@ impl App {
             .iter()
             .position(|row| row.original_changed || row.modified_changed)
             .map_or(0, |line| line.min(u16::MAX as usize) as u16);
+        self.comparison_pending = false;
+        if self.modal.as_ref().is_some_and(|modal| modal.rendering) {
+            self.modal = None;
+        }
         Ok(())
     }
 
@@ -299,10 +342,10 @@ impl App {
         Ok(())
     }
 
-    fn move_file_selection(&mut self, offset: isize, repo: &Repository) -> Result<()> {
+    fn move_file_selection(&mut self, offset: isize) {
         if self.files.is_empty() {
             self.selected_file = 0;
-            return Ok(());
+            return;
         }
         let next = (self.selected_file as isize)
             .saturating_add(offset)
@@ -311,9 +354,8 @@ impl App {
             self.selected_file = next;
             self.diff_vertical = 0;
             self.diff_horizontal = 0;
-            self.refresh_comparison(repo)?;
+            self.schedule_comparison_render();
         }
-        Ok(())
     }
 
     fn move_patch_selection(&mut self, offset: isize) {
@@ -342,6 +384,9 @@ impl App {
 
     fn handle_key(&mut self, code: KeyCode, repo: &Repository) -> Result<bool> {
         if self.modal.is_some() {
+            if self.modal.as_ref().is_some_and(|modal| modal.rendering) {
+                return Ok(false);
+            }
             match code {
                 KeyCode::Esc => self.modal = None,
                 KeyCode::Up => {
@@ -404,7 +449,7 @@ impl App {
             }
             KeyCode::Up => match self.active_pane {
                 Pane::Commits => self.move_selection(-1, repo)?,
-                Pane::Files => self.move_file_selection(-1, repo)?,
+                Pane::Files => self.move_file_selection(-1),
                 Pane::Patch => self.move_patch_selection(-1),
                 Pane::Original | Pane::Modified => {
                     self.diff_vertical = self.diff_vertical.saturating_sub(1);
@@ -412,7 +457,7 @@ impl App {
             },
             KeyCode::Down => match self.active_pane {
                 Pane::Commits => self.move_selection(1, repo)?,
-                Pane::Files => self.move_file_selection(1, repo)?,
+                Pane::Files => self.move_file_selection(1),
                 Pane::Patch => self.move_patch_selection(1),
                 Pane::Original | Pane::Modified => {
                     self.diff_vertical = self.diff_vertical.saturating_add(1);
@@ -443,10 +488,10 @@ impl App {
                 self.move_selection(isize::MAX, repo)?;
             }
             KeyCode::Home if self.active_pane == Pane::Files => {
-                self.move_file_selection(isize::MIN, repo)?;
+                self.move_file_selection(isize::MIN);
             }
             KeyCode::End if self.active_pane == Pane::Files => {
-                self.move_file_selection(isize::MAX, repo)?;
+                self.move_file_selection(isize::MAX);
             }
             KeyCode::Home if self.active_pane == Pane::Patch => {
                 self.move_patch_selection(isize::MIN);
@@ -628,9 +673,11 @@ fn align_file_lines(original: &[String], modified: &[String]) -> Vec<AlignedRow>
                     original_number: Some(original_number),
                     original_text: text.clone(),
                     original_changed: false,
+                    original_tokens: Vec::new(),
                     modified_number: Some(modified_number),
                     modified_text: text,
                     modified_changed: false,
+                    modified_tokens: Vec::new(),
                 });
                 original_number += 1;
                 modified_number += 1;
@@ -655,6 +702,76 @@ fn align_file_lines(original: &[String], modified: &[String]) -> Vec<AlignedRow>
     rows
 }
 
+fn highlight_aligned_rows(rows: &mut [AlignedRow], path: &Path) {
+    let original_lines: Vec<String> = rows
+        .iter()
+        .filter(|row| row.original_number.is_some())
+        .map(|row| row.original_text.clone())
+        .collect();
+    let modified_lines: Vec<String> = rows
+        .iter()
+        .filter(|row| row.modified_number.is_some())
+        .map(|row| row.modified_text.clone())
+        .collect();
+    let original_tokens = highlight_source_lines(path, &original_lines);
+    let modified_tokens = highlight_source_lines(path, &modified_lines);
+
+    let (mut original_index, mut modified_index) = (0, 0);
+    for row in rows {
+        if row.original_number.is_some() {
+            row.original_tokens = original_tokens[original_index].clone();
+            original_index += 1;
+        }
+        if row.modified_number.is_some() {
+            row.modified_tokens = modified_tokens[modified_index].clone();
+            modified_index += 1;
+        }
+    }
+}
+
+fn highlight_source_lines(path: &Path, lines: &[String]) -> Vec<Vec<CodeToken>> {
+    let syntax_set = &*SYNTAX_SET;
+    let syntax = syntax_set
+        .find_syntax_for_file(path)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| syntax_set.find_syntax_plain_text());
+    let themes = &*THEME_SET;
+    let theme = themes
+        .themes
+        .get("base16-ocean.dark")
+        .or_else(|| themes.themes.values().next())
+        .expect("syntect has at least one default theme");
+    let mut highlighter = HighlightLines::new(syntax, theme);
+
+    lines
+        .iter()
+        .map(|line| {
+            let source = format!("{line}\n");
+            match highlighter.highlight_line(&source, syntax_set) {
+                Ok(regions) => regions
+                    .into_iter()
+                    .filter_map(|(style, text)| {
+                        let text = text.strip_suffix('\n').unwrap_or(text);
+                        (!text.is_empty()).then(|| CodeToken {
+                            text: text.to_owned(),
+                            color: Color::Rgb(
+                                style.foreground.r,
+                                style.foreground.g,
+                                style.foreground.b,
+                            ),
+                        })
+                    })
+                    .collect(),
+                Err(_) => vec![CodeToken {
+                    text: line.clone(),
+                    color: Color::White,
+                }],
+            }
+        })
+        .collect()
+}
+
 fn append_changed_rows(
     rows: &mut Vec<AlignedRow>,
     deleted: &mut Vec<NumberedLine>,
@@ -667,9 +784,11 @@ fn append_changed_rows(
             original_number: original.map(|line| line.number),
             original_text: original.map_or_else(String::new, |line| line.text.clone()),
             original_changed: original.is_some(),
+            original_tokens: Vec::new(),
             modified_number: modified.map(|line| line.number),
             modified_text: modified.map_or_else(String::new, |line| line.text.clone()),
             modified_changed: modified.is_some(),
+            modified_tokens: Vec::new(),
         });
     }
     deleted.clear();
@@ -845,8 +964,12 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
 }
 
 fn draw_status_line(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
-    let text = if app.modal.is_some() {
-        "↑/↓ scroll · Page Up/Down page · Esc dismiss · Ctrl+C quit"
+    let text = if let Some(modal) = &app.modal {
+        if modal.rendering {
+            "Rendering syntax highlighting..."
+        } else {
+            "↑/↓ scroll · Page Up/Down page · Esc dismiss · Ctrl+C quit"
+        }
     } else {
         match app.active_pane {
             Pane::Commits => {
@@ -929,30 +1052,45 @@ fn draw_code_pane(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect, pane: P
         app.diff_rows
             .iter()
             .map(|row| {
-                let (number, text, changed) = if original {
+                let (number, text, tokens, changed) = if original {
                     (
                         row.original_number,
                         row.original_text.as_str(),
+                        &row.original_tokens,
                         row.original_changed,
                     )
                 } else {
                     (
                         row.modified_number,
                         row.modified_text.as_str(),
+                        &row.modified_tokens,
                         row.modified_changed,
                     )
                 };
                 let number = number.map_or_else(|| "     ".to_owned(), |n| format!("{n:>5}"));
-                let color = match (original, changed) {
-                    (true, true) => Color::LightRed,
-                    (false, true) => Color::LightGreen,
+                let background = match (original, changed) {
+                    (true, true) => Color::Rgb(64, 0, 0),
+                    (false, true) => Color::Rgb(0, 64, 0),
                     (_, false) => Color::Reset,
                 };
-                Line::from(vec![
-                    Span::styled(number, Style::default().fg(Color::DarkGray)),
-                    Span::styled(" │ ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(text.to_owned(), Style::default().fg(color)),
-                ])
+                let mut spans = vec![
+                    Span::styled(number, Style::default().fg(Color::DarkGray).bg(background)),
+                    Span::styled(" │ ", Style::default().fg(Color::DarkGray).bg(background)),
+                ];
+                if tokens.is_empty() && !text.is_empty() {
+                    spans.push(Span::styled(
+                        text.to_owned(),
+                        Style::default().fg(Color::White).bg(background),
+                    ));
+                } else {
+                    spans.extend(tokens.iter().map(|token| {
+                        Span::styled(
+                            token.text.clone(),
+                            Style::default().fg(token.color).bg(background),
+                        )
+                    }));
+                }
+                Line::from(spans).style(Style::default().bg(background))
             })
             .collect()
     };
@@ -963,8 +1101,8 @@ fn draw_code_pane(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect, pane: P
 }
 
 fn draw_modal(frame: &mut ratatui::Frame<'_>, modal: &Modal, area: Rect) {
-    let width = (area.width.saturating_mul(85) / 100).max(1).min(area.width);
-    let height = (area.height.saturating_mul(80) / 100)
+    let width = (area.width.saturating_mul(65) / 100).max(1).min(area.width);
+    let height = (area.height.saturating_mul(50) / 100)
         .max(1)
         .min(area.height);
     let popup = Rect {
@@ -1087,6 +1225,10 @@ fn run(repo: &Repository) -> Result<()> {
     let mut terminal = Terminal::new(backend).context("could not initialize terminal")?;
     loop {
         terminal.draw(|frame| draw(frame, &app))?;
+        if app.comparison_pending {
+            app.refresh_comparison(repo)?;
+            continue;
+        }
 
         if event::poll(Duration::from_millis(100))?
             && let Event::Key(key) = event::read()?
@@ -1271,10 +1413,14 @@ mod tests {
         assert!(app.message().contains("untracked.txt"));
 
         app.move_selection(1, &repo).unwrap();
+        assert!(app.modal.as_ref().unwrap().rendering);
+        app.refresh_comparison(&repo).unwrap();
+        assert!(app.modal.is_none());
         assert!(app.message().contains("staged.txt"));
         assert_eq!(app.files.len(), 1);
         assert_eq!(app.files[0].path, "staged.txt");
         app.move_selection(1, &repo).unwrap();
+        app.refresh_comparison(&repo).unwrap();
         assert!(app.message().contains("Modify tracked file"));
         assert_eq!(app.files.len(), 1);
         assert_eq!(app.files[0].path, "tracked.txt");
@@ -1316,6 +1462,7 @@ mod tests {
         assert!(app.modal.is_none());
 
         app.move_selection(1, &repo).unwrap();
+        app.refresh_comparison(&repo).unwrap();
         assert!(app.message().contains("Initial commit"));
         assert!(app.message().contains("Commit body"));
         assert_eq!(app.files.len(), 1);
