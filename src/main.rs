@@ -84,8 +84,7 @@ enum Pane {
     Commits,
     Files,
     Patch,
-    Original,
-    Modified,
+    Code,
 }
 
 struct Modal {
@@ -420,18 +419,16 @@ impl App {
                 self.active_pane = match self.active_pane {
                     Pane::Commits => Pane::Files,
                     Pane::Files => Pane::Patch,
-                    Pane::Patch => Pane::Original,
-                    Pane::Original => Pane::Modified,
-                    Pane::Modified => Pane::Commits,
+                    Pane::Patch => Pane::Code,
+                    Pane::Code => Pane::Commits,
                 };
             }
             KeyCode::BackTab => {
                 self.active_pane = match self.active_pane {
-                    Pane::Commits => Pane::Modified,
+                    Pane::Commits => Pane::Code,
                     Pane::Files => Pane::Commits,
                     Pane::Patch => Pane::Files,
-                    Pane::Original => Pane::Patch,
-                    Pane::Modified => Pane::Original,
+                    Pane::Code => Pane::Patch,
                 };
             }
             KeyCode::Enter if self.active_pane == Pane::Commits => {
@@ -444,14 +441,14 @@ impl App {
                     .is_some_and(|line| line.source_row.is_some())
                 {
                     self.move_patch_selection(0);
-                    self.active_pane = Pane::Original;
+                    self.active_pane = Pane::Code;
                 }
             }
             KeyCode::Up => match self.active_pane {
                 Pane::Commits => self.move_selection(-1, repo)?,
                 Pane::Files => self.move_file_selection(-1),
                 Pane::Patch => self.move_patch_selection(-1),
-                Pane::Original | Pane::Modified => {
+                Pane::Code => {
                     self.diff_vertical = self.diff_vertical.saturating_sub(1);
                 }
             },
@@ -459,14 +456,14 @@ impl App {
                 Pane::Commits => self.move_selection(1, repo)?,
                 Pane::Files => self.move_file_selection(1),
                 Pane::Patch => self.move_patch_selection(1),
-                Pane::Original | Pane::Modified => {
+                Pane::Code => {
                     self.diff_vertical = self.diff_vertical.saturating_add(1);
                 }
             },
-            KeyCode::Left if matches!(self.active_pane, Pane::Original | Pane::Modified) => {
+            KeyCode::Left if self.active_pane == Pane::Code => {
                 self.diff_horizontal = self.diff_horizontal.saturating_sub(1);
             }
-            KeyCode::Right if matches!(self.active_pane, Pane::Original | Pane::Modified) => {
+            KeyCode::Right if self.active_pane == Pane::Code => {
                 self.diff_horizontal = self.diff_horizontal.saturating_add(1);
             }
             KeyCode::PageUp if self.active_pane == Pane::Patch => {
@@ -475,10 +472,10 @@ impl App {
             KeyCode::PageDown if self.active_pane == Pane::Patch => {
                 self.move_patch_selection(5);
             }
-            KeyCode::PageUp if matches!(self.active_pane, Pane::Original | Pane::Modified) => {
+            KeyCode::PageUp if self.active_pane == Pane::Code => {
                 self.diff_vertical = self.diff_vertical.saturating_sub(10);
             }
-            KeyCode::PageDown if matches!(self.active_pane, Pane::Original | Pane::Modified) => {
+            KeyCode::PageDown if self.active_pane == Pane::Code => {
                 self.diff_vertical = self.diff_vertical.saturating_add(10);
             }
             KeyCode::Home if self.active_pane == Pane::Commits => {
@@ -981,8 +978,8 @@ fn draw_status_line(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
             Pane::Patch => {
                 "↑/↓ select hunk and jump · Page Up/Down ±5 hunks · Enter review · Tab next · Shift+Tab previous · q/Esc quit"
             }
-            Pane::Original | Pane::Modified => {
-                "↑/↓ scroll · ←/→ horizontal · Page Up/Down page · Tab next · Shift+Tab previous · q/Esc quit"
+            Pane::Code => {
+                "↑/↓ scroll both code panes · ←/→ horizontal scroll · Page Up/Down page · Tab next · Shift+Tab previous · q/Esc quit"
             }
         }
     };
@@ -1022,13 +1019,12 @@ fn draw_comparison(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(area);
-    draw_code_pane(frame, app, panes[0], Pane::Original);
-    draw_code_pane(frame, app, panes[1], Pane::Modified);
+    draw_code_pane(frame, app, panes[0], true);
+    draw_code_pane(frame, app, panes[1], false);
 }
 
-fn draw_code_pane(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect, pane: Pane) {
-    let original = pane == Pane::Original;
-    let active = app.active_pane == pane;
+fn draw_code_pane(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect, original: bool) {
+    let active = app.active_pane == Pane::Code;
     let border_color = if active { Color::Cyan } else { Color::DarkGray };
     let note = if original {
         app.original_note.as_deref()
@@ -1439,14 +1435,13 @@ mod tests {
         assert_eq!(app.selected_patch, 2);
         assert_eq!(app.diff_vertical, 6);
         app.handle_key(KeyCode::Enter, &repo).unwrap();
-        assert_eq!(app.active_pane, Pane::Original);
+        assert_eq!(app.active_pane, Pane::Code);
         app.handle_key(KeyCode::Down, &repo).unwrap();
         assert_eq!(app.diff_vertical, 7);
-        app.active_pane = Pane::Modified;
         app.handle_key(KeyCode::Down, &repo).unwrap();
         assert_eq!(app.diff_vertical, 8);
         app.handle_key(KeyCode::BackTab, &repo).unwrap();
-        assert_eq!(app.active_pane, Pane::Original);
+        assert_eq!(app.active_pane, Pane::Patch);
         app.active_pane = Pane::Commits;
         app.handle_key(KeyCode::Enter, &repo).unwrap();
         assert!(

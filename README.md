@@ -15,11 +15,11 @@ The top pane always starts with `UNSTAGED` and `STAGED`, followed by commits fro
 
 ## Keys
 
-- `Tab`: cycle focus between commits, changed files, patch summary, original, and modified
+- `Tab`: cycle focus between commits, changed files, patch summary, and the combined original/modified code pane
 - `Shift` + `Tab`: cycle focus to the previous pane
 - `↑` / `↓`: move through lists; selecting a patch hunk jumps both source panes to it
 - `Enter` in the commit list: open the selected entry's details modal
-- `Enter` in the patch summary: focus the source panes at the selected hunk
+- `Enter` in the patch summary: focus the combined source pane at the selected hunk
 - `←` / `→`: horizontal scroll in the code panes; original and modified scroll together
 - `Page Up` / `Page Down`: move five hunks in the patch summary, or scroll a code pane / modal by ten lines
 - `Home` / `End`: select the first / last item in the active list
