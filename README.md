@@ -11,13 +11,16 @@ cargo run --bin code-reviewer -- --help
 
 `REPOSITORY_PATH` is required and may be absolute or relative to the current directory. Starting without a path prints usage. `-h` and `--help` display the available options.
 
-The upper pane always starts with `UNSTAGED` and `STAGED`, followed by commits from newest to oldest. The lower pane shows the selected commit's full message, or a changed-file summary for either working-tree entry.
+The top pane always starts with `UNSTAGED` and `STAGED`, followed by commits from newest to oldest. The next row places the changed-file list beside a patch summary for the selected file. The patch summary shows hunk line ranges and added/deleted line counts, without patch contents. Below it, `Original` and `Modified` panes show the selected file side by side with changed lines highlighted. Their vertical and horizontal scrolling is synchronized. Press `Enter` in the commit list to show the selected commit message in a centered, scrollable modal; press `Esc` to dismiss it. Contextual navigation hints appear in the terminal's bottom status line.
 
 ## Keys
 
-- `Tab`: switch focus between panes
-- `↑` / `↓`: move through commits, or scroll the message pane
-- `←` / `→`: horizontal scroll in the message pane
-- `Page Up` / `Page Down`: scroll the message pane by ten lines
-- `Home` / `End`: select the first / last commit entry
-- `q` or `Esc`: quit
+- `Tab`: cycle focus between commits, changed files, patch summary, original, and modified
+- `Shift` + `Tab`: cycle focus to the previous pane
+- `↑` / `↓`: move through lists; selecting a patch hunk jumps both source panes to it
+- `Enter` in the commit list: open the selected entry's details modal
+- `Enter` in the patch summary: focus the source panes at the selected hunk
+- `←` / `→`: horizontal scroll in the code panes; original and modified scroll together
+- `Page Up` / `Page Down`: move five hunks in the patch summary, or scroll a code pane / modal by ten lines
+- `Home` / `End`: select the first / last item in the active list
+- `q`: quit; `Esc`: dismiss the modal, or quit when no modal is open

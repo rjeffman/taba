@@ -1,7 +1,7 @@
 use std::{
-    env,
-    io::{self, Stdout},
-    path::PathBuf,
+    env, fs,
+    io::{self, ErrorKind, Stdout},
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -11,15 +11,16 @@ use crossterm::{
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use git2::{Repository, Sort, Status, StatusOptions};
+use git2::{Delta, ErrorCode, Oid, Repository, Sort, Status, StatusOptions, Tree};
 use ratatui::{
     Terminal,
     backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
-    text::Line,
-    widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
+    text::{Line, Span},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
+use similar::{ChangeTag, TextDiff};
 
 #[derive(Clone, Copy)]
 enum ChangeGroup {
@@ -27,9 +28,31 @@ enum ChangeGroup {
     Staged,
 }
 
+#[derive(Clone)]
 struct Change {
     code: char,
     path: String,
+    repo_path: PathBuf,
+    old_repo_path: Option<PathBuf>,
+}
+
+struct AlignedRow {
+    original_number: Option<usize>,
+    original_text: String,
+    original_changed: bool,
+    modified_number: Option<usize>,
+    modified_text: String,
+    modified_changed: bool,
+}
+
+struct FileVersions {
+    original: Option<Vec<u8>>,
+    modified: Option<Vec<u8>>,
+}
+
+struct PatchLine {
+    text: String,
+    source_row: Option<usize>,
 }
 
 enum EntryKind {
@@ -43,23 +66,41 @@ struct Entry {
     kind: EntryKind,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pane {
     Commits,
-    Message,
+    Files,
+    Patch,
+    Original,
+    Modified,
+}
+
+struct Modal {
+    title: String,
+    message: String,
+    scroll: u16,
 }
 
 struct App {
     entries: Vec<Entry>,
     selected: usize,
+    files: Vec<Change>,
+    selected_file: usize,
+    patch_lines: Vec<PatchLine>,
+    selected_patch: usize,
+    modal: Option<Modal>,
+    diff_rows: Vec<AlignedRow>,
+    original_note: Option<String>,
+    modified_note: Option<String>,
     active_pane: Pane,
-    message_vertical: u16,
-    message_horizontal: u16,
+    diff_vertical: u16,
+    diff_horizontal: u16,
 }
 
 impl App {
     fn new(repo: &Repository) -> Result<Self> {
         let (unstaged, staged) = load_worktree_changes(repo)?;
+        let files = unstaged.clone();
         let mut entries = vec![
             Entry {
                 label: "UNSTAGED".to_owned(),
@@ -105,13 +146,23 @@ impl App {
             }
         }
 
-        Ok(Self {
+        let mut app = Self {
             entries,
             selected: 0,
+            files,
+            selected_file: 0,
+            patch_lines: Vec::new(),
+            selected_patch: 0,
+            modal: None,
+            diff_rows: Vec::new(),
+            original_note: None,
+            modified_note: None,
             active_pane: Pane::Commits,
-            message_vertical: 0,
-            message_horizontal: 0,
-        })
+            diff_vertical: 0,
+            diff_horizontal: 0,
+        };
+        app.refresh_comparison(repo)?;
+        Ok(app)
     }
 
     fn selected_entry(&self) -> &Entry {
@@ -120,59 +171,292 @@ impl App {
 
     fn message(&self) -> String {
         match &self.selected_entry().kind {
-            EntryKind::Commit { id, message } => {
-                format!("Commit {id}\n\n{message}")
-            }
+            EntryKind::Commit { message, .. } => message.clone(),
             EntryKind::Unstaged(changes) => change_details("UNSTAGED", changes),
             EntryKind::Staged(changes) => change_details("STAGED", changes),
         }
     }
 
-    fn move_selection(&mut self, offset: isize) {
+    fn open_selected_modal(&mut self) {
+        let title = match &self.selected_entry().kind {
+            EntryKind::Commit { id, .. } => format!("Commit message · {}", &id[..7]),
+            EntryKind::Unstaged(_) => "UNSTAGED changes".to_owned(),
+            EntryKind::Staged(_) => "STAGED changes".to_owned(),
+        };
+        self.modal = Some(Modal {
+            title,
+            message: self.message(),
+            scroll: 0,
+        });
+    }
+
+    fn refresh_files(&mut self, repo: &Repository) -> Result<()> {
+        self.files = match &self.selected_entry().kind {
+            EntryKind::Unstaged(changes) | EntryKind::Staged(changes) => changes.clone(),
+            EntryKind::Commit { id, .. } => load_commit_files(repo, id)?,
+        };
+        self.selected_file = 0;
+        self.diff_vertical = 0;
+        self.diff_horizontal = 0;
+        self.refresh_comparison(repo)
+    }
+
+    fn refresh_comparison(&mut self, repo: &Repository) -> Result<()> {
+        let versions = self.file_versions(repo)?;
+        let Some(FileVersions { original, modified }) = versions else {
+            self.diff_rows.clear();
+            self.original_note = Some("Select a changed file to review.".to_owned());
+            self.modified_note = self.original_note.clone();
+            self.patch_lines = vec![PatchLine {
+                text: "No patch available for this file.".to_owned(),
+                source_row: None,
+            }];
+            self.selected_patch = 0;
+            self.diff_vertical = 0;
+            return Ok(());
+        };
+
+        let (original_text, original_note) = content_for_review(original);
+        let (modified_text, modified_note) = content_for_review(modified);
+        self.diff_rows = align_file_lines(&original_text, &modified_text);
+        self.patch_lines = if original_note
+            .as_deref()
+            .is_some_and(|note| note.starts_with("[binary file:"))
+            || modified_note
+                .as_deref()
+                .is_some_and(|note| note.starts_with("[binary file:"))
+        {
+            vec![PatchLine {
+                text: "Binary file patch; line statistics unavailable.".to_owned(),
+                source_row: None,
+            }]
+        } else {
+            build_patch_summary(&self.diff_rows)
+        };
+        self.selected_patch = self
+            .patch_lines
+            .iter()
+            .position(|line| line.source_row.is_some())
+            .unwrap_or(0);
+        self.original_note = original_note;
+        self.modified_note = modified_note;
+        self.diff_vertical = self
+            .diff_rows
+            .iter()
+            .position(|row| row.original_changed || row.modified_changed)
+            .map_or(0, |line| line.min(u16::MAX as usize) as u16);
+        Ok(())
+    }
+
+    fn file_versions(&self, repo: &Repository) -> Result<Option<FileVersions>> {
+        let Some(file) = self.files.get(self.selected_file) else {
+            return Ok(None);
+        };
+        let path = &file.repo_path;
+
+        let versions = match &self.selected_entry().kind {
+            EntryKind::Commit { id, .. } => {
+                let oid = Oid::from_str(id)?;
+                let commit = repo.find_commit(oid)?;
+                let tree = commit.tree()?;
+                let parent_tree = if commit.parent_count() > 0 {
+                    Some(commit.parent(0)?.tree()?)
+                } else {
+                    None
+                };
+                FileVersions {
+                    original: tree_file_contents(
+                        repo,
+                        parent_tree.as_ref(),
+                        file.old_repo_path.as_deref().unwrap_or(path),
+                    )?,
+                    modified: tree_file_contents(repo, Some(&tree), path)?,
+                }
+            }
+            EntryKind::Staged(_) => {
+                let head_tree = repo.head().ok().and_then(|head| head.peel_to_tree().ok());
+                FileVersions {
+                    original: tree_file_contents(repo, head_tree.as_ref(), path)?,
+                    modified: index_file_contents(repo, path)?,
+                }
+            }
+            EntryKind::Unstaged(_) => FileVersions {
+                original: index_file_contents(repo, path)?,
+                modified: worktree_file_contents(repo, path)?,
+            },
+        };
+        Ok(Some(versions))
+    }
+
+    fn move_selection(&mut self, offset: isize, repo: &Repository) -> Result<()> {
         let next = (self.selected as isize)
             .saturating_add(offset)
             .clamp(0, self.entries.len().saturating_sub(1) as isize) as usize;
         if next != self.selected {
             self.selected = next;
-            self.message_vertical = 0;
-            self.message_horizontal = 0;
+            self.refresh_files(repo)?;
+        }
+        Ok(())
+    }
+
+    fn move_file_selection(&mut self, offset: isize, repo: &Repository) -> Result<()> {
+        if self.files.is_empty() {
+            self.selected_file = 0;
+            return Ok(());
+        }
+        let next = (self.selected_file as isize)
+            .saturating_add(offset)
+            .clamp(0, self.files.len().saturating_sub(1) as isize) as usize;
+        if next != self.selected_file {
+            self.selected_file = next;
+            self.diff_vertical = 0;
+            self.diff_horizontal = 0;
+            self.refresh_comparison(repo)?;
+        }
+        Ok(())
+    }
+
+    fn move_patch_selection(&mut self, offset: isize) {
+        let selectable: Vec<usize> = self
+            .patch_lines
+            .iter()
+            .enumerate()
+            .filter_map(|(index, line)| line.source_row.map(|_| index))
+            .collect();
+        if selectable.is_empty() {
+            return;
+        }
+        let current = selectable
+            .iter()
+            .position(|&index| index == self.selected_patch)
+            .unwrap_or(0);
+        let next = (current as isize)
+            .saturating_add(offset)
+            .clamp(0, selectable.len().saturating_sub(1) as isize) as usize;
+        self.selected_patch = selectable[next];
+        if let Some(source_row) = self.patch_lines[self.selected_patch].source_row {
+            self.diff_vertical = source_row.min(u16::MAX as usize) as u16;
+            self.diff_horizontal = 0;
         }
     }
 
-    fn handle_key(&mut self, code: KeyCode) -> bool {
+    fn handle_key(&mut self, code: KeyCode, repo: &Repository) -> Result<bool> {
+        if self.modal.is_some() {
+            match code {
+                KeyCode::Esc => self.modal = None,
+                KeyCode::Up => {
+                    if let Some(modal) = &mut self.modal {
+                        modal.scroll = modal.scroll.saturating_sub(1);
+                    }
+                }
+                KeyCode::Down => {
+                    if let Some(modal) = &mut self.modal {
+                        modal.scroll = modal.scroll.saturating_add(1);
+                    }
+                }
+                KeyCode::PageUp => {
+                    if let Some(modal) = &mut self.modal {
+                        modal.scroll = modal.scroll.saturating_sub(10);
+                    }
+                }
+                KeyCode::PageDown => {
+                    if let Some(modal) = &mut self.modal {
+                        modal.scroll = modal.scroll.saturating_add(10);
+                    }
+                }
+                _ => {}
+            }
+            return Ok(false);
+        }
+
         match code {
-            KeyCode::Char('q') | KeyCode::Esc => return true,
+            KeyCode::Char('q') | KeyCode::Esc => return Ok(true),
             KeyCode::Tab => {
                 self.active_pane = match self.active_pane {
-                    Pane::Commits => Pane::Message,
-                    Pane::Message => Pane::Commits,
+                    Pane::Commits => Pane::Files,
+                    Pane::Files => Pane::Patch,
+                    Pane::Patch => Pane::Original,
+                    Pane::Original => Pane::Modified,
+                    Pane::Modified => Pane::Commits,
                 };
             }
+            KeyCode::BackTab => {
+                self.active_pane = match self.active_pane {
+                    Pane::Commits => Pane::Modified,
+                    Pane::Files => Pane::Commits,
+                    Pane::Patch => Pane::Files,
+                    Pane::Original => Pane::Patch,
+                    Pane::Modified => Pane::Original,
+                };
+            }
+            KeyCode::Enter if self.active_pane == Pane::Commits => {
+                self.open_selected_modal();
+            }
+            KeyCode::Enter if self.active_pane == Pane::Patch => {
+                if self
+                    .patch_lines
+                    .get(self.selected_patch)
+                    .is_some_and(|line| line.source_row.is_some())
+                {
+                    self.move_patch_selection(0);
+                    self.active_pane = Pane::Original;
+                }
+            }
             KeyCode::Up => match self.active_pane {
-                Pane::Commits => self.move_selection(-1),
-                Pane::Message => self.message_vertical = self.message_vertical.saturating_sub(1),
+                Pane::Commits => self.move_selection(-1, repo)?,
+                Pane::Files => self.move_file_selection(-1, repo)?,
+                Pane::Patch => self.move_patch_selection(-1),
+                Pane::Original | Pane::Modified => {
+                    self.diff_vertical = self.diff_vertical.saturating_sub(1);
+                }
             },
             KeyCode::Down => match self.active_pane {
-                Pane::Commits => self.move_selection(1),
-                Pane::Message => self.message_vertical = self.message_vertical.saturating_add(1),
+                Pane::Commits => self.move_selection(1, repo)?,
+                Pane::Files => self.move_file_selection(1, repo)?,
+                Pane::Patch => self.move_patch_selection(1),
+                Pane::Original | Pane::Modified => {
+                    self.diff_vertical = self.diff_vertical.saturating_add(1);
+                }
             },
-            KeyCode::Left if self.active_pane == Pane::Message => {
-                self.message_horizontal = self.message_horizontal.saturating_sub(1);
+            KeyCode::Left if matches!(self.active_pane, Pane::Original | Pane::Modified) => {
+                self.diff_horizontal = self.diff_horizontal.saturating_sub(1);
             }
-            KeyCode::Right if self.active_pane == Pane::Message => {
-                self.message_horizontal = self.message_horizontal.saturating_add(1);
+            KeyCode::Right if matches!(self.active_pane, Pane::Original | Pane::Modified) => {
+                self.diff_horizontal = self.diff_horizontal.saturating_add(1);
             }
-            KeyCode::PageUp if self.active_pane == Pane::Message => {
-                self.message_vertical = self.message_vertical.saturating_sub(10);
+            KeyCode::PageUp if self.active_pane == Pane::Patch => {
+                self.move_patch_selection(-5);
             }
-            KeyCode::PageDown if self.active_pane == Pane::Message => {
-                self.message_vertical = self.message_vertical.saturating_add(10);
+            KeyCode::PageDown if self.active_pane == Pane::Patch => {
+                self.move_patch_selection(5);
             }
-            KeyCode::Home if self.active_pane == Pane::Commits => self.move_selection(isize::MIN),
-            KeyCode::End if self.active_pane == Pane::Commits => self.move_selection(isize::MAX),
+            KeyCode::PageUp if matches!(self.active_pane, Pane::Original | Pane::Modified) => {
+                self.diff_vertical = self.diff_vertical.saturating_sub(10);
+            }
+            KeyCode::PageDown if matches!(self.active_pane, Pane::Original | Pane::Modified) => {
+                self.diff_vertical = self.diff_vertical.saturating_add(10);
+            }
+            KeyCode::Home if self.active_pane == Pane::Commits => {
+                self.move_selection(isize::MIN, repo)?;
+            }
+            KeyCode::End if self.active_pane == Pane::Commits => {
+                self.move_selection(isize::MAX, repo)?;
+            }
+            KeyCode::Home if self.active_pane == Pane::Files => {
+                self.move_file_selection(isize::MIN, repo)?;
+            }
+            KeyCode::End if self.active_pane == Pane::Files => {
+                self.move_file_selection(isize::MAX, repo)?;
+            }
+            KeyCode::Home if self.active_pane == Pane::Patch => {
+                self.move_patch_selection(isize::MIN);
+            }
+            KeyCode::End if self.active_pane == Pane::Patch => {
+                self.move_patch_selection(isize::MAX);
+            }
             _ => {}
         }
-        false
+        Ok(false)
     }
 }
 
@@ -190,19 +474,25 @@ fn load_worktree_changes(repo: &Repository) -> Result<(Vec<Change>, Vec<Change>)
     let mut staged = Vec::new();
     for entry in statuses.iter() {
         let status = entry.status();
-        let path = sanitize_terminal_text(entry.path().unwrap_or("<non-UTF-8 path>"));
+        let raw_path = entry.path().unwrap_or("<non-UTF-8 path>");
+        let path = sanitize_terminal_text(raw_path);
+        let repo_path = PathBuf::from(raw_path);
         let conflicted = status.contains(Status::CONFLICTED);
 
         if conflicted || has_index_change(status) {
             staged.push(Change {
                 code: change_code(status, ChangeGroup::Staged),
                 path: path.clone(),
+                repo_path: repo_path.clone(),
+                old_repo_path: None,
             });
         }
         if conflicted || has_worktree_change(status) {
             unstaged.push(Change {
                 code: change_code(status, ChangeGroup::Unstaged),
                 path,
+                repo_path,
+                old_repo_path: None,
             });
         }
     }
@@ -210,6 +500,248 @@ fn load_worktree_changes(repo: &Repository) -> Result<(Vec<Change>, Vec<Change>)
     unstaged.sort_by(|left, right| left.path.cmp(&right.path));
     staged.sort_by(|left, right| left.path.cmp(&right.path));
     Ok((unstaged, staged))
+}
+
+fn load_commit_files(repo: &Repository, id: &str) -> Result<Vec<Change>> {
+    let oid = Oid::from_str(id).with_context(|| format!("invalid commit id: {id}"))?;
+    let commit = repo
+        .find_commit(oid)
+        .with_context(|| format!("could not read commit {id}"))?;
+    let tree = commit.tree()?;
+    let parent_tree = if commit.parent_count() > 0 {
+        Some(commit.parent(0)?.tree()?)
+    } else {
+        None
+    };
+    let mut diff = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)?;
+    diff.find_similar(None)?;
+
+    let mut changes = Vec::with_capacity(diff.deltas().len());
+    for delta in diff.deltas() {
+        let old_repo_path = delta.old_file().path().map(Path::to_path_buf);
+        let repo_path = match delta.status() {
+            Delta::Deleted => delta.old_file().path(),
+            _ => delta.new_file().path().or_else(|| delta.old_file().path()),
+        }
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("<unknown path>"));
+        let path = sanitize_terminal_text(&repo_path.to_string_lossy());
+        let code = match delta.status() {
+            Delta::Added | Delta::Untracked => 'A',
+            Delta::Deleted => 'D',
+            Delta::Modified => 'M',
+            Delta::Renamed => 'R',
+            Delta::Copied => 'C',
+            Delta::Typechange => 'T',
+            Delta::Conflicted => 'U',
+            Delta::Unreadable => '!',
+            Delta::Unmodified | Delta::Ignored => continue,
+        };
+        changes.push(Change {
+            code,
+            path,
+            repo_path,
+            old_repo_path,
+        });
+    }
+    changes.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(changes)
+}
+
+fn tree_file_contents(
+    repo: &Repository,
+    tree: Option<&Tree<'_>>,
+    path: &Path,
+) -> Result<Option<Vec<u8>>> {
+    let Some(tree) = tree else {
+        return Ok(None);
+    };
+    match tree.get_path(path) {
+        Ok(entry) => Ok(Some(repo.find_blob(entry.id())?.content().to_vec())),
+        Err(error) if error.code() == ErrorCode::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn index_file_contents(repo: &Repository, path: &Path) -> Result<Option<Vec<u8>>> {
+    let index = repo.index()?;
+    let Some(entry) = index.get_path(path, 0) else {
+        return Ok(None);
+    };
+    Ok(Some(repo.find_blob(entry.id)?.content().to_vec()))
+}
+
+fn worktree_file_contents(repo: &Repository, path: &Path) -> Result<Option<Vec<u8>>> {
+    let Some(workdir) = repo.workdir() else {
+        return Ok(None);
+    };
+    match fs::read(workdir.join(path)) {
+        Ok(contents) => Ok(Some(contents)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("could not read {}", path.display())),
+    }
+}
+
+fn content_for_review(contents: Option<Vec<u8>>) -> (Vec<String>, Option<String>) {
+    let Some(contents) = contents else {
+        return (Vec::new(), Some("(file does not exist)".to_owned()));
+    };
+    if contents.contains(&0) {
+        return (
+            Vec::new(),
+            Some(format!("[binary file: {} bytes]", contents.len())),
+        );
+    }
+    match String::from_utf8(contents) {
+        Ok(text) => {
+            let lines: Vec<String> = text.lines().map(sanitize_terminal_text).collect();
+            let note = lines.is_empty().then(|| "(empty file)".to_owned());
+            (lines, note)
+        }
+        Err(error) => (
+            Vec::new(),
+            Some(format!("[binary file: {} bytes]", error.as_bytes().len())),
+        ),
+    }
+}
+
+struct NumberedLine {
+    number: usize,
+    text: String,
+}
+
+fn align_file_lines(original: &[String], modified: &[String]) -> Vec<AlignedRow> {
+    let original_refs: Vec<&str> = original.iter().map(String::as_str).collect();
+    let modified_refs: Vec<&str> = modified.iter().map(String::as_str).collect();
+    let diff = TextDiff::from_slices(&original_refs, &modified_refs);
+    let mut rows = Vec::new();
+    let mut deleted = Vec::new();
+    let mut inserted = Vec::new();
+    let (mut original_number, mut modified_number) = (1, 1);
+
+    for change in diff.iter_all_changes() {
+        let text = change.value().to_string();
+        match change.tag() {
+            ChangeTag::Equal => {
+                append_changed_rows(&mut rows, &mut deleted, &mut inserted);
+                rows.push(AlignedRow {
+                    original_number: Some(original_number),
+                    original_text: text.clone(),
+                    original_changed: false,
+                    modified_number: Some(modified_number),
+                    modified_text: text,
+                    modified_changed: false,
+                });
+                original_number += 1;
+                modified_number += 1;
+            }
+            ChangeTag::Delete => {
+                deleted.push(NumberedLine {
+                    number: original_number,
+                    text,
+                });
+                original_number += 1;
+            }
+            ChangeTag::Insert => {
+                inserted.push(NumberedLine {
+                    number: modified_number,
+                    text,
+                });
+                modified_number += 1;
+            }
+        }
+    }
+    append_changed_rows(&mut rows, &mut deleted, &mut inserted);
+    rows
+}
+
+fn append_changed_rows(
+    rows: &mut Vec<AlignedRow>,
+    deleted: &mut Vec<NumberedLine>,
+    inserted: &mut Vec<NumberedLine>,
+) {
+    for index in 0..deleted.len().max(inserted.len()) {
+        let original = deleted.get(index);
+        let modified = inserted.get(index);
+        rows.push(AlignedRow {
+            original_number: original.map(|line| line.number),
+            original_text: original.map_or_else(String::new, |line| line.text.clone()),
+            original_changed: original.is_some(),
+            modified_number: modified.map(|line| line.number),
+            modified_text: modified.map_or_else(String::new, |line| line.text.clone()),
+            modified_changed: modified.is_some(),
+        });
+    }
+    deleted.clear();
+    inserted.clear();
+}
+
+fn build_patch_summary(rows: &[AlignedRow]) -> Vec<PatchLine> {
+    let additions = rows.iter().filter(|row| row.modified_changed).count();
+    let deletions = rows.iter().filter(|row| row.original_changed).count();
+    let changed_rows: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(index, row)| (row.original_changed || row.modified_changed).then_some(index))
+        .collect();
+
+    let mut hunks = Vec::new();
+    if let Some(&first) = changed_rows.first() {
+        let (mut start, mut last) = (first, first);
+        for &index in changed_rows.iter().skip(1) {
+            if index.saturating_sub(last) > 6 {
+                hunks.push((start, last));
+                start = index;
+            }
+            last = index;
+        }
+        hunks.push((start, last));
+    }
+
+    let mut summary = vec![PatchLine {
+        text: format!(
+            "Stats: +{additions} / -{deletions} lines · {} hunk{}",
+            hunks.len(),
+            if hunks.len() == 1 { "" } else { "s" }
+        ),
+        source_row: None,
+    }];
+
+    for (first, last) in hunks {
+        let window_start = first.saturating_sub(3);
+        let window_end = last.saturating_add(4).min(rows.len());
+        let window = &rows[window_start..window_end];
+        let old_numbers: Vec<usize> = window
+            .iter()
+            .filter_map(|row| row.original_number)
+            .collect();
+        let new_numbers: Vec<usize> = window
+            .iter()
+            .filter_map(|row| row.modified_number)
+            .collect();
+        let old_range = hunk_range(old_numbers.first().copied().unwrap_or(0), old_numbers.len());
+        let new_range = hunk_range(new_numbers.first().copied().unwrap_or(0), new_numbers.len());
+        summary.push(PatchLine {
+            text: format!("@@ -{old_range} +{new_range} @@"),
+            source_row: Some(window_start),
+        });
+    }
+
+    if changed_rows.is_empty() {
+        summary.push(PatchLine {
+            text: "No line changes.".to_owned(),
+            source_row: None,
+        });
+    }
+    summary
+}
+
+fn hunk_range(start: usize, count: usize) -> String {
+    match count {
+        0 => format!("{start},0"),
+        1 => start.to_string(),
+        _ => format!("{start},{count}"),
+    }
 }
 
 fn has_index_change(status: Status) -> bool {
@@ -290,13 +822,49 @@ fn sanitize_terminal_text(text: &str) -> String {
 }
 
 fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
+    let regions = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .split(frame.area());
     let areas = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
-        .split(frame.area());
+        .constraints([
+            Constraint::Percentage(12),
+            Constraint::Percentage(23),
+            Constraint::Percentage(65),
+        ])
+        .split(regions[0]);
 
     draw_history(frame, app, areas[0]);
-    draw_message(frame, app, areas[1]);
+    draw_files_and_patch(frame, app, areas[1]);
+    draw_comparison(frame, app, areas[2]);
+    if let Some(modal) = &app.modal {
+        draw_modal(frame, modal, regions[0]);
+    }
+    draw_status_line(frame, app, regions[1]);
+}
+
+fn draw_status_line(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
+    let text = if app.modal.is_some() {
+        "↑/↓ scroll · Page Up/Down page · Esc dismiss · Ctrl+C quit"
+    } else {
+        match app.active_pane {
+            Pane::Commits => {
+                "↑/↓ select commit · Enter show details · Tab next · Shift+Tab previous · q/Esc quit"
+            }
+            Pane::Files => {
+                "↑/↓ select file · Home/End first/last · Tab next · Shift+Tab previous · q/Esc quit"
+            }
+            Pane::Patch => {
+                "↑/↓ select hunk and jump · Page Up/Down ±5 hunks · Enter review · Tab next · Shift+Tab previous · q/Esc quit"
+            }
+            Pane::Original | Pane::Modified => {
+                "↑/↓ scroll · ←/→ horizontal · Page Up/Down page · Tab next · Shift+Tab previous · q/Esc quit"
+            }
+        }
+    };
+    let status = Paragraph::new(text).style(Style::default().fg(Color::White).bg(Color::DarkGray));
+    frame.render_widget(status, area);
 }
 
 fn draw_history(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
@@ -305,7 +873,7 @@ fn draw_history(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border_color))
-        .title(" Commits — ↑/↓ select · Tab switch · q quit ");
+        .title(" Commits ");
 
     let items: Vec<ListItem<'_>> = app
         .entries
@@ -326,17 +894,174 @@ fn draw_history(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
-fn draw_message(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
-    let active = app.active_pane == Pane::Message;
+fn draw_comparison(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
+    let panes = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(area);
+    draw_code_pane(frame, app, panes[0], Pane::Original);
+    draw_code_pane(frame, app, panes[1], Pane::Modified);
+}
+
+fn draw_code_pane(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect, pane: Pane) {
+    let original = pane == Pane::Original;
+    let active = app.active_pane == pane;
+    let border_color = if active { Color::Cyan } else { Color::DarkGray };
+    let note = if original {
+        app.original_note.as_deref()
+    } else {
+        app.modified_note.as_deref()
+    };
+    let title = if original { "Original" } else { "Modified" };
+    let path = app
+        .files
+        .get(app.selected_file)
+        .map_or("(no file selected)", |file| file.path.as_str());
+    let note_suffix = note.map_or_else(String::new, |note| format!(" · {note}"));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border_color))
+        .title(format!(" {title} · {path}{note_suffix} "));
+
+    let lines: Vec<Line<'static>> = if app.diff_rows.is_empty() {
+        vec![Line::from(note.unwrap_or("(empty file)").to_owned())]
+    } else {
+        app.diff_rows
+            .iter()
+            .map(|row| {
+                let (number, text, changed) = if original {
+                    (
+                        row.original_number,
+                        row.original_text.as_str(),
+                        row.original_changed,
+                    )
+                } else {
+                    (
+                        row.modified_number,
+                        row.modified_text.as_str(),
+                        row.modified_changed,
+                    )
+                };
+                let number = number.map_or_else(|| "     ".to_owned(), |n| format!("{n:>5}"));
+                let color = match (original, changed) {
+                    (true, true) => Color::LightRed,
+                    (false, true) => Color::LightGreen,
+                    (_, false) => Color::Reset,
+                };
+                Line::from(vec![
+                    Span::styled(number, Style::default().fg(Color::DarkGray)),
+                    Span::styled(" │ ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(text.to_owned(), Style::default().fg(color)),
+                ])
+            })
+            .collect()
+    };
+    let code = Paragraph::new(lines)
+        .block(block)
+        .scroll((app.diff_vertical, app.diff_horizontal));
+    frame.render_widget(code, area);
+}
+
+fn draw_modal(frame: &mut ratatui::Frame<'_>, modal: &Modal, area: Rect) {
+    let width = (area.width.saturating_mul(85) / 100).max(1).min(area.width);
+    let height = (area.height.saturating_mul(80) / 100)
+        .max(1)
+        .min(area.height);
+    let popup = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .style(Style::default().fg(Color::White).bg(Color::Rgb(20, 20, 20)))
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(format!(" {} ", modal.title));
+    let message = Paragraph::new(modal.message.as_str())
+        .block(block)
+        .style(Style::default().fg(Color::White).bg(Color::Rgb(20, 20, 20)))
+        .wrap(Wrap { trim: false })
+        .scroll((modal.scroll, 0));
+    frame.render_widget(message, popup);
+}
+
+fn draw_files_and_patch(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
+    let panes = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(area);
+    draw_file_list(frame, app, panes[0]);
+    draw_patch(frame, app, panes[1]);
+}
+
+fn draw_file_list(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
+    let active = app.active_pane == Pane::Files;
     let border_color = if active { Color::Cyan } else { Color::DarkGray };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border_color))
-        .title(" Commit message — arrows scroll · Tab switch ");
-    let message = Paragraph::new(app.message())
+        .title(format!(" Files changed ({}) ", app.files.len()));
+
+    let items: Vec<ListItem<'_>> = if app.files.is_empty() {
+        vec![ListItem::new("(no changed files)")]
+    } else {
+        app.files
+            .iter()
+            .map(|change| ListItem::new(format!("{}  {}", change.code, change.path)))
+            .collect()
+    };
+    let list = List::new(items)
         .block(block)
-        .scroll((app.message_vertical, app.message_horizontal));
-    frame.render_widget(message, area);
+        .highlight_symbol("› ")
+        .highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        );
+    let mut state = ListState::default();
+    if !app.files.is_empty() {
+        state.select(Some(app.selected_file));
+    }
+    frame.render_stateful_widget(list, area, &mut state);
+}
+
+fn draw_patch(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
+    let active = app.active_pane == Pane::Patch;
+    let border_color = if active { Color::Cyan } else { Color::DarkGray };
+    let path = app
+        .files
+        .get(app.selected_file)
+        .map_or("(no file selected)", |file| file.path.as_str());
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border_color))
+        .title(format!(" Patch · {path} "));
+    let items: Vec<ListItem<'_>> = app
+        .patch_lines
+        .iter()
+        .map(|line| ListItem::new(line.text.as_str()))
+        .collect();
+    let list = List::new(items)
+        .block(block)
+        .highlight_symbol("› ")
+        .highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        );
+    let mut state = ListState::default();
+    if app
+        .patch_lines
+        .get(app.selected_patch)
+        .is_some_and(|line| line.source_row.is_some())
+    {
+        state.select(Some(app.selected_patch));
+    }
+    frame.render_stateful_widget(list, area, &mut state);
 }
 
 struct TerminalSession;
@@ -370,7 +1095,12 @@ fn run(repo: &Repository) -> Result<()> {
             if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
                 break;
             }
-            if app.handle_key(key.code) {
+            let code = if key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT) {
+                KeyCode::BackTab
+            } else {
+                key.code
+            };
+            if app.handle_key(code, repo)? {
                 break;
             }
         }
@@ -445,9 +1175,10 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
+    use crossterm::event::KeyCode;
     use git2::{Repository, Signature};
 
-    use super::{App, EntryKind, sanitize_terminal_text};
+    use super::{App, EntryKind, Pane, sanitize_terminal_text};
 
     struct TempDirectory(PathBuf);
 
@@ -483,20 +1214,40 @@ mod tests {
         let temp = TempDirectory::new();
         let repo = Repository::init(&temp.0).unwrap();
 
-        fs::write(temp.0.join("tracked.txt"), "before\n").unwrap();
+        let original = "line 1\nbefore\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nbefore 2\nline 11\n";
+        let modified = "line 1\ncommitted version\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\ncommitted version 2\nline 11\n";
+        fs::write(temp.0.join("tracked.txt"), original).unwrap();
         let mut index = repo.index().unwrap();
         index.add_path(std::path::Path::new("tracked.txt")).unwrap();
         index.write().unwrap();
         let tree_id = index.write_tree().unwrap();
         let tree = repo.find_tree(tree_id).unwrap();
         let signature = Signature::now("TUI Test", "tui@example.com").unwrap();
+        let initial_id = repo
+            .commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                "Initial commit\n\nCommit body",
+                &tree,
+                &[],
+            )
+            .unwrap();
+
+        fs::write(temp.0.join("tracked.txt"), modified).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(std::path::Path::new("tracked.txt")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let initial_commit = repo.find_commit(initial_id).unwrap();
         repo.commit(
             Some("HEAD"),
             &signature,
             &signature,
-            "Initial commit\n\nCommit body",
+            "Modify tracked file",
             &tree,
-            &[],
+            &[&initial_commit],
         )
         .unwrap();
 
@@ -510,7 +1261,7 @@ mod tests {
         let mut app = App::new(&repo).unwrap();
         assert_eq!(app.entries[0].label, "UNSTAGED");
         assert_eq!(app.entries[1].label, "STAGED");
-        assert_eq!(app.entries.len(), 3);
+        assert_eq!(app.entries.len(), 4);
 
         let EntryKind::Unstaged(changes) = &app.entries[0].kind else {
             panic!("first entry should represent unstaged changes");
@@ -519,10 +1270,56 @@ mod tests {
         assert!(app.message().contains("tracked.txt"));
         assert!(app.message().contains("untracked.txt"));
 
-        app.move_selection(1);
+        app.move_selection(1, &repo).unwrap();
         assert!(app.message().contains("staged.txt"));
-        app.move_selection(1);
+        assert_eq!(app.files.len(), 1);
+        assert_eq!(app.files[0].path, "staged.txt");
+        app.move_selection(1, &repo).unwrap();
+        assert!(app.message().contains("Modify tracked file"));
+        assert_eq!(app.files.len(), 1);
+        assert_eq!(app.files[0].path, "tracked.txt");
+        assert_eq!(app.files[0].code, 'M');
+        assert_eq!(app.diff_rows.len(), 11);
+        assert_eq!(app.diff_rows[1].original_text, "before");
+        assert_eq!(app.diff_rows[1].modified_text, "committed version");
+        assert!(app.diff_rows[1].original_changed);
+        assert!(app.diff_rows[1].modified_changed);
+        assert_eq!(app.diff_vertical, 1);
+        assert!(app.patch_lines[0].text.contains("+2 / -2 lines"));
+        assert_eq!(app.patch_lines[1].text, "@@ -1,5 +1,5 @@");
+        assert_eq!(app.patch_lines[2].text, "@@ -7,5 +7,5 @@");
+        app.active_pane = Pane::Patch;
+        app.handle_key(KeyCode::Down, &repo).unwrap();
+        assert_eq!(app.selected_patch, 2);
+        assert_eq!(app.diff_vertical, 6);
+        app.handle_key(KeyCode::Enter, &repo).unwrap();
+        assert_eq!(app.active_pane, Pane::Original);
+        app.handle_key(KeyCode::Down, &repo).unwrap();
+        assert_eq!(app.diff_vertical, 7);
+        app.active_pane = Pane::Modified;
+        app.handle_key(KeyCode::Down, &repo).unwrap();
+        assert_eq!(app.diff_vertical, 8);
+        app.handle_key(KeyCode::BackTab, &repo).unwrap();
+        assert_eq!(app.active_pane, Pane::Original);
+        app.active_pane = Pane::Commits;
+        app.handle_key(KeyCode::Enter, &repo).unwrap();
+        assert!(
+            app.modal
+                .as_ref()
+                .unwrap()
+                .message
+                .contains("Modify tracked file")
+        );
+        app.handle_key(KeyCode::Down, &repo).unwrap();
+        assert_eq!(app.modal.as_ref().unwrap().scroll, 1);
+        app.handle_key(KeyCode::Esc, &repo).unwrap();
+        assert!(app.modal.is_none());
+
+        app.move_selection(1, &repo).unwrap();
         assert!(app.message().contains("Initial commit"));
         assert!(app.message().contains("Commit body"));
+        assert_eq!(app.files.len(), 1);
+        assert_eq!(app.files[0].path, "tracked.txt");
+        assert_eq!(app.files[0].code, 'A');
     }
 }
