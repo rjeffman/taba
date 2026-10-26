@@ -282,7 +282,9 @@ impl App {
             .diff_rows
             .iter()
             .position(|row| row.original_changed || row.modified_changed)
-            .map_or(0, |line| line.min(u16::MAX as usize) as u16);
+            .map_or(0, |line| {
+                line.saturating_sub(3).min(u16::MAX as usize) as u16
+            });
         self.comparison_pending = false;
         if self.modal.as_ref().is_some_and(|modal| modal.rendering) {
             self.modal = None;
@@ -824,6 +826,7 @@ fn build_patch_summary(rows: &[AlignedRow]) -> Vec<PatchLine> {
     }];
 
     for (first, last) in hunks {
+        // Keep three context lines visible above the hunk's first changed line.
         let window_start = first.saturating_sub(3);
         let window_end = last.saturating_add(4).min(rows.len());
         let window = &rows[window_start..window_end];
@@ -1352,8 +1355,8 @@ mod tests {
         let temp = TempDirectory::new();
         let repo = Repository::init(&temp.0).unwrap();
 
-        let original = "line 1\nbefore\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nbefore 2\nline 11\n";
-        let modified = "line 1\ncommitted version\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\ncommitted version 2\nline 11\n";
+        let original = "line 1\nline 2\nline 3\nline 4\nbefore\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nbefore 2\nline 15\n";
+        let modified = "line 1\nline 2\nline 3\nline 4\ncommitted version\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\ncommitted version 2\nline 15\n";
         fs::write(temp.0.join("tracked.txt"), original).unwrap();
         let mut index = repo.index().unwrap();
         index.add_path(std::path::Path::new("tracked.txt")).unwrap();
@@ -1421,25 +1424,34 @@ mod tests {
         assert_eq!(app.files.len(), 1);
         assert_eq!(app.files[0].path, "tracked.txt");
         assert_eq!(app.files[0].code, 'M');
-        assert_eq!(app.diff_rows.len(), 11);
-        assert_eq!(app.diff_rows[1].original_text, "before");
-        assert_eq!(app.diff_rows[1].modified_text, "committed version");
-        assert!(app.diff_rows[1].original_changed);
-        assert!(app.diff_rows[1].modified_changed);
+        assert_eq!(app.diff_rows.len(), 15);
+        assert_eq!(app.diff_rows[4].original_text, "before");
+        assert_eq!(app.diff_rows[4].modified_text, "committed version");
+        assert!(app.diff_rows[4].original_changed);
+        assert!(app.diff_rows[4].modified_changed);
         assert_eq!(app.diff_vertical, 1);
         assert!(app.patch_lines[0].text.contains("+2 / -2 lines"));
-        assert_eq!(app.patch_lines[1].text, "@@ -1,5 +1,5 @@");
-        assert_eq!(app.patch_lines[2].text, "@@ -7,5 +7,5 @@");
+        assert_eq!(app.patch_lines[1].text, "@@ -2,7 +2,7 @@");
+        assert_eq!(app.patch_lines[2].text, "@@ -11,5 +11,5 @@");
         app.active_pane = Pane::Patch;
         app.handle_key(KeyCode::Down, &repo).unwrap();
         assert_eq!(app.selected_patch, 2);
-        assert_eq!(app.diff_vertical, 6);
+        assert_eq!(app.diff_vertical, 10);
+        let second_changed_row = app
+            .diff_rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.original_changed || row.modified_changed)
+            .nth(1)
+            .unwrap()
+            .0;
+        assert_eq!(app.diff_vertical as usize + 3, second_changed_row);
         app.handle_key(KeyCode::Enter, &repo).unwrap();
         assert_eq!(app.active_pane, Pane::Code);
         app.handle_key(KeyCode::Down, &repo).unwrap();
-        assert_eq!(app.diff_vertical, 7);
+        assert_eq!(app.diff_vertical, 11);
         app.handle_key(KeyCode::Down, &repo).unwrap();
-        assert_eq!(app.diff_vertical, 8);
+        assert_eq!(app.diff_vertical, 12);
         app.handle_key(KeyCode::BackTab, &repo).unwrap();
         assert_eq!(app.active_pane, Pane::Patch);
         app.active_pane = Pane::Commits;
