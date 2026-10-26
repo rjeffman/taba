@@ -1,0 +1,11 @@
+[package]
+name = "code-reviewer"
+version = "0.1.0"
+edition = "2024"
+description = "A terminal UI for browsing Git commits and working-tree changes"
+
+[dependencies]
+crossterm = "0.28"
+git2 = "0.20"
+ratatui = "0.29"
+anyhow = "1"
