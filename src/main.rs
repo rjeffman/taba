@@ -130,6 +130,9 @@ struct UiAreas {
     modified: Rect,
 }
 
+const MIN_PANE_HEIGHT: u16 = 7;
+const MIN_TERMINAL_HEIGHT: u16 = MIN_PANE_HEIGHT * 3 + 1;
+
 impl App {
     fn new(repo: &Repository) -> Result<Self> {
         let (unstaged, staged) = load_worktree_changes(repo)?;
@@ -1120,12 +1123,13 @@ fn ui_areas(area: Rect) -> UiAreas {
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(1), Constraint::Length(1)])
         .split(area);
+    let heights = allocate_pane_heights(regions[0].height);
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Percentage(12),
-            Constraint::Percentage(23),
-            Constraint::Percentage(65),
+            Constraint::Length(heights[0]),
+            Constraint::Length(heights[1]),
+            Constraint::Length(heights[2]),
         ])
         .split(regions[0]);
     let file_patch = Layout::default()
@@ -1146,6 +1150,52 @@ fn ui_areas(area: Rect) -> UiAreas {
         original: code[0],
         modified: code[1],
     }
+}
+
+fn allocate_pane_heights(total: u16) -> [u16; 3] {
+    const MIN: usize = MIN_PANE_HEIGHT as usize;
+    let total = usize::from(total);
+    if total < MIN * 3 {
+        return [0; 3];
+    }
+
+    let weights = [12.0_f64, 23.0, 65.0];
+    let mut heights = [0_usize; 3];
+    let mut active = [true; 3];
+    let mut remaining = total as f64;
+
+    loop {
+        let weight_sum: f64 = weights
+            .iter()
+            .zip(active)
+            .filter_map(|(weight, enabled)| enabled.then_some(*weight))
+            .sum();
+        let below_minimum = (0..3)
+            .find(|&index| active[index] && remaining * weights[index] / weight_sum < MIN as f64);
+        if let Some(index) = below_minimum {
+            heights[index] = MIN;
+            active[index] = false;
+            remaining -= MIN as f64;
+            continue;
+        }
+
+        let mut fractions = Vec::new();
+        for index in 0..3 {
+            if active[index] {
+                let exact = remaining * weights[index] / weight_sum;
+                heights[index] = exact.floor() as usize;
+                fractions.push((index, exact.fract()));
+            }
+        }
+        let unassigned = total - heights.iter().sum::<usize>();
+        fractions.sort_by(|left, right| right.1.total_cmp(&left.1));
+        for (index, _) in fractions.into_iter().take(unassigned) {
+            heights[index] += 1;
+        }
+        break;
+    }
+
+    heights.map(|height| height as u16)
 }
 
 fn modal_rect(area: Rect) -> Rect {
@@ -1181,6 +1231,21 @@ fn modal_close_rect(area: Rect) -> Option<Rect> {
 }
 
 fn draw(frame: &mut ratatui::Frame<'_>, app: &mut App) {
+    if frame.area().height < MIN_TERMINAL_HEIGHT {
+        let area = frame.area();
+        let warning = Paragraph::new(format!(
+            "Resize terminal to at least {MIN_TERMINAL_HEIGHT} lines to show all panes."
+        ))
+        .alignment(Alignment::Center)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("Terminal too small"),
+        );
+        frame.render_widget(Clear, area);
+        frame.render_widget(warning, area);
+        return;
+    }
     let areas = ui_areas(frame.area());
 
     draw_history(frame, app, areas.commits);
@@ -1441,6 +1506,13 @@ impl Drop for TerminalSession {
 }
 
 fn run(repo: &Repository) -> Result<()> {
+    let (_, height) = crossterm::terminal::size().context("could not determine terminal size")?;
+    if height < MIN_TERMINAL_HEIGHT {
+        bail!(
+            "terminal is too small ({height} rows); code-reviewer needs at least {MIN_TERMINAL_HEIGHT} rows"
+        );
+    }
+
     let mut app = App::new(repo)?;
 
     enable_raw_mode().context("could not enable raw terminal mode")?;
@@ -1484,8 +1556,10 @@ fn run(repo: &Repository) -> Result<()> {
                 }
                 Event::Mouse(mouse) => {
                     let size = terminal.size()?;
-                    let areas = ui_areas(Rect::new(0, 0, size.width, size.height));
-                    app.handle_mouse(mouse, &areas, repo)?;
+                    if size.height >= MIN_TERMINAL_HEIGHT {
+                        let areas = ui_areas(Rect::new(0, 0, size.width, size.height));
+                        app.handle_mouse(mouse, &areas, repo)?;
+                    }
                 }
                 _ => {}
             }
@@ -1564,7 +1638,10 @@ mod tests {
     use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use git2::{Repository, Signature};
 
-    use super::{App, EntryKind, Pane, Rect, modal_close_rect, sanitize_terminal_text, ui_areas};
+    use super::{
+        App, EntryKind, MIN_TERMINAL_HEIGHT, Pane, Rect, modal_close_rect, sanitize_terminal_text,
+        ui_areas,
+    };
 
     struct TempDirectory(PathBuf);
 
@@ -1593,6 +1670,22 @@ mod tests {
             sanitize_terminal_text("subject\n\u{1b}[31mred\u{7}"),
             "subject\n\\u{001b}[31mred\\u{0007}"
         );
+    }
+
+    #[test]
+    fn panes_keep_five_content_rows_at_supported_terminal_heights() {
+        for height in MIN_TERMINAL_HEIGHT..80 {
+            let areas = ui_areas(Rect::new(0, 0, 120, height));
+            for pane in [
+                areas.commits,
+                areas.files,
+                areas.patch,
+                areas.original,
+                areas.modified,
+            ] {
+                assert!(pane.height.saturating_sub(2) >= 5, "height={height}");
+            }
+        }
     }
 
     #[test]
