@@ -19,7 +19,7 @@ The terminal must be at least 22 lines high to keep five content rows available 
 
 - `Tab`: cycle focus between commits, changed files, patch summary, and the combined original/modified code pane
 - `Shift` + `Tab`: cycle focus to the previous pane
-- `↑` / `↓`: move through lists; selecting a patch hunk jumps both source panes to it
+- `↑` / `↓`: move through lists; in the code pane, move the selected line, keeping it third from the top when possible
 - `Enter` in the commit list: open the selected entry's details modal
 - `Enter` in the patch summary: focus the combined source pane at the selected hunk
 - `←` / `→`: horizontal scroll in the code panes; original and modified scroll together

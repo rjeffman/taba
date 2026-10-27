@@ -115,6 +115,8 @@ struct App {
     original_note: Option<String>,
     modified_note: Option<String>,
     active_pane: Pane,
+    selected_code_row: usize,
+    code_viewport_height: usize,
     diff_vertical: u16,
     diff_horizontal: u16,
 }
@@ -199,6 +201,8 @@ impl App {
             original_note: None,
             modified_note: None,
             active_pane: Pane::Files,
+            selected_code_row: 0,
+            code_viewport_height: 5,
             diff_vertical: 0,
             diff_horizontal: 0,
         };
@@ -252,6 +256,7 @@ impl App {
         self.selected_file = 0;
         self.files_offset = 0;
         self.patch_offset = 0;
+        self.selected_code_row = 0;
         self.diff_vertical = 0;
         self.diff_horizontal = 0;
         self.schedule_comparison_render();
@@ -270,7 +275,8 @@ impl App {
             }];
             self.selected_patch = 0;
             self.patch_offset = 0;
-            self.diff_vertical = 0;
+            self.selected_code_row = 0;
+            self.update_code_scroll();
             self.comparison_pending = false;
             if self.modal.as_ref().is_some_and(|modal| modal.rendering) {
                 self.modal = None;
@@ -310,13 +316,12 @@ impl App {
         self.patch_offset = 0;
         self.original_note = original_note;
         self.modified_note = modified_note;
-        self.diff_vertical = self
+        self.selected_code_row = self
             .diff_rows
             .iter()
             .position(|row| row.original_changed || row.modified_changed)
-            .map_or(0, |line| {
-                line.saturating_sub(3).min(u16::MAX as usize) as u16
-            });
+            .unwrap_or(0);
+        self.update_code_scroll();
         self.comparison_pending = false;
         if self.modal.as_ref().is_some_and(|modal| modal.rendering) {
             self.modal = None;
@@ -410,9 +415,40 @@ impl App {
             .clamp(0, selectable.len().saturating_sub(1) as isize) as usize;
         self.selected_patch = selectable[next];
         if let Some(source_row) = self.patch_lines[self.selected_patch].source_row {
-            self.diff_vertical = source_row.min(u16::MAX as usize) as u16;
+            self.select_code_row(source_row, true);
+        }
+    }
+
+    fn select_code_row(&mut self, row: usize, reset_horizontal: bool) {
+        if self.diff_rows.is_empty() {
+            self.selected_code_row = 0;
+            self.diff_vertical = 0;
+            return;
+        }
+        self.selected_code_row = row.min(self.diff_rows.len() - 1);
+        if reset_horizontal {
             self.diff_horizontal = 0;
         }
+        self.update_code_scroll();
+    }
+
+    fn move_code_selection(&mut self, offset: isize) {
+        if self.diff_rows.is_empty() {
+            return;
+        }
+        let next = (self.selected_code_row as isize)
+            .saturating_add(offset)
+            .clamp(0, self.diff_rows.len().saturating_sub(1) as isize) as usize;
+        self.select_code_row(next, false);
+    }
+
+    fn update_code_scroll(&mut self) {
+        let max_scroll = self
+            .diff_rows
+            .len()
+            .saturating_sub(self.code_viewport_height.max(1));
+        let desired_scroll = self.selected_code_row.saturating_sub(2).min(max_scroll);
+        self.diff_vertical = desired_scroll.min(u16::MAX as usize) as u16;
     }
 
     fn handle_key(&mut self, code: KeyCode, repo: &Repository) -> Result<bool> {
@@ -482,17 +518,13 @@ impl App {
                 Pane::Commits => self.move_selection(-1, repo)?,
                 Pane::Files => self.move_file_selection(-1),
                 Pane::Patch => self.move_patch_selection(-1),
-                Pane::Code => {
-                    self.diff_vertical = self.diff_vertical.saturating_sub(1);
-                }
+                Pane::Code => self.move_code_selection(-1),
             },
             KeyCode::Down => match self.active_pane {
                 Pane::Commits => self.move_selection(1, repo)?,
                 Pane::Files => self.move_file_selection(1),
                 Pane::Patch => self.move_patch_selection(1),
-                Pane::Code => {
-                    self.diff_vertical = self.diff_vertical.saturating_add(1);
-                }
+                Pane::Code => self.move_code_selection(1),
             },
             KeyCode::Left if self.active_pane == Pane::Code => {
                 self.diff_horizontal = self.diff_horizontal.saturating_sub(1);
@@ -507,10 +539,10 @@ impl App {
                 self.move_patch_selection(5);
             }
             KeyCode::PageUp if self.active_pane == Pane::Code => {
-                self.diff_vertical = self.diff_vertical.saturating_sub(10);
+                self.move_code_selection(-10);
             }
             KeyCode::PageDown if self.active_pane == Pane::Code => {
-                self.diff_vertical = self.diff_vertical.saturating_add(10);
+                self.move_code_selection(10);
             }
             KeyCode::Home if self.active_pane == Pane::Commits => {
                 self.move_selection(isize::MIN, repo)?;
@@ -603,13 +635,13 @@ impl App {
                 if point_in(areas.original, x, y) || point_in(areas.modified, x, y) =>
             {
                 self.active_pane = Pane::Code;
-                self.diff_vertical = self.diff_vertical.saturating_sub(1);
+                self.move_code_selection(-1);
             }
             MouseEventKind::ScrollDown
                 if point_in(areas.original, x, y) || point_in(areas.modified, x, y) =>
             {
                 self.active_pane = Pane::Code;
-                self.diff_vertical = self.diff_vertical.saturating_add(1);
+                self.move_code_selection(1);
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some(index) =
@@ -1004,7 +1036,6 @@ fn build_patch_summary(rows: &[AlignedRow]) -> Vec<PatchLine> {
     }];
 
     for (first, last) in hunks {
-        // Keep three context lines visible above the hunk's first changed line.
         let window_start = first.saturating_sub(3);
         let window_end = last.saturating_add(4).min(rows.len());
         let window = &rows[window_start..window_end];
@@ -1020,7 +1051,7 @@ fn build_patch_summary(rows: &[AlignedRow]) -> Vec<PatchLine> {
         let new_range = hunk_range(new_numbers.first().copied().unwrap_or(0), new_numbers.len());
         summary.push(PatchLine {
             text: format!("@@ -{old_range} +{new_range} @@"),
-            source_row: Some(window_start),
+            source_row: Some(first),
         });
     }
 
@@ -1247,6 +1278,11 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &mut App) {
         return;
     }
     let areas = ui_areas(frame.area());
+    let viewport_height = usize::from(areas.original.height.saturating_sub(2)).max(1);
+    if app.code_viewport_height != viewport_height {
+        app.code_viewport_height = viewport_height;
+        app.update_code_scroll();
+    }
 
     draw_history(frame, app, areas.commits);
     draw_file_list(frame, app, areas.files);
@@ -1339,7 +1375,8 @@ fn draw_code_pane(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect, origina
     } else {
         app.diff_rows
             .iter()
-            .map(|row| {
+            .enumerate()
+            .map(|(row_index, row)| {
                 let (number, text, tokens, changed) = if original {
                     (
                         row.original_number,
@@ -1356,10 +1393,15 @@ fn draw_code_pane(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect, origina
                     )
                 };
                 let number = number.map_or_else(|| "     ".to_owned(), |n| format!("{n:>5}"));
-                let background = match (original, changed) {
-                    (true, true) => Color::Rgb(64, 0, 0),
-                    (false, true) => Color::Rgb(0, 64, 0),
-                    (_, false) => Color::Reset,
+                let selected = row_index == app.selected_code_row;
+                let background = if selected {
+                    Color::Rgb(48, 48, 48)
+                } else {
+                    match (original, changed) {
+                        (true, true) => Color::Rgb(64, 0, 0),
+                        (false, true) => Color::Rgb(0, 64, 0),
+                        (_, false) => Color::Reset,
+                    }
                 };
                 let mut spans = vec![
                     Span::styled(number, Style::default().fg(Color::DarkGray).bg(background)),
@@ -1377,6 +1419,15 @@ fn draw_code_pane(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect, origina
                             Style::default().fg(token.color).bg(background),
                         )
                     }));
+                }
+                if selected {
+                    spans.push(Span::styled(
+                        " ".repeat(
+                            usize::from(area.width.saturating_sub(2))
+                                + usize::from(app.diff_horizontal),
+                        ),
+                        Style::default().bg(background),
+                    ));
                 }
                 Line::from(spans).style(Style::default().bg(background))
             })
@@ -1767,7 +1818,7 @@ mod tests {
         assert_eq!(app.diff_rows[4].modified_text, "committed version");
         assert!(app.diff_rows[4].original_changed);
         assert!(app.diff_rows[4].modified_changed);
-        assert_eq!(app.diff_vertical, 1);
+        assert_eq!(app.diff_vertical, 2);
         assert!(app.patch_lines[0].text.contains("+2 / -2 lines"));
         assert_eq!(app.patch_lines[1].text, "@@ -2,7 +2,7 @@");
         assert_eq!(app.patch_lines[2].text, "@@ -11,5 +11,5 @@");
@@ -1787,9 +1838,11 @@ mod tests {
         app.handle_key(KeyCode::Enter, &repo).unwrap();
         assert_eq!(app.active_pane, Pane::Code);
         app.handle_key(KeyCode::Down, &repo).unwrap();
-        assert_eq!(app.diff_vertical, 11);
+        assert_eq!(app.selected_code_row, 14);
+        assert_eq!(app.diff_vertical, 10);
         app.handle_key(KeyCode::Down, &repo).unwrap();
-        assert_eq!(app.diff_vertical, 12);
+        assert_eq!(app.selected_code_row, 14);
+        assert_eq!(app.diff_vertical, 10);
         app.handle_key(KeyCode::BackTab, &repo).unwrap();
         assert_eq!(app.active_pane, Pane::Patch);
         app.active_pane = Pane::Commits;
@@ -1873,6 +1926,7 @@ mod tests {
             &repo,
         )
         .unwrap();
-        assert_eq!(app.diff_vertical, 1);
+        assert_eq!(app.selected_code_row, 0);
+        assert_eq!(app.diff_vertical, 0);
     }
 }
