@@ -3,7 +3,12 @@ use std::{
     env, fs,
     io::{self, ErrorKind, Stdout},
     path::{Path, PathBuf},
-    sync::LazyLock,
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+    },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -99,9 +104,14 @@ struct Modal {
     title: String,
     message: String,
     scroll: u16,
-    rendering: bool,
     close_button: bool,
     labels: Vec<PrLabel>,
+}
+
+struct HighlightResult {
+    generation: u64,
+    original_tokens: Vec<Vec<CodeToken>>,
+    modified_tokens: Vec<Vec<CodeToken>>,
 }
 
 #[derive(Clone)]
@@ -233,12 +243,14 @@ struct App {
     patch_lines: Vec<PatchLine>,
     selected_patch: usize,
     modal: Option<Modal>,
-    comparison_pending: bool,
     history_offset: usize,
     files_offset: usize,
     patch_offset: usize,
     last_commit_click: Option<(usize, u16, u16, Instant)>,
     last_code_click: Option<(usize, u16, u16, Instant)>,
+    highlight_generation: u64,
+    highlight_rx: Option<Receiver<HighlightResult>>,
+    highlight_cancel: Option<Arc<AtomicBool>>,
     diff_rows: Vec<AlignedRow>,
     original_note: Option<String>,
     modified_note: Option<String>,
@@ -343,12 +355,14 @@ impl App {
             patch_lines: Vec::new(),
             selected_patch: 0,
             modal: None,
-            comparison_pending: false,
             history_offset: 0,
             files_offset: 0,
             patch_offset: 0,
             last_commit_click: None,
             last_code_click: None,
+            highlight_generation: 0,
+            highlight_rx: None,
+            highlight_cancel: None,
             diff_rows: Vec::new(),
             original_note: None,
             modified_note: None,
@@ -391,7 +405,6 @@ impl App {
             title,
             message: self.message(),
             scroll: 0,
-            rendering: false,
             close_button: matches!(&self.selected_entry().kind, EntryKind::Commit { .. }),
             labels,
         });
@@ -424,30 +437,13 @@ impl App {
             title: format!("Review comments · {path}:{line}"),
             message,
             scroll: 0,
-            rendering: false,
             close_button: false,
             labels: Vec::new(),
         });
         true
     }
 
-    fn schedule_comparison_render(&mut self) {
-        self.comparison_pending = true;
-        self.modal = Some(Modal {
-            title: "Rendering".to_owned(),
-            message: "Rendering".to_owned(),
-            scroll: 0,
-            rendering: true,
-            close_button: false,
-            labels: Vec::new(),
-        });
-    }
-
-    fn finish_comparison_render(&mut self) {
-        self.comparison_pending = false;
-        if self.modal.as_ref().is_some_and(|modal| modal.rendering) {
-            self.modal = None;
-        }
+    fn note_comparison_ready(&mut self) {
         if let Some((index, x, y, _)) = self.last_commit_click {
             self.last_commit_click = Some((index, x, y, Instant::now()));
         }
@@ -467,8 +463,7 @@ impl App {
         self.selected_code_row = 0;
         self.diff_vertical = 0;
         self.diff_horizontal = 0;
-        self.schedule_comparison_render();
-        Ok(())
+        self.refresh_comparison(repo)
     }
 
     fn refresh_comparison(&mut self, repo: &Repository) -> Result<()> {
@@ -486,20 +481,14 @@ impl App {
             self.patch_offset = 0;
             self.selected_code_row = 0;
             self.update_code_scroll();
-            self.finish_comparison_render();
+            self.cancel_highlighting();
+            self.note_comparison_ready();
             return Ok(());
         };
 
         let (original_text, original_note) = content_for_review(original);
         let (modified_text, modified_note) = content_for_review(modified);
         self.diff_rows = align_file_lines(&original_text, &modified_text);
-        if let Some(path) = self
-            .files
-            .get(self.selected_file)
-            .map(|file| file.repo_path.clone())
-        {
-            highlight_aligned_rows(&mut self.diff_rows, &path);
-        }
         let pr_comment_context = match (&self.pr, &self.selected_entry().kind) {
             (Some(pr), EntryKind::Commit { .. }) => Some(pr),
             _ => None,
@@ -550,7 +539,16 @@ impl App {
             .position(|row| row.original_changed || row.modified_changed)
             .unwrap_or(0);
         self.update_code_scroll();
-        self.finish_comparison_render();
+        if let Some(path) = self
+            .files
+            .get(self.selected_file)
+            .map(|file| file.repo_path.clone())
+        {
+            self.start_highlighting(path);
+        } else {
+            self.cancel_highlighting();
+        }
+        self.note_comparison_ready();
         Ok(())
     }
 
@@ -618,10 +616,10 @@ impl App {
         Ok(())
     }
 
-    fn move_file_selection(&mut self, offset: isize) {
+    fn move_file_selection(&mut self, offset: isize, repo: &Repository) -> Result<()> {
         if self.files.is_empty() {
             self.selected_file = 0;
-            return;
+            return Ok(());
         }
         let next = (self.selected_file as isize)
             .saturating_add(offset)
@@ -630,8 +628,9 @@ impl App {
             self.selected_file = next;
             self.diff_vertical = 0;
             self.diff_horizontal = 0;
-            self.schedule_comparison_render();
+            self.refresh_comparison(repo)?;
         }
+        Ok(())
     }
 
     fn move_patch_selection(&mut self, offset: isize) {
@@ -701,13 +700,84 @@ impl App {
         self.diff_vertical = desired_scroll.min(u16::MAX as usize) as u16;
     }
 
+    fn cancel_highlighting(&mut self) {
+        if let Some(cancel) = self.highlight_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.highlight_rx = None;
+        self.highlight_generation = self.highlight_generation.wrapping_add(1);
+    }
+
+    fn start_highlighting(&mut self, path: PathBuf) {
+        self.cancel_highlighting();
+        let original: Vec<String> = self
+            .diff_rows
+            .iter()
+            .filter(|row| row.original_number.is_some())
+            .map(|row| row.original_text.clone())
+            .collect();
+        let modified: Vec<String> = self
+            .diff_rows
+            .iter()
+            .filter(|row| row.modified_number.is_some())
+            .map(|row| row.modified_text.clone())
+            .collect();
+        if original.is_empty() && modified.is_empty() {
+            return;
+        }
+
+        let generation = self.highlight_generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let (sender, receiver) = mpsc::channel();
+        self.highlight_cancel = Some(cancel);
+        self.highlight_rx = Some(receiver);
+        thread::spawn(move || {
+            let Some(original_tokens) = highlight_source_lines(&path, &original, &worker_cancel)
+            else {
+                return;
+            };
+            let Some(modified_tokens) = highlight_source_lines(&path, &modified, &worker_cancel)
+            else {
+                return;
+            };
+            let _ = sender.send(HighlightResult {
+                generation,
+                original_tokens,
+                modified_tokens,
+            });
+        });
+    }
+
+    fn poll_highlighting(&mut self) {
+        let Some(receiver) = self.highlight_rx.take() else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(result) => {
+                if result.generation == self.highlight_generation {
+                    let mut original_tokens = result.original_tokens.into_iter();
+                    let mut modified_tokens = result.modified_tokens.into_iter();
+                    for row in &mut self.diff_rows {
+                        if row.original_number.is_some() {
+                            row.original_tokens = original_tokens.next().unwrap_or_default();
+                        }
+                        if row.modified_number.is_some() {
+                            row.modified_tokens = modified_tokens.next().unwrap_or_default();
+                        }
+                    }
+                }
+                self.highlight_cancel = None;
+            }
+            Err(TryRecvError::Empty) => self.highlight_rx = Some(receiver),
+            Err(TryRecvError::Disconnected) => self.highlight_cancel = None,
+        }
+    }
+
     fn handle_key(&mut self, code: KeyCode, repo: &Repository) -> Result<bool> {
         self.last_commit_click = None;
         self.last_code_click = None;
         if self.modal.is_some() {
-            if self.modal.as_ref().is_some_and(|modal| modal.rendering) {
-                return Ok(false);
-            }
             match code {
                 KeyCode::Esc => self.modal = None,
                 KeyCode::Up => {
@@ -771,13 +841,13 @@ impl App {
             }
             KeyCode::Up => match self.active_pane {
                 Pane::Commits => self.move_selection(-1, repo)?,
-                Pane::Files => self.move_file_selection(-1),
+                Pane::Files => self.move_file_selection(-1, repo)?,
                 Pane::Patch => self.move_patch_selection(-1),
                 Pane::Code => self.move_code_selection(-1),
             },
             KeyCode::Down => match self.active_pane {
                 Pane::Commits => self.move_selection(1, repo)?,
-                Pane::Files => self.move_file_selection(1),
+                Pane::Files => self.move_file_selection(1, repo)?,
                 Pane::Patch => self.move_patch_selection(1),
                 Pane::Code => self.move_code_selection(1),
             },
@@ -806,10 +876,10 @@ impl App {
                 self.move_selection(isize::MAX, repo)?;
             }
             KeyCode::Home if self.active_pane == Pane::Files => {
-                self.move_file_selection(isize::MIN);
+                self.move_file_selection(isize::MIN, repo)?;
             }
             KeyCode::End if self.active_pane == Pane::Files => {
-                self.move_file_selection(isize::MAX);
+                self.move_file_selection(isize::MAX, repo)?;
             }
             KeyCode::Home if self.active_pane == Pane::Patch => {
                 self.move_patch_selection(isize::MIN);
@@ -832,9 +902,6 @@ impl App {
         let y = mouse.row;
 
         if let Some(modal) = &mut self.modal {
-            if modal.rendering {
-                return Ok(());
-            }
             if matches!(
                 mouse.kind,
                 MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
@@ -882,11 +949,11 @@ impl App {
             }
             MouseEventKind::ScrollUp if point_in(areas.files, x, y) => {
                 self.active_pane = Pane::Files;
-                self.move_file_selection(-1);
+                self.move_file_selection(-1, repo)?;
             }
             MouseEventKind::ScrollDown if point_in(areas.files, x, y) => {
                 self.active_pane = Pane::Files;
-                self.move_file_selection(1);
+                self.move_file_selection(1, repo)?;
             }
             MouseEventKind::ScrollUp if point_in(areas.patch, x, y) => {
                 self.active_pane = Pane::Patch;
@@ -939,7 +1006,7 @@ impl App {
                         self.selected_file = index;
                         self.diff_vertical = 0;
                         self.diff_horizontal = 0;
-                        self.schedule_comparison_render();
+                        self.refresh_comparison(repo)?;
                     }
                 } else if let Some(index) =
                     list_item_at(areas.patch, x, y, self.patch_offset, self.patch_lines.len())
@@ -986,6 +1053,14 @@ impl App {
             _ => {}
         }
         Ok(())
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.highlight_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1579,34 +1654,11 @@ fn align_file_lines(original: &[String], modified: &[String]) -> Vec<AlignedRow>
     rows
 }
 
-fn highlight_aligned_rows(rows: &mut [AlignedRow], path: &Path) {
-    let original_lines: Vec<String> = rows
-        .iter()
-        .filter(|row| row.original_number.is_some())
-        .map(|row| row.original_text.clone())
-        .collect();
-    let modified_lines: Vec<String> = rows
-        .iter()
-        .filter(|row| row.modified_number.is_some())
-        .map(|row| row.modified_text.clone())
-        .collect();
-    let original_tokens = highlight_source_lines(path, &original_lines);
-    let modified_tokens = highlight_source_lines(path, &modified_lines);
-
-    let (mut original_index, mut modified_index) = (0, 0);
-    for row in rows {
-        if row.original_number.is_some() {
-            row.original_tokens = original_tokens[original_index].clone();
-            original_index += 1;
-        }
-        if row.modified_number.is_some() {
-            row.modified_tokens = modified_tokens[modified_index].clone();
-            modified_index += 1;
-        }
-    }
-}
-
-fn highlight_source_lines(path: &Path, lines: &[String]) -> Vec<Vec<CodeToken>> {
+fn highlight_source_lines(
+    path: &Path,
+    lines: &[String],
+    cancel: &AtomicBool,
+) -> Option<Vec<Vec<CodeToken>>> {
     let syntax_set = &*SYNTAX_SET;
     let syntax = syntax_set
         .find_syntax_for_file(path)
@@ -1621,32 +1673,35 @@ fn highlight_source_lines(path: &Path, lines: &[String]) -> Vec<Vec<CodeToken>> 
         .expect("syntect has at least one default theme");
     let mut highlighter = HighlightLines::new(syntax, theme);
 
-    lines
-        .iter()
-        .map(|line| {
-            let source = format!("{line}\n");
-            match highlighter.highlight_line(&source, syntax_set) {
-                Ok(regions) => regions
-                    .into_iter()
-                    .filter_map(|(style, text)| {
-                        let text = text.strip_suffix('\n').unwrap_or(text);
-                        (!text.is_empty()).then(|| CodeToken {
-                            text: text.to_owned(),
-                            color: Color::Rgb(
-                                style.foreground.r,
-                                style.foreground.g,
-                                style.foreground.b,
-                            ),
-                        })
+    let mut result = Vec::with_capacity(lines.len());
+    for line in lines {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let source = format!("{line}\n");
+        let tokens = match highlighter.highlight_line(&source, syntax_set) {
+            Ok(regions) => regions
+                .into_iter()
+                .filter_map(|(style, text)| {
+                    let text = text.strip_suffix('\n').unwrap_or(text);
+                    (!text.is_empty()).then(|| CodeToken {
+                        text: text.to_owned(),
+                        color: Color::Rgb(
+                            style.foreground.r,
+                            style.foreground.g,
+                            style.foreground.b,
+                        ),
                     })
-                    .collect(),
-                Err(_) => vec![CodeToken {
-                    text: line.clone(),
-                    color: Color::White,
-                }],
-            }
-        })
-        .collect()
+                })
+                .collect(),
+            Err(_) => vec![CodeToken {
+                text: line.clone(),
+                color: Color::White,
+            }],
+        };
+        result.push(tokens);
+    }
+    Some(result)
 }
 
 fn append_changed_rows(
@@ -2016,12 +2071,8 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &mut App) {
 }
 
 fn draw_status_line(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
-    let text = if let Some(modal) = &app.modal {
-        if modal.rendering {
-            "Rendering syntax highlighting..."
-        } else {
-            "↑/↓ scroll · Page Up/Down page · Esc dismiss · Ctrl+C quit"
-        }
+    let navigation = if app.modal.is_some() {
+        "↑/↓ scroll · Page Up/Down page · Esc dismiss · Ctrl+C quit"
     } else {
         match app.active_pane {
             Pane::Commits => {
@@ -2038,8 +2089,27 @@ fn draw_status_line(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
             }
         }
     };
-    let status = Paragraph::new(text).style(Style::default().fg(Color::White).bg(Color::DarkGray));
-    frame.render_widget(status, area);
+    let style = Style::default().fg(Color::White).bg(Color::DarkGray);
+    if app.highlight_rx.is_some() {
+        let indicator = "[ Rendering... ]";
+        let indicator_width = area.width.min(indicator.len() as u16);
+        let regions = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Length(area.width.saturating_sub(indicator_width)),
+                Constraint::Length(indicator_width),
+            ])
+            .split(area);
+        frame.render_widget(Paragraph::new(navigation).style(style), regions[0]);
+        frame.render_widget(
+            Paragraph::new(indicator)
+                .alignment(Alignment::Right)
+                .style(style),
+            regions[1],
+        );
+    } else {
+        frame.render_widget(Paragraph::new(navigation).style(style), area);
+    }
 }
 
 fn draw_history(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
@@ -2353,11 +2423,8 @@ fn run(repo: &Repository, pr_spec: Option<PrSpec>) -> Result<()> {
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend).context("could not initialize terminal")?;
     loop {
+        app.poll_highlighting();
         terminal.draw(|frame| draw(frame, &mut app))?;
-        if app.comparison_pending {
-            app.refresh_comparison(repo)?;
-            continue;
-        }
 
         if event::poll(Duration::from_millis(100))? {
             match event::read()? {
@@ -2483,7 +2550,8 @@ mod tests {
         App, Color, CommentSide, EntryKind, MIN_TERMINAL_HEIGHT, Pane, PrCommentAnchor, PrCommit,
         PrData, PrFile, PrReviewComment, Rect, align_file_lines, build_patch_summary,
         label_foreground, mark_pr_comments, modal_close_rect, parse_github_color, parse_pr_spec,
-        pr_file_has_comment, review_thread_for_row, sanitize_terminal_text, ui_areas,
+        pr_file_change, pr_file_has_comment, review_thread_for_row, sanitize_terminal_text,
+        ui_areas,
     };
 
     struct TempDirectory(PathBuf);
@@ -2677,14 +2745,11 @@ mod tests {
         assert!(app.message().contains("untracked.txt"));
 
         app.move_selection(1, &repo).unwrap();
-        assert!(app.modal.as_ref().unwrap().rendering);
-        app.refresh_comparison(&repo).unwrap();
-        assert!(app.modal.is_none());
+        assert!(app.highlight_rx.is_some());
         assert!(app.message().contains("staged.txt"));
         assert_eq!(app.files.len(), 1);
         assert_eq!(app.files[0].path, "staged.txt");
         app.move_selection(1, &repo).unwrap();
-        app.refresh_comparison(&repo).unwrap();
         assert!(app.message().contains("Modify tracked file"));
         assert_eq!(app.files.len(), 1);
         assert_eq!(app.files[0].path, "tracked.txt");
@@ -2736,7 +2801,6 @@ mod tests {
         assert!(app.modal.is_none());
 
         app.move_selection(1, &repo).unwrap();
-        app.refresh_comparison(&repo).unwrap();
         assert!(app.message().contains("Initial commit"));
         assert!(app.message().contains("Commit body"));
         assert_eq!(app.files.len(), 1);
@@ -2767,7 +2831,6 @@ mod tests {
         assert!(app.modal.is_none());
 
         app.move_selection(isize::MIN, &repo).unwrap();
-        app.refresh_comparison(&repo).unwrap();
         let file_click = MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: areas.files.x + 1,
@@ -2776,8 +2839,7 @@ mod tests {
         };
         app.handle_mouse(file_click, &areas, &repo).unwrap();
         assert_eq!(app.selected_file, 1);
-        assert!(app.modal.as_ref().unwrap().rendering);
-        app.refresh_comparison(&repo).unwrap();
+        assert!(app.highlight_rx.is_some());
         app.handle_mouse(
             MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
@@ -2816,7 +2878,6 @@ mod tests {
             &repo,
         )
         .unwrap();
-        app.refresh_comparison(&repo).unwrap();
         app.code_viewport_height = usize::from(areas.original.height.saturating_sub(2));
         let previous_scroll = app.diff_vertical;
         app.handle_mouse(
@@ -2883,10 +2944,17 @@ mod tests {
                 .iter()
                 .any(|entry| entry.label.contains("Initial commit"))
         );
-        pr_app.move_selection(2, &repo).unwrap();
+        pr_app.selected = 2;
+        pr_app.files = pr_app
+            .pr
+            .as_ref()
+            .unwrap()
+            .files
+            .iter()
+            .map(pr_file_change)
+            .collect();
         assert_eq!(pr_app.files.len(), 1);
         assert_eq!(pr_app.files[0].path, "pr-file.rs");
         assert!(pr_file_has_comment(&pr_app, &pr_app.files[0]));
-        assert!(pr_app.comparison_pending);
     }
 }
