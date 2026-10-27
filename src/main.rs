@@ -248,6 +248,16 @@ impl App {
         });
     }
 
+    fn finish_comparison_render(&mut self) {
+        self.comparison_pending = false;
+        if self.modal.as_ref().is_some_and(|modal| modal.rendering) {
+            self.modal = None;
+        }
+        if let Some((index, x, y, _)) = self.last_commit_click {
+            self.last_commit_click = Some((index, x, y, Instant::now()));
+        }
+    }
+
     fn refresh_files(&mut self, repo: &Repository) -> Result<()> {
         self.files = match &self.selected_entry().kind {
             EntryKind::Unstaged(changes) | EntryKind::Staged(changes) => changes.clone(),
@@ -277,10 +287,7 @@ impl App {
             self.patch_offset = 0;
             self.selected_code_row = 0;
             self.update_code_scroll();
-            self.comparison_pending = false;
-            if self.modal.as_ref().is_some_and(|modal| modal.rendering) {
-                self.modal = None;
-            }
+            self.finish_comparison_render();
             return Ok(());
         };
 
@@ -322,10 +329,7 @@ impl App {
             .position(|row| row.original_changed || row.modified_changed)
             .unwrap_or(0);
         self.update_code_scroll();
-        self.comparison_pending = false;
-        if self.modal.as_ref().is_some_and(|modal| modal.rendering) {
-            self.modal = None;
-        }
+        self.finish_comparison_render();
         Ok(())
     }
 
@@ -440,6 +444,18 @@ impl App {
             .saturating_add(offset)
             .clamp(0, self.diff_rows.len().saturating_sub(1) as isize) as usize;
         self.select_code_row(next, false);
+    }
+
+    fn select_code_row_from_mouse(&mut self, row: usize, row_in_view: usize) {
+        if self.diff_rows.is_empty() {
+            return;
+        }
+        self.selected_code_row = row.min(self.diff_rows.len() - 1);
+        let near_top = row_in_view < 2;
+        let near_bottom = self.code_viewport_height.saturating_sub(row_in_view) < 3;
+        if near_top || near_bottom {
+            self.update_code_scroll();
+        }
     }
 
     fn update_code_scroll(&mut self) {
@@ -602,8 +618,11 @@ impl App {
             return Ok(());
         }
 
-        if mouse.kind != MouseEventKind::Down(MouseButton::Left) || !point_in(areas.commits, x, y) {
-            self.last_commit_click = None;
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
+                if point_in(areas.commits, x, y) => {}
+            MouseEventKind::Moved => {}
+            _ => self.last_commit_click = None,
         }
 
         match mouse.kind {
@@ -686,6 +705,16 @@ impl App {
                     }
                 } else if point_in(areas.original, x, y) || point_in(areas.modified, x, y) {
                     self.active_pane = Pane::Code;
+                    let area = if point_in(areas.original, x, y) {
+                        areas.original
+                    } else {
+                        areas.modified
+                    };
+                    if y > area.y && y < area.y.saturating_add(area.height).saturating_sub(1) {
+                        let row_in_view = usize::from(y - area.y - 1);
+                        let row = usize::from(self.diff_vertical) + row_in_view;
+                        self.select_code_row_from_mouse(row, row_in_view);
+                    }
                 }
             }
             _ => {}
@@ -1314,7 +1343,7 @@ fn draw_status_line(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
                 "↑/↓ select hunk and jump · Page Up/Down ±5 hunks · Enter review · Tab next · Shift+Tab previous · q/Esc quit"
             }
             Pane::Code => {
-                "↑/↓ scroll both code panes · ←/→ horizontal scroll · Page Up/Down page · Tab next · Shift+Tab previous · q/Esc quit"
+                "↑/↓ move line · click to select · wheel moves both views · ←/→ horizontal · Page Up/Down page · Tab next · Shift+Tab previous · q/Esc quit"
             }
         }
     };
@@ -1928,5 +1957,33 @@ mod tests {
         .unwrap();
         assert_eq!(app.selected_code_row, 0);
         assert_eq!(app.diff_vertical, 0);
+
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: areas.files.x + 1,
+                row: areas.files.y + 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            &areas,
+            &repo,
+        )
+        .unwrap();
+        app.refresh_comparison(&repo).unwrap();
+        app.code_viewport_height = usize::from(areas.original.height.saturating_sub(2));
+        let previous_scroll = app.diff_vertical;
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: areas.original.x + 1,
+                row: areas.original.y + 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            &areas,
+            &repo,
+        )
+        .unwrap();
+        assert_eq!(app.selected_code_row, usize::from(previous_scroll) + 4);
+        assert_eq!(app.diff_vertical, previous_scroll);
     }
 }
