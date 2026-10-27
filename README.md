@@ -24,3 +24,5 @@ The top pane always starts with `UNSTAGED` and `STAGED`, followed by commits fro
 - `Page Up` / `Page Down`: move five hunks in the patch summary, or scroll a code pane / modal by ten lines
 - `Home` / `End`: select the first / last item in the active list
 - `q`: quit; `Esc`: dismiss the modal, or quit when no modal is open
+- Mouse: click commits, files, or patch hunks to select; double-click a commit to open its message; click `[Close]` to dismiss
+- Scroll wheel over either code pane: scroll both panes one line at a time

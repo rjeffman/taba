@@ -3,12 +3,15 @@ use std::{
     io::{self, ErrorKind, Stdout},
     path::{Path, PathBuf},
     sync::LazyLock,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+        MouseButton, MouseEvent, MouseEventKind,
+    },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -16,7 +19,7 @@ use git2::{Delta, ErrorCode, Oid, Repository, Sort, Status, StatusOptions, Tree}
 use ratatui::{
     Terminal,
     backend::CrosstermBackend,
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
@@ -92,6 +95,7 @@ struct Modal {
     message: String,
     scroll: u16,
     rendering: bool,
+    close_button: bool,
 }
 
 struct App {
@@ -103,12 +107,27 @@ struct App {
     selected_patch: usize,
     modal: Option<Modal>,
     comparison_pending: bool,
+    history_offset: usize,
+    files_offset: usize,
+    patch_offset: usize,
+    last_commit_click: Option<(usize, u16, u16, Instant)>,
     diff_rows: Vec<AlignedRow>,
     original_note: Option<String>,
     modified_note: Option<String>,
     active_pane: Pane,
     diff_vertical: u16,
     diff_horizontal: u16,
+}
+
+#[derive(Clone, Copy)]
+struct UiAreas {
+    content: Rect,
+    status: Rect,
+    commits: Rect,
+    files: Rect,
+    patch: Rect,
+    original: Rect,
+    modified: Rect,
 }
 
 impl App {
@@ -169,6 +188,10 @@ impl App {
             selected_patch: 0,
             modal: None,
             comparison_pending: false,
+            history_offset: 0,
+            files_offset: 0,
+            patch_offset: 0,
+            last_commit_click: None,
             diff_rows: Vec::new(),
             original_note: None,
             modified_note: None,
@@ -203,6 +226,7 @@ impl App {
             message: self.message(),
             scroll: 0,
             rendering: false,
+            close_button: matches!(&self.selected_entry().kind, EntryKind::Commit { .. }),
         });
     }
 
@@ -213,6 +237,7 @@ impl App {
             message: "Rendering".to_owned(),
             scroll: 0,
             rendering: true,
+            close_button: false,
         });
     }
 
@@ -222,6 +247,8 @@ impl App {
             EntryKind::Commit { id, .. } => load_commit_files(repo, id)?,
         };
         self.selected_file = 0;
+        self.files_offset = 0;
+        self.patch_offset = 0;
         self.diff_vertical = 0;
         self.diff_horizontal = 0;
         self.schedule_comparison_render();
@@ -239,6 +266,7 @@ impl App {
                 source_row: None,
             }];
             self.selected_patch = 0;
+            self.patch_offset = 0;
             self.diff_vertical = 0;
             self.comparison_pending = false;
             if self.modal.as_ref().is_some_and(|modal| modal.rendering) {
@@ -276,6 +304,7 @@ impl App {
             .iter()
             .position(|line| line.source_row.is_some())
             .unwrap_or(0);
+        self.patch_offset = 0;
         self.original_note = original_note;
         self.modified_note = modified_note;
         self.diff_vertical = self
@@ -502,6 +531,152 @@ impl App {
         }
         Ok(false)
     }
+
+    fn handle_mouse(
+        &mut self,
+        mouse: MouseEvent,
+        areas: &UiAreas,
+        repo: &Repository,
+    ) -> Result<()> {
+        let x = mouse.column;
+        let y = mouse.row;
+
+        if let Some(modal) = &mut self.modal {
+            if modal.rendering {
+                return Ok(());
+            }
+            if matches!(
+                mouse.kind,
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+            ) && point_in(modal_rect(areas.content), x, y)
+            {
+                modal.scroll = match mouse.kind {
+                    MouseEventKind::ScrollUp => modal.scroll.saturating_sub(1),
+                    MouseEventKind::ScrollDown => modal.scroll.saturating_add(1),
+                    _ => modal.scroll,
+                };
+            } else if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && modal
+                    .close_button
+                    .then(|| modal_close_rect(areas.content))
+                    .flatten()
+                    .is_some_and(|button| point_in(button, x, y))
+            {
+                self.modal = None;
+            }
+            return Ok(());
+        }
+
+        if mouse.kind != MouseEventKind::Down(MouseButton::Left) || !point_in(areas.commits, x, y) {
+            self.last_commit_click = None;
+        }
+
+        match mouse.kind {
+            MouseEventKind::ScrollUp if point_in(areas.commits, x, y) => {
+                self.active_pane = Pane::Commits;
+                self.move_selection(-1, repo)?;
+            }
+            MouseEventKind::ScrollDown if point_in(areas.commits, x, y) => {
+                self.active_pane = Pane::Commits;
+                self.move_selection(1, repo)?;
+            }
+            MouseEventKind::ScrollUp if point_in(areas.files, x, y) => {
+                self.active_pane = Pane::Files;
+                self.move_file_selection(-1);
+            }
+            MouseEventKind::ScrollDown if point_in(areas.files, x, y) => {
+                self.active_pane = Pane::Files;
+                self.move_file_selection(1);
+            }
+            MouseEventKind::ScrollUp if point_in(areas.patch, x, y) => {
+                self.active_pane = Pane::Patch;
+                self.move_patch_selection(-1);
+            }
+            MouseEventKind::ScrollDown if point_in(areas.patch, x, y) => {
+                self.active_pane = Pane::Patch;
+                self.move_patch_selection(1);
+            }
+            MouseEventKind::ScrollUp
+                if point_in(areas.original, x, y) || point_in(areas.modified, x, y) =>
+            {
+                self.active_pane = Pane::Code;
+                self.diff_vertical = self.diff_vertical.saturating_sub(1);
+            }
+            MouseEventKind::ScrollDown
+                if point_in(areas.original, x, y) || point_in(areas.modified, x, y) =>
+            {
+                self.active_pane = Pane::Code;
+                self.diff_vertical = self.diff_vertical.saturating_add(1);
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(index) =
+                    list_item_at(areas.commits, x, y, self.history_offset, self.entries.len())
+                {
+                    let is_commit = matches!(&self.entries[index].kind, EntryKind::Commit { .. });
+                    let now = Instant::now();
+                    let double_click = is_commit
+                        && self.last_commit_click.take().is_some_and(
+                            |(previous, old_x, old_y, time)| {
+                                previous == index
+                                    && old_x == x
+                                    && old_y == y
+                                    && now.duration_since(time) <= Duration::from_millis(500)
+                            },
+                        );
+                    if !is_commit || !double_click {
+                        self.last_commit_click = is_commit.then_some((index, x, y, now));
+                    }
+                    self.active_pane = Pane::Commits;
+                    self.move_selection(index as isize - self.selected as isize, repo)?;
+                    if double_click {
+                        self.open_selected_modal();
+                    }
+                } else if let Some(index) =
+                    list_item_at(areas.files, x, y, self.files_offset, self.files.len())
+                {
+                    self.active_pane = Pane::Files;
+                    if index != self.selected_file {
+                        self.selected_file = index;
+                        self.diff_vertical = 0;
+                        self.diff_horizontal = 0;
+                        self.schedule_comparison_render();
+                    }
+                } else if let Some(index) =
+                    list_item_at(areas.patch, x, y, self.patch_offset, self.patch_lines.len())
+                {
+                    self.active_pane = Pane::Patch;
+                    if self.patch_lines[index].source_row.is_some() {
+                        self.selected_patch = index;
+                        self.move_patch_selection(0);
+                    }
+                } else if point_in(areas.original, x, y) || point_in(areas.modified, x, y) {
+                    self.active_pane = Pane::Code;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn point_in(area: Rect, x: u16, y: u16) -> bool {
+    x >= area.x
+        && x < area.x.saturating_add(area.width)
+        && y >= area.y
+        && y < area.y.saturating_add(area.height)
+}
+
+fn list_item_at(area: Rect, x: u16, y: u16, offset: usize, item_count: usize) -> Option<usize> {
+    if area.width < 3 || area.height < 3 || x <= area.x || y <= area.y {
+        return None;
+    }
+    let right = area.x.saturating_add(area.width).saturating_sub(1);
+    let bottom = area.y.saturating_add(area.height).saturating_sub(1);
+    if x >= right || y >= bottom {
+        return None;
+    }
+    let index = offset + usize::from(y - area.y - 1);
+    (index < item_count).then_some(index)
 }
 
 fn load_worktree_changes(repo: &Repository) -> Result<(Vec<Change>, Vec<Change>)> {
@@ -940,12 +1115,12 @@ fn sanitize_terminal_text(text: &str) -> String {
         .collect()
 }
 
-fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
+fn ui_areas(area: Rect) -> UiAreas {
     let regions = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(1), Constraint::Length(1)])
-        .split(frame.area());
-    let areas = Layout::default()
+        .split(area);
+    let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Percentage(12),
@@ -953,14 +1128,70 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
             Constraint::Percentage(65),
         ])
         .split(regions[0]);
+    let file_patch = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(rows[1]);
+    let code = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(rows[2]);
 
-    draw_history(frame, app, areas[0]);
-    draw_files_and_patch(frame, app, areas[1]);
-    draw_comparison(frame, app, areas[2]);
-    if let Some(modal) = &app.modal {
-        draw_modal(frame, modal, regions[0]);
+    UiAreas {
+        content: regions[0],
+        status: regions[1],
+        commits: rows[0],
+        files: file_patch[0],
+        patch: file_patch[1],
+        original: code[0],
+        modified: code[1],
     }
-    draw_status_line(frame, app, regions[1]);
+}
+
+fn modal_rect(area: Rect) -> Rect {
+    let width = (area.width.saturating_mul(65) / 100).max(1).min(area.width);
+    let height = (area.height.saturating_mul(50) / 100)
+        .max(1)
+        .min(area.height);
+    Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    }
+}
+
+fn modal_close_rect(area: Rect) -> Option<Rect> {
+    let inner = Block::default()
+        .borders(Borders::ALL)
+        .inner(modal_rect(area));
+    if inner.width < 7 || inner.height < 1 {
+        return None;
+    }
+    let button_row = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .split(inner)[1];
+    Some(Rect {
+        x: button_row.x + button_row.width.saturating_sub(7),
+        y: button_row.y,
+        width: 7.min(button_row.width),
+        height: 1,
+    })
+}
+
+fn draw(frame: &mut ratatui::Frame<'_>, app: &mut App) {
+    let areas = ui_areas(frame.area());
+
+    draw_history(frame, app, areas.commits);
+    draw_file_list(frame, app, areas.files);
+    draw_patch(frame, app, areas.patch);
+    draw_code_pane(frame, app, areas.original, true);
+    draw_code_pane(frame, app, areas.modified, false);
+    if let Some(modal) = &app.modal {
+        draw_modal(frame, modal, areas.content);
+    }
+    draw_status_line(frame, app, areas.status);
 }
 
 fn draw_status_line(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
@@ -990,7 +1221,7 @@ fn draw_status_line(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
     frame.render_widget(status, area);
 }
 
-fn draw_history(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
+fn draw_history(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
     let active = app.active_pane == Pane::Commits;
     let border_color = if active { Color::Cyan } else { Color::DarkGray };
     let block = Block::default()
@@ -1012,18 +1243,11 @@ fn draw_history(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
                 .bg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         );
-    let mut state = ListState::default();
-    state.select(Some(app.selected));
+    let mut state = ListState::default()
+        .with_offset(app.history_offset)
+        .with_selected(Some(app.selected));
     frame.render_stateful_widget(list, area, &mut state);
-}
-
-fn draw_comparison(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
-    let panes = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(area);
-    draw_code_pane(frame, app, panes[0], true);
-    draw_code_pane(frame, app, panes[1], false);
+    app.history_offset = state.offset();
 }
 
 fn draw_code_pane(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect, original: bool) {
@@ -1100,40 +1324,38 @@ fn draw_code_pane(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect, origina
 }
 
 fn draw_modal(frame: &mut ratatui::Frame<'_>, modal: &Modal, area: Rect) {
-    let width = (area.width.saturating_mul(65) / 100).max(1).min(area.width);
-    let height = (area.height.saturating_mul(50) / 100)
-        .max(1)
-        .min(area.height);
-    let popup = Rect {
-        x: area.x + (area.width - width) / 2,
-        y: area.y + (area.height - height) / 2,
-        width,
-        height,
-    };
+    let popup = modal_rect(area);
     frame.render_widget(Clear, popup);
     let block = Block::default()
         .borders(Borders::ALL)
         .style(Style::default().fg(Color::White).bg(Color::Rgb(20, 20, 20)))
         .border_style(Style::default().fg(Color::Cyan))
         .title(format!(" {} ", modal.title));
+    frame.render_widget(block.clone(), popup);
+    let inner = block.inner(popup);
+    let (message_area, close_area) = if modal.close_button {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(1), Constraint::Length(1)])
+            .split(inner);
+        (rows[0], Some(rows[1]))
+    } else {
+        (inner, None)
+    };
     let message = Paragraph::new(modal.message.as_str())
-        .block(block)
         .style(Style::default().fg(Color::White).bg(Color::Rgb(20, 20, 20)))
         .wrap(Wrap { trim: false })
         .scroll((modal.scroll, 0));
-    frame.render_widget(message, popup);
+    frame.render_widget(message, message_area);
+    if let Some(close_area) = close_area {
+        let close = Paragraph::new("[Close]")
+            .alignment(Alignment::Right)
+            .style(Style::default().fg(Color::White).bg(Color::Rgb(20, 20, 20)));
+        frame.render_widget(close, close_area);
+    }
 }
 
-fn draw_files_and_patch(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
-    let panes = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(area);
-    draw_file_list(frame, app, panes[0]);
-    draw_patch(frame, app, panes[1]);
-}
-
-fn draw_file_list(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
+fn draw_file_list(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
     let active = app.active_pane == Pane::Files;
     let border_color = if active { Color::Cyan } else { Color::DarkGray };
     let block = Block::default()
@@ -1158,14 +1380,15 @@ fn draw_file_list(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
                 .bg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         );
-    let mut state = ListState::default();
+    let mut state = ListState::default().with_offset(app.files_offset);
     if !app.files.is_empty() {
         state.select(Some(app.selected_file));
     }
     frame.render_stateful_widget(list, area, &mut state);
+    app.files_offset = state.offset();
 }
 
-fn draw_patch(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
+fn draw_patch(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
     let active = app.active_pane == Pane::Patch;
     let border_color = if active { Color::Cyan } else { Color::DarkGray };
     let path = app
@@ -1190,7 +1413,7 @@ fn draw_patch(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
                 .bg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         );
-    let mut state = ListState::default();
+    let mut state = ListState::default().with_offset(app.patch_offset);
     if app
         .patch_lines
         .get(app.selected_patch)
@@ -1199,6 +1422,7 @@ fn draw_patch(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
         state.select(Some(app.selected_patch));
     }
     frame.render_stateful_widget(list, area, &mut state);
+    app.patch_offset = state.offset();
 }
 
 struct TerminalSession;
@@ -1207,7 +1431,12 @@ impl Drop for TerminalSession {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
         let mut stdout = io::stdout();
-        let _ = execute!(stdout, LeaveAlternateScreen, crossterm::cursor::Show);
+        let _ = execute!(
+            stdout,
+            DisableMouseCapture,
+            LeaveAlternateScreen,
+            crossterm::cursor::Show
+        );
     }
 }
 
@@ -1217,32 +1446,48 @@ fn run(repo: &Repository) -> Result<()> {
     enable_raw_mode().context("could not enable raw terminal mode")?;
     let _session = TerminalSession;
     let mut stdout: Stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, crossterm::cursor::Hide)
-        .context("could not enter alternate screen")?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        crossterm::cursor::Hide,
+        EnableMouseCapture
+    )
+    .context("could not enter alternate screen")?;
 
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend).context("could not initialize terminal")?;
     loop {
-        terminal.draw(|frame| draw(frame, &app))?;
+        terminal.draw(|frame| draw(frame, &mut app))?;
         if app.comparison_pending {
             app.refresh_comparison(repo)?;
             continue;
         }
 
-        if event::poll(Duration::from_millis(100))?
-            && let Event::Key(key) = event::read()?
-            && key.kind != KeyEventKind::Release
-        {
-            if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                break;
-            }
-            let code = if key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT) {
-                KeyCode::BackTab
-            } else {
-                key.code
-            };
-            if app.handle_key(code, repo)? {
-                break;
+        if event::poll(Duration::from_millis(100))? {
+            match event::read()? {
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    if key.code == KeyCode::Char('c')
+                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                    {
+                        break;
+                    }
+                    let code = if key.code == KeyCode::Tab
+                        && key.modifiers.contains(KeyModifiers::SHIFT)
+                    {
+                        KeyCode::BackTab
+                    } else {
+                        key.code
+                    };
+                    if app.handle_key(code, repo)? {
+                        break;
+                    }
+                }
+                Event::Mouse(mouse) => {
+                    let size = terminal.size()?;
+                    let areas = ui_areas(Rect::new(0, 0, size.width, size.height));
+                    app.handle_mouse(mouse, &areas, repo)?;
+                }
+                _ => {}
             }
         }
     }
@@ -1316,10 +1561,10 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use crossterm::event::KeyCode;
+    use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use git2::{Repository, Signature};
 
-    use super::{App, EntryKind, Pane, sanitize_terminal_text};
+    use super::{App, EntryKind, Pane, Rect, modal_close_rect, sanitize_terminal_text, ui_areas};
 
     struct TempDirectory(PathBuf);
 
@@ -1475,5 +1720,66 @@ mod tests {
         assert_eq!(app.files.len(), 1);
         assert_eq!(app.files[0].path, "tracked.txt");
         assert_eq!(app.files[0].code, 'A');
+
+        let areas = ui_areas(Rect::new(0, 0, 120, 120));
+        let commit_click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: areas.commits.x + 1,
+            row: areas.commits.y + 4,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_mouse(commit_click, &areas, &repo).unwrap();
+        app.handle_mouse(commit_click, &areas, &repo).unwrap();
+        assert!(app.modal.as_ref().unwrap().close_button);
+        let close_button = modal_close_rect(areas.content).unwrap();
+        app.handle_mouse(
+            MouseEvent {
+                column: close_button.x,
+                row: close_button.y,
+                ..commit_click
+            },
+            &areas,
+            &repo,
+        )
+        .unwrap();
+        assert!(app.modal.is_none());
+
+        app.move_selection(isize::MIN, &repo).unwrap();
+        app.refresh_comparison(&repo).unwrap();
+        let file_click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: areas.files.x + 1,
+            row: areas.files.y + 2,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_mouse(file_click, &areas, &repo).unwrap();
+        assert_eq!(app.selected_file, 1);
+        assert!(app.modal.as_ref().unwrap().rendering);
+        app.refresh_comparison(&repo).unwrap();
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: areas.patch.x + 1,
+                row: areas.patch.y + 2,
+                modifiers: KeyModifiers::NONE,
+            },
+            &areas,
+            &repo,
+        )
+        .unwrap();
+        assert_eq!(app.active_pane, Pane::Patch);
+        assert_eq!(app.selected_patch, 1);
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: areas.original.x + 1,
+                row: areas.original.y + 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            &areas,
+            &repo,
+        )
+        .unwrap();
+        assert_eq!(app.diff_vertical, 1);
     }
 }
