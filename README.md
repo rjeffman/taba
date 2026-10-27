@@ -6,12 +6,15 @@ A small terminal UI for browsing a Git repository's current changes and commit h
 
 ```sh
 cargo run --bin code-reviewer -- <REPOSITORY_PATH>
+cargo run --bin code-reviewer -- --pr OWNER/REPO:NUM <REPOSITORY_PATH>
 cargo run --bin code-reviewer -- --help
 ```
 
 `REPOSITORY_PATH` is required and may be absolute or relative to the current directory. Starting without a path prints usage. `-h` and `--help` display the available options.
 
-The top pane always starts with `UNSTAGED` and `STAGED`, followed by commits from newest to oldest. The next row places the changed-file list beside a patch summary for the selected file. The patch summary shows hunk line ranges and added/deleted line counts, without patch contents. Below it, `Original` and `Modified` panes show the selected file side by side with syntax highlighting and synchronized scrolling. Changed lines have dark red/green backgrounds. Press `Enter` in the commit list to show the selected commit message in a centered, scrollable modal; press `Esc` to dismiss it. Contextual navigation hints appear in the terminal's bottom status line.
+`--pr OWNER/REPO:NUM` loads public pull-request commits, files, patches, labels, review comments, and base/head file contents from GitHub without authentication or external commands. In PR mode the commit list shows PR commits instead of local history, with each commit's review-comment count; `UNSTAGED` and `STAGED` still reflect the local repository. Files, lines, and hunks with comments are marked with `💬`. Labels appear as colored badges in commit-message modals. Press `Enter` or double-click a marked source line to open its review-comment thread.
+
+The top pane always starts with `UNSTAGED` and `STAGED`, followed by local commits or PR commits from newest to oldest. The next row places the changed-file list beside a patch summary for the selected file. The patch summary shows hunk line ranges and added/deleted line counts, without patch contents. Below it, `Original` and `Modified` panes show the selected file side by side with syntax highlighting and synchronized scrolling. Changed lines have dark red/green backgrounds. Press `Enter` in the commit list to show the selected commit message in a centered, scrollable modal; press `Esc` to dismiss it. Contextual navigation hints appear in the terminal's bottom status line.
 
 The terminal must be at least 22 lines high to keep five content rows available in every pane. Pane heights otherwise stay as close as possible to their current proportions.
 
@@ -22,9 +25,10 @@ The terminal must be at least 22 lines high to keep five content rows available 
 - `↑` / `↓`: move through lists; in the code pane, move the selected line, keeping it third from the top when possible
 - `Enter` in the commit list: open the selected entry's details modal
 - `Enter` in the patch summary: focus the combined source pane at the selected hunk
+- `Enter` in the source pane: open the selected line's review-comment thread when available
 - `←` / `→`: horizontal scroll in the code panes; original and modified scroll together
 - `Page Up` / `Page Down`: move five hunks in the patch summary, or scroll a code pane / modal by ten lines
 - `Home` / `End`: select the first / last item in the active list
 - `q`: quit; `Esc`: dismiss the modal, or quit when no modal is open
-- Mouse: click commits, files, patch hunks, or source lines to select; double-click a commit to open its message; click `[Close]` to dismiss
+- Mouse: click commits, files, patch hunks, or source lines to select; double-click a commit to open its message or a commented line to open its thread; click `[Close]` to dismiss
 - Scroll wheel over either code pane: scroll both panes one line at a time

@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     env, fs,
     io::{self, ErrorKind, Stdout},
     path::{Path, PathBuf},
@@ -24,6 +25,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
+use serde::Deserialize;
 use similar::{ChangeTag, TextDiff};
 use syntect::{easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet};
 
@@ -46,10 +48,12 @@ struct AlignedRow {
     original_text: String,
     original_changed: bool,
     original_tokens: Vec<CodeToken>,
+    original_has_comment: bool,
     modified_number: Option<usize>,
     modified_text: String,
     modified_changed: bool,
     modified_tokens: Vec<CodeToken>,
+    modified_has_comment: bool,
 }
 
 #[derive(Clone)]
@@ -69,6 +73,7 @@ struct FileVersions {
 struct PatchLine {
     text: String,
     source_row: Option<usize>,
+    commented: bool,
 }
 
 enum EntryKind {
@@ -96,11 +101,133 @@ struct Modal {
     scroll: u16,
     rendering: bool,
     close_button: bool,
+    labels: Vec<PrLabel>,
+}
+
+#[derive(Clone)]
+struct PrLabel {
+    name: String,
+    background: Color,
+    foreground: Color,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommentSide {
+    Left,
+    Right,
+}
+
+struct PrCommentAnchor {
+    line: u32,
+    side: CommentSide,
+}
+
+struct PrReviewComment {
+    id: u64,
+    in_reply_to_id: Option<u64>,
+    line: Option<u32>,
+    side: CommentSide,
+    body: String,
+    author: String,
+    created_at: String,
+}
+
+struct PrData {
+    owner: String,
+    repository: String,
+    head_sha: String,
+    base_sha: String,
+    commits: Vec<PrCommit>,
+    files: Vec<PrFile>,
+    labels: Vec<PrLabel>,
+    comments: HashMap<String, Vec<PrCommentAnchor>>,
+    review_comments: HashMap<String, Vec<PrReviewComment>>,
+    review_comment_counts: HashMap<String, usize>,
+    client: reqwest::blocking::Client,
+}
+
+struct PrCommit {
+    sha: String,
+    message: String,
+}
+
+struct PrFile {
+    filename: String,
+    previous_filename: Option<String>,
+    status: String,
+    additions: u32,
+    deletions: u32,
+    patch: Option<String>,
+}
+
+struct PrSpec {
+    owner: String,
+    repository: String,
+    number: u64,
+}
+
+#[derive(Deserialize)]
+struct GithubPullRequest {
+    head: GithubBranch,
+    base: GithubBranch,
+    labels: Vec<GithubLabel>,
+}
+
+#[derive(Deserialize)]
+struct GithubBranch {
+    sha: String,
+}
+
+#[derive(Deserialize)]
+struct GithubLabel {
+    name: String,
+    color: String,
+}
+
+#[derive(Deserialize)]
+struct GithubPullRequestCommit {
+    sha: String,
+    commit: GithubCommitData,
+}
+
+#[derive(Deserialize)]
+struct GithubCommitData {
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct GithubPullRequestFile {
+    filename: String,
+    previous_filename: Option<String>,
+    status: String,
+    additions: u32,
+    deletions: u32,
+    patch: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GithubReviewComment {
+    id: u64,
+    in_reply_to_id: Option<u64>,
+    path: String,
+    line: Option<u32>,
+    side: Option<String>,
+    body: String,
+    user: Option<GithubUser>,
+    created_at: String,
+    commit_id: Option<String>,
+    original_commit_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GithubUser {
+    login: String,
 }
 
 struct App {
     entries: Vec<Entry>,
     selected: usize,
+    pr: Option<PrData>,
     files: Vec<Change>,
     selected_file: usize,
     patch_lines: Vec<PatchLine>,
@@ -111,6 +238,7 @@ struct App {
     files_offset: usize,
     patch_offset: usize,
     last_commit_click: Option<(usize, u16, u16, Instant)>,
+    last_code_click: Option<(usize, u16, u16, Instant)>,
     diff_rows: Vec<AlignedRow>,
     original_note: Option<String>,
     modified_note: Option<String>,
@@ -136,7 +264,7 @@ const MIN_PANE_HEIGHT: u16 = 7;
 const MIN_TERMINAL_HEIGHT: u16 = MIN_PANE_HEIGHT * 3 + 1;
 
 impl App {
-    fn new(repo: &Repository) -> Result<Self> {
+    fn new(repo: &Repository, pr: Option<PrData>) -> Result<Self> {
         let (unstaged, staged) = load_worktree_changes(repo)?;
         let files = unstaged.clone();
         let mut entries = vec![
@@ -150,7 +278,29 @@ impl App {
             },
         ];
 
-        if let Ok(head) = repo.head()
+        if let Some(pr_data) = &pr {
+            for commit in &pr_data.commits {
+                let message = sanitize_terminal_text(&commit.message);
+                let summary = message.lines().next().unwrap_or("(no commit message)");
+                let comment_count = pr_data
+                    .review_comment_counts
+                    .get(&commit.sha)
+                    .copied()
+                    .unwrap_or(0);
+                let comment_count = if comment_count > 0 {
+                    format!("  💬 {comment_count}")
+                } else {
+                    String::new()
+                };
+                entries.push(Entry {
+                    label: format!("{}  {summary}{comment_count}", &commit.sha[..7]),
+                    kind: EntryKind::Commit {
+                        id: commit.sha.clone(),
+                        message,
+                    },
+                });
+            }
+        } else if let Ok(head) = repo.head()
             && let Some(head_id) = head.target()
         {
             let mut revwalk = repo.revwalk().context("could not read commit history")?;
@@ -187,6 +337,7 @@ impl App {
         let mut app = Self {
             entries,
             selected: 0,
+            pr,
             files,
             selected_file: 0,
             patch_lines: Vec::new(),
@@ -197,6 +348,7 @@ impl App {
             files_offset: 0,
             patch_offset: 0,
             last_commit_click: None,
+            last_code_click: None,
             diff_rows: Vec::new(),
             original_note: None,
             modified_note: None,
@@ -228,13 +380,55 @@ impl App {
             EntryKind::Unstaged(_) => "UNSTAGED changes".to_owned(),
             EntryKind::Staged(_) => "STAGED changes".to_owned(),
         };
+        let labels = if matches!(&self.selected_entry().kind, EntryKind::Commit { .. }) {
+            self.pr
+                .as_ref()
+                .map_or_else(Vec::new, |pr| pr.labels.clone())
+        } else {
+            Vec::new()
+        };
         self.modal = Some(Modal {
             title,
             message: self.message(),
             scroll: 0,
             rendering: false,
             close_button: matches!(&self.selected_entry().kind, EntryKind::Commit { .. }),
+            labels,
         });
+    }
+
+    fn open_comment_modal_for_row(&mut self, row_index: usize) -> bool {
+        if !matches!(&self.selected_entry().kind, EntryKind::Commit { .. }) {
+            return false;
+        }
+        let Some(pr) = &self.pr else {
+            return false;
+        };
+        let Some(path) = self
+            .files
+            .get(self.selected_file)
+            .map(|file| file.path.clone())
+        else {
+            return false;
+        };
+        let Some(row) = self.diff_rows.get(row_index) else {
+            return false;
+        };
+        let Some(comments) = pr.review_comments.get(&path) else {
+            return false;
+        };
+        let Some((line, message)) = review_thread_for_row(comments, row) else {
+            return false;
+        };
+        self.modal = Some(Modal {
+            title: format!("Review comments · {path}:{line}"),
+            message,
+            scroll: 0,
+            rendering: false,
+            close_button: false,
+            labels: Vec::new(),
+        });
+        true
     }
 
     fn schedule_comparison_render(&mut self) {
@@ -245,6 +439,7 @@ impl App {
             scroll: 0,
             rendering: true,
             close_button: false,
+            labels: Vec::new(),
         });
     }
 
@@ -261,7 +456,10 @@ impl App {
     fn refresh_files(&mut self, repo: &Repository) -> Result<()> {
         self.files = match &self.selected_entry().kind {
             EntryKind::Unstaged(changes) | EntryKind::Staged(changes) => changes.clone(),
-            EntryKind::Commit { id, .. } => load_commit_files(repo, id)?,
+            EntryKind::Commit { id, .. } => match &self.pr {
+                Some(pr) => pr.files.iter().map(pr_file_change).collect(),
+                None => load_commit_files(repo, id, None)?,
+            },
         };
         self.selected_file = 0;
         self.files_offset = 0;
@@ -282,6 +480,7 @@ impl App {
             self.patch_lines = vec![PatchLine {
                 text: "No patch available for this file.".to_owned(),
                 source_row: None,
+                commented: false,
             }];
             self.selected_patch = 0;
             self.patch_offset = 0;
@@ -301,20 +500,42 @@ impl App {
         {
             highlight_aligned_rows(&mut self.diff_rows, &path);
         }
-        self.patch_lines = if original_note
+        let pr_comment_context = match (&self.pr, &self.selected_entry().kind) {
+            (Some(pr), EntryKind::Commit { .. }) => Some(pr),
+            _ => None,
+        };
+        if let Some(pr) = pr_comment_context
+            && let Some(path) = self
+                .files
+                .get(self.selected_file)
+                .map(|file| file.path.clone())
+        {
+            mark_pr_comments(&mut self.diff_rows, &path, &pr.head_sha, pr);
+        }
+        let binary = original_note
             .as_deref()
             .is_some_and(|note| note.starts_with("[binary file:"))
             || modified_note
                 .as_deref()
-                .is_some_and(|note| note.starts_with("[binary file:"))
-        {
+                .is_some_and(|note| note.starts_with("[binary file:"));
+        self.patch_lines = if binary {
             vec![PatchLine {
                 text: "Binary file patch; line statistics unavailable.".to_owned(),
                 source_row: None,
+                commented: false,
             }]
         } else {
             build_patch_summary(&self.diff_rows)
         };
+        if let Some(pr_file) = self.pr.as_ref().and_then(|pr| {
+            self.files.get(self.selected_file).and_then(|selected| {
+                pr.files
+                    .iter()
+                    .find(|file| sanitize_terminal_text(&file.filename) == selected.path)
+            })
+        }) {
+            apply_pr_patch_summary(&mut self.patch_lines, pr_file, binary);
+        }
         self.selected_patch = self
             .patch_lines
             .iter()
@@ -341,21 +562,34 @@ impl App {
 
         let versions = match &self.selected_entry().kind {
             EntryKind::Commit { id, .. } => {
-                let oid = Oid::from_str(id)?;
-                let commit = repo.find_commit(oid)?;
-                let tree = commit.tree()?;
-                let parent_tree = if commit.parent_count() > 0 {
-                    Some(commit.parent(0)?.tree()?)
+                if let Some(pr) = &self.pr {
+                    let original_path = file
+                        .old_repo_path
+                        .as_deref()
+                        .unwrap_or(path)
+                        .to_string_lossy();
+                    let modified_path = path.to_string_lossy();
+                    FileVersions {
+                        original: fetch_pr_file(pr, &pr.base_sha, &original_path)?,
+                        modified: fetch_pr_file(pr, &pr.head_sha, &modified_path)?,
+                    }
                 } else {
-                    None
-                };
-                FileVersions {
-                    original: tree_file_contents(
-                        repo,
-                        parent_tree.as_ref(),
-                        file.old_repo_path.as_deref().unwrap_or(path),
-                    )?,
-                    modified: tree_file_contents(repo, Some(&tree), path)?,
+                    let oid = Oid::from_str(id)?;
+                    let commit = repo.find_commit(oid)?;
+                    let tree = commit.tree()?;
+                    let parent_tree = if commit.parent_count() > 0 {
+                        Some(commit.parent(0)?.tree()?)
+                    } else {
+                        None
+                    };
+                    FileVersions {
+                        original: tree_file_contents(
+                            repo,
+                            parent_tree.as_ref(),
+                            file.old_repo_path.as_deref().unwrap_or(path),
+                        )?,
+                        modified: tree_file_contents(repo, Some(&tree), path)?,
+                    }
                 }
             }
             EntryKind::Staged(_) => {
@@ -468,6 +702,8 @@ impl App {
     }
 
     fn handle_key(&mut self, code: KeyCode, repo: &Repository) -> Result<bool> {
+        self.last_commit_click = None;
+        self.last_code_click = None;
         if self.modal.is_some() {
             if self.modal.as_ref().is_some_and(|modal| modal.rendering) {
                 return Ok(false);
@@ -519,6 +755,9 @@ impl App {
             }
             KeyCode::Enter if self.active_pane == Pane::Commits => {
                 self.open_selected_modal();
+            }
+            KeyCode::Enter if self.active_pane == Pane::Code => {
+                self.open_comment_modal_for_row(self.selected_code_row);
             }
             KeyCode::Enter if self.active_pane == Pane::Patch => {
                 if self
@@ -624,6 +863,13 @@ impl App {
             MouseEventKind::Moved => {}
             _ => self.last_commit_click = None,
         }
+        let point_in_code = point_in(areas.original, x, y) || point_in(areas.modified, x, y);
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
+                if point_in_code => {}
+            MouseEventKind::Moved => {}
+            _ => self.last_code_click = None,
+        }
 
         match mouse.kind {
             MouseEventKind::ScrollUp if point_in(areas.commits, x, y) => {
@@ -713,7 +959,27 @@ impl App {
                     if y > area.y && y < area.y.saturating_add(area.height).saturating_sub(1) {
                         let row_in_view = usize::from(y - area.y - 1);
                         let row = usize::from(self.diff_vertical) + row_in_view;
-                        self.select_code_row_from_mouse(row, row_in_view);
+                        let now = Instant::now();
+                        let previous_click = self.last_code_click.take();
+                        let double_click =
+                            previous_click.filter(|(previous_row, old_x, old_y, time)| {
+                                *old_x == x
+                                    && *old_y == y
+                                    && now.duration_since(*time) <= Duration::from_millis(500)
+                                    && self.diff_rows.get(*previous_row).is_some_and(|row| {
+                                        row.original_has_comment || row.modified_has_comment
+                                    })
+                            });
+                        if let Some((previous_row, _, _, _)) = double_click {
+                            self.select_code_row(previous_row, false);
+                            self.open_comment_modal_for_row(previous_row);
+                        } else {
+                            self.select_code_row_from_mouse(row, row_in_view);
+                            let has_comment = self.diff_rows.get(row).is_some_and(|row| {
+                                row.original_has_comment || row.modified_has_comment
+                            });
+                            self.last_code_click = has_comment.then_some((row, x, y, now));
+                        }
                     }
                 }
             }
@@ -785,13 +1051,26 @@ fn load_worktree_changes(repo: &Repository) -> Result<(Vec<Change>, Vec<Change>)
     Ok((unstaged, staged))
 }
 
-fn load_commit_files(repo: &Repository, id: &str) -> Result<Vec<Change>> {
+fn load_commit_files(
+    repo: &Repository,
+    id: &str,
+    pr_base_sha: Option<&str>,
+) -> Result<Vec<Change>> {
     let oid = Oid::from_str(id).with_context(|| format!("invalid commit id: {id}"))?;
     let commit = repo
         .find_commit(oid)
         .with_context(|| format!("could not read commit {id}"))?;
     let tree = commit.tree()?;
-    let parent_tree = if commit.parent_count() > 0 {
+    let parent_tree = if let Some(base_sha) = pr_base_sha {
+        let base_oid = Oid::from_str(base_sha)?;
+        Some(
+            repo.find_commit(base_oid)
+                .with_context(|| {
+                    format!("PR base commit {base_sha} is missing from the local repository")
+                })?
+                .tree()?,
+        )
+    } else if commit.parent_count() > 0 {
         Some(commit.parent(0)?.tree()?)
     } else {
         None
@@ -829,6 +1108,364 @@ fn load_commit_files(repo: &Repository, id: &str) -> Result<Vec<Change>> {
     }
     changes.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(changes)
+}
+
+fn pr_file_change(file: &PrFile) -> Change {
+    let code = match file.status.as_str() {
+        "added" => 'A',
+        "removed" => 'D',
+        "renamed" => 'R',
+        "copied" => 'C',
+        _ => 'M',
+    };
+    Change {
+        code,
+        path: sanitize_terminal_text(&file.filename),
+        repo_path: PathBuf::from(&file.filename),
+        old_repo_path: file.previous_filename.as_ref().map(PathBuf::from),
+    }
+}
+
+fn fetch_pr_file(pr: &PrData, revision: &str, path: &str) -> Result<Option<Vec<u8>>> {
+    let mut url = reqwest::Url::parse("https://raw.githubusercontent.com/")?;
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("could not build GitHub file URL"))?;
+        segments.push(&pr.owner).push(&pr.repository).push(revision);
+        for segment in path.split('/') {
+            if segment.is_empty() || segment == "." || segment == ".." {
+                bail!("invalid path in public PR data");
+            }
+            segments.push(segment);
+        }
+    }
+    let response = pr
+        .client
+        .get(url)
+        .send()
+        .context("could not download PR file contents from GitHub")?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let response = response
+        .error_for_status()
+        .context("GitHub could not provide public PR file contents")?;
+    Ok(Some(response.bytes()?.to_vec()))
+}
+
+fn mark_pr_comments(rows: &mut [AlignedRow], path: &str, commit_id: &str, pr: &PrData) {
+    if commit_id != pr.head_sha {
+        return;
+    }
+    let Some(comments) = pr.comments.get(path) else {
+        return;
+    };
+    for comment in comments {
+        for row in rows.iter_mut() {
+            match comment.side {
+                CommentSide::Left if row.original_number == Some(comment.line as usize) => {
+                    row.original_has_comment = true;
+                }
+                CommentSide::Right if row.modified_number == Some(comment.line as usize) => {
+                    row.modified_has_comment = true;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn pr_file_has_comment(app: &App, file: &Change) -> bool {
+    if !matches!(&app.selected_entry().kind, EntryKind::Commit { .. }) {
+        return false;
+    }
+    app.pr
+        .as_ref()
+        .and_then(|pr| pr.review_comments.get(&file.path))
+        .is_some_and(|comments| !comments.is_empty())
+}
+
+fn review_thread_for_row(comments: &[PrReviewComment], row: &AlignedRow) -> Option<(u32, String)> {
+    let mut roots = HashMap::<u64, u32>::new();
+    for comment in comments {
+        let Some(line) = comment.line else {
+            continue;
+        };
+        let attached = match comment.side {
+            CommentSide::Left => row.original_number == Some(line as usize),
+            CommentSide::Right => row.modified_number == Some(line as usize),
+        };
+        if attached {
+            roots
+                .entry(comment.in_reply_to_id.unwrap_or(comment.id))
+                .or_insert(line);
+        }
+    }
+    if roots.is_empty() {
+        return None;
+    }
+
+    let mut root_ids: Vec<u64> = roots.keys().copied().collect();
+    root_ids.sort_unstable();
+    let line = *roots.values().min()?;
+    let mut message = String::new();
+    for root_id in root_ids {
+        let mut thread: Vec<&PrReviewComment> = comments
+            .iter()
+            .filter(|comment| comment.id == root_id || comment.in_reply_to_id == Some(root_id))
+            .collect();
+        thread.sort_by(|left, right| left.created_at.cmp(&right.created_at));
+        for comment in thread {
+            if !message.is_empty() {
+                message.push('\n');
+            }
+            let is_reply = comment.id != root_id;
+            let comment_indent = if is_reply { "    " } else { "" };
+            let body_indent = if is_reply { "        " } else { "    " };
+            message.push_str(comment_indent);
+            if is_reply {
+                message.push_str("↳ ");
+            }
+            message.push_str(&format!("{} · {}\n", comment.author, comment.created_at));
+            for body_line in comment.body.lines() {
+                message.push_str(body_indent);
+                message.push_str(body_line);
+                message.push('\n');
+            }
+            message.push_str(comment_indent);
+            message.push_str("------\n");
+        }
+    }
+    Some((line, message))
+}
+
+fn parse_pr_spec(value: &str) -> Result<PrSpec> {
+    let (repository_path, number) = value
+        .rsplit_once(':')
+        .context("PR must use OWNER/REPO:NUM format")?;
+    let (owner, repository) = repository_path
+        .split_once('/')
+        .context("PR must use OWNER/REPO:NUM format")?;
+    let valid_name = |name: &str| {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || "-_.".contains(character))
+    };
+    if !valid_name(owner)
+        || !valid_name(repository)
+        || owner == "."
+        || owner == ".."
+        || repository == "."
+        || repository == ".."
+        || repository.contains('/')
+    {
+        bail!("PR must use OWNER/REPO:NUM format with valid GitHub names");
+    }
+    let number = number
+        .parse::<u64>()
+        .context("PR number must be a positive integer")?;
+    if number == 0 {
+        bail!("PR number must be a positive integer");
+    }
+    Ok(PrSpec {
+        owner: owner.to_owned(),
+        repository: repository.to_owned(),
+        number,
+    })
+}
+
+fn fetch_pr_data(spec: &PrSpec) -> Result<PrData> {
+    let client = reqwest::blocking::Client::builder()
+        .user_agent("code-reviewer")
+        .timeout(Duration::from_secs(20))
+        .build()
+        .context("could not initialize the GitHub API client")?;
+    let base_url = format!(
+        "https://api.github.com/repos/{}/{}/pulls/{}",
+        spec.owner, spec.repository, spec.number
+    );
+    let pull: GithubPullRequest = github_json(&client, &base_url).with_context(|| {
+        format!(
+            "could not download public PR data for {}/{}:{}",
+            spec.owner, spec.repository, spec.number
+        )
+    })?;
+    let mut github_commits: Vec<GithubPullRequestCommit> =
+        github_json_pages(&client, &format!("{base_url}/commits"))
+            .context("could not download public PR commits")?;
+    github_commits.reverse();
+    let commits = github_commits
+        .into_iter()
+        .map(|commit| PrCommit {
+            sha: commit.sha,
+            message: sanitize_terminal_text(&commit.commit.message),
+        })
+        .collect();
+    let github_files: Vec<GithubPullRequestFile> =
+        github_json_pages(&client, &format!("{base_url}/files"))
+            .context("could not download public PR files and patches")?;
+    let files = github_files
+        .into_iter()
+        .map(|file| PrFile {
+            filename: file.filename,
+            previous_filename: file.previous_filename,
+            status: file.status,
+            additions: file.additions,
+            deletions: file.deletions,
+            patch: file.patch,
+        })
+        .collect();
+
+    let labels = pull
+        .labels
+        .into_iter()
+        .map(|label| {
+            let name = sanitize_terminal_text(&label.name);
+            let background = parse_github_color(&label.color);
+            let foreground = label_foreground(background);
+            PrLabel {
+                name,
+                background,
+                foreground,
+            }
+        })
+        .collect();
+
+    let mut comments = HashMap::<String, Vec<PrCommentAnchor>>::new();
+    let mut review_comments = HashMap::<String, Vec<PrReviewComment>>::new();
+    let mut review_comment_counts = HashMap::<String, usize>::new();
+    let mut page = 1_u32;
+    loop {
+        let url = format!("{base_url}/comments?per_page=100&page={page}");
+        let page_comments: Vec<GithubReviewComment> =
+            github_json(&client, &url).with_context(|| {
+                format!(
+                    "could not download public review comments for {}/{}:{}",
+                    spec.owner, spec.repository, spec.number
+                )
+            })?;
+        let page_len = page_comments.len();
+        for comment in page_comments {
+            if let Some(commit_id) = comment
+                .commit_id
+                .as_ref()
+                .or(comment.original_commit_id.as_ref())
+            {
+                *review_comment_counts.entry(commit_id.clone()).or_default() += 1;
+            }
+            let path = sanitize_terminal_text(&comment.path);
+            let side = parse_comment_side(comment.side.as_deref(), CommentSide::Right);
+            if let Some(line) = comment.line {
+                comments
+                    .entry(path.clone())
+                    .or_default()
+                    .push(PrCommentAnchor { line, side });
+            }
+            review_comments
+                .entry(path)
+                .or_default()
+                .push(PrReviewComment {
+                    id: comment.id,
+                    in_reply_to_id: comment.in_reply_to_id,
+                    line: comment.line,
+                    side,
+                    body: sanitize_terminal_text(&comment.body),
+                    author: sanitize_terminal_text(
+                        &comment
+                            .user
+                            .map_or_else(|| "Unknown reviewer".to_owned(), |user| user.login),
+                    ),
+                    created_at: sanitize_terminal_text(&comment.created_at),
+                });
+        }
+        if page_len < 100 {
+            break;
+        }
+        page = page.saturating_add(1);
+    }
+
+    Ok(PrData {
+        owner: spec.owner.clone(),
+        repository: spec.repository.clone(),
+        head_sha: pull.head.sha,
+        base_sha: pull.base.sha,
+        commits,
+        files,
+        labels,
+        comments,
+        review_comments,
+        review_comment_counts,
+        client,
+    })
+}
+
+fn github_json_pages<T: serde::de::DeserializeOwned>(
+    client: &reqwest::blocking::Client,
+    endpoint: &str,
+) -> Result<Vec<T>> {
+    let mut results = Vec::new();
+    let mut page = 1_u32;
+    loop {
+        let url = format!("{endpoint}?per_page=100&page={page}");
+        let mut batch: Vec<T> = github_json(client, &url)?;
+        let batch_len = batch.len();
+        results.append(&mut batch);
+        if batch_len < 100 {
+            break;
+        }
+        page = page.saturating_add(1);
+    }
+    Ok(results)
+}
+
+fn github_json<T: serde::de::DeserializeOwned>(
+    client: &reqwest::blocking::Client,
+    url: &str,
+) -> Result<T> {
+    let response = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .with_context(|| format!("request failed for {url}"))?
+        .error_for_status()
+        .with_context(|| format!("GitHub API returned an error for {url}"))?;
+    response
+        .json()
+        .with_context(|| format!("could not parse GitHub API response from {url}"))
+}
+
+fn parse_comment_side(side: Option<&str>, fallback: CommentSide) -> CommentSide {
+    match side {
+        Some("LEFT") => CommentSide::Left,
+        Some("RIGHT") => CommentSide::Right,
+        _ => fallback,
+    }
+}
+
+fn parse_github_color(value: &str) -> Color {
+    let value = value.trim_start_matches('#');
+    if value.len() != 6 || !value.is_ascii() {
+        return Color::Rgb(96, 96, 96);
+    }
+    let component = |range| u8::from_str_radix(&value[range], 16).ok();
+    match (component(0..2), component(2..4), component(4..6)) {
+        (Some(red), Some(green), Some(blue)) => Color::Rgb(red, green, blue),
+        _ => Color::Rgb(96, 96, 96),
+    }
+}
+
+fn label_foreground(background: Color) -> Color {
+    let Color::Rgb(red, green, blue) = background else {
+        return Color::White;
+    };
+    let brightness = (u32::from(red) * 299 + u32::from(green) * 587 + u32::from(blue) * 114) / 1000;
+    if brightness > 145 {
+        Color::Black
+    } else {
+        Color::White
+    }
 }
 
 fn tree_file_contents(
@@ -912,10 +1549,12 @@ fn align_file_lines(original: &[String], modified: &[String]) -> Vec<AlignedRow>
                     original_text: text.clone(),
                     original_changed: false,
                     original_tokens: Vec::new(),
+                    original_has_comment: false,
                     modified_number: Some(modified_number),
                     modified_text: text,
                     modified_changed: false,
                     modified_tokens: Vec::new(),
+                    modified_has_comment: false,
                 });
                 original_number += 1;
                 modified_number += 1;
@@ -1023,10 +1662,12 @@ fn append_changed_rows(
             original_text: original.map_or_else(String::new, |line| line.text.clone()),
             original_changed: original.is_some(),
             original_tokens: Vec::new(),
+            original_has_comment: false,
             modified_number: modified.map(|line| line.number),
             modified_text: modified.map_or_else(String::new, |line| line.text.clone()),
             modified_changed: modified.is_some(),
             modified_tokens: Vec::new(),
+            modified_has_comment: false,
         });
     }
     deleted.clear();
@@ -1062,6 +1703,7 @@ fn build_patch_summary(rows: &[AlignedRow]) -> Vec<PatchLine> {
             if hunks.len() == 1 { "" } else { "s" }
         ),
         source_row: None,
+        commented: false,
     }];
 
     for (first, last) in hunks {
@@ -1078,9 +1720,13 @@ fn build_patch_summary(rows: &[AlignedRow]) -> Vec<PatchLine> {
             .collect();
         let old_range = hunk_range(old_numbers.first().copied().unwrap_or(0), old_numbers.len());
         let new_range = hunk_range(new_numbers.first().copied().unwrap_or(0), new_numbers.len());
+        let commented = window
+            .iter()
+            .any(|row| row.original_has_comment || row.modified_has_comment);
         summary.push(PatchLine {
             text: format!("@@ -{old_range} +{new_range} @@"),
             source_row: Some(first),
+            commented,
         });
     }
 
@@ -1088,9 +1734,54 @@ fn build_patch_summary(rows: &[AlignedRow]) -> Vec<PatchLine> {
         summary.push(PatchLine {
             text: "No line changes.".to_owned(),
             source_row: None,
+            commented: false,
         });
     }
     summary
+}
+
+fn apply_pr_patch_summary(lines: &mut [PatchLine], file: &PrFile, binary: bool) {
+    let generated_hunks = lines
+        .iter()
+        .filter(|line| line.source_row.is_some())
+        .count();
+    let api_hunks: Vec<String> = file
+        .patch
+        .as_deref()
+        .into_iter()
+        .flat_map(str::lines)
+        .filter(|line| line.starts_with("@@"))
+        .map(|line| {
+            let end = line[2..].find("@@").map_or(line.len(), |end| end + 4);
+            sanitize_terminal_text(&line[..end])
+        })
+        .collect();
+    let use_api_hunks = !binary && file.patch.is_some() && api_hunks.len() == generated_hunks;
+    let hunk_count = if use_api_hunks {
+        api_hunks.len()
+    } else {
+        generated_hunks
+    };
+    if let Some(stats) = lines.first_mut() {
+        stats.text = format!(
+            "Stats: +{} / -{} lines · {} hunk{}{}",
+            file.additions,
+            file.deletions,
+            hunk_count,
+            if hunk_count == 1 { "" } else { "s" },
+            if binary { " · binary file" } else { "" }
+        );
+    }
+
+    if use_api_hunks {
+        for (line, api_hunk) in lines
+            .iter_mut()
+            .filter(|line| line.source_row.is_some())
+            .zip(api_hunks)
+        {
+            line.text = api_hunk;
+        }
+    }
 }
 
 fn hunk_range(start: usize, count: usize) -> String {
@@ -1343,7 +2034,7 @@ fn draw_status_line(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
                 "↑/↓ select hunk and jump · Page Up/Down ±5 hunks · Enter review · Tab next · Shift+Tab previous · q/Esc quit"
             }
             Pane::Code => {
-                "↑/↓ move line · click to select · wheel moves both views · ←/→ horizontal · Page Up/Down page · Tab next · Shift+Tab previous · q/Esc quit"
+                "↑/↓ move line · click select · Enter comments · wheel moves both views · ←/→ horizontal · Page Up/Down page · Tab next · Shift+Tab previous · q/Esc quit"
             }
         }
     };
@@ -1449,6 +2140,17 @@ fn draw_code_pane(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect, origina
                         )
                     }));
                 }
+                let has_comment = if original {
+                    row.original_has_comment
+                } else {
+                    row.modified_has_comment
+                };
+                if has_comment {
+                    spans.push(Span::styled(
+                        " 💬",
+                        Style::default().fg(Color::Yellow).bg(background),
+                    ));
+                }
                 if selected {
                     spans.push(Span::styled(
                         " ".repeat(
@@ -1487,7 +2189,7 @@ fn draw_modal(frame: &mut ratatui::Frame<'_>, modal: &Modal, area: Rect) {
     } else {
         (inner, None)
     };
-    let message = Paragraph::new(modal.message.as_str())
+    let message = Paragraph::new(modal_lines(modal))
         .style(Style::default().fg(Color::White).bg(Color::Rgb(20, 20, 20)))
         .wrap(Wrap { trim: false })
         .scroll((modal.scroll, 0));
@@ -1498,6 +2200,31 @@ fn draw_modal(frame: &mut ratatui::Frame<'_>, modal: &Modal, area: Rect) {
             .style(Style::default().fg(Color::White).bg(Color::Rgb(20, 20, 20)));
         frame.render_widget(close, close_area);
     }
+}
+
+fn modal_lines(modal: &Modal) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    if !modal.labels.is_empty() {
+        let badges: Vec<Span<'static>> = modal
+            .labels
+            .iter()
+            .map(|label| {
+                Span::styled(
+                    format!(" {} ", label.name),
+                    Style::default().fg(label.foreground).bg(label.background),
+                )
+            })
+            .collect();
+        lines.push(Line::from(badges));
+        lines.push(Line::from(""));
+    }
+    lines.extend(
+        modal
+            .message
+            .lines()
+            .map(|line| Line::from(line.to_owned())),
+    );
+    lines
 }
 
 fn draw_file_list(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
@@ -1513,7 +2240,14 @@ fn draw_file_list(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
     } else {
         app.files
             .iter()
-            .map(|change| ListItem::new(format!("{}  {}", change.code, change.path)))
+            .map(|change| {
+                let comment_marker = if pr_file_has_comment(app, change) {
+                    " 💬"
+                } else {
+                    ""
+                };
+                ListItem::new(format!("{}  {}{comment_marker}", change.code, change.path))
+            })
             .collect()
     };
     let list = List::new(items)
@@ -1547,7 +2281,16 @@ fn draw_patch(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
     let items: Vec<ListItem<'_>> = app
         .patch_lines
         .iter()
-        .map(|line| ListItem::new(line.text.as_str()))
+        .map(|line| {
+            if line.commented {
+                ListItem::new(Line::from(vec![
+                    Span::raw(line.text.as_str()),
+                    Span::styled(" 💬", Style::default().fg(Color::Yellow)),
+                ]))
+            } else {
+                ListItem::new(line.text.as_str())
+            }
+        })
         .collect();
     let list = List::new(items)
         .block(block)
@@ -1585,7 +2328,7 @@ impl Drop for TerminalSession {
     }
 }
 
-fn run(repo: &Repository) -> Result<()> {
+fn run(repo: &Repository, pr_spec: Option<PrSpec>) -> Result<()> {
     let (_, height) = crossterm::terminal::size().context("could not determine terminal size")?;
     if height < MIN_TERMINAL_HEIGHT {
         bail!(
@@ -1593,7 +2336,8 @@ fn run(repo: &Repository) -> Result<()> {
         );
     }
 
-    let mut app = App::new(repo)?;
+    let pr = pr_spec.map(|spec| fetch_pr_data(&spec)).transpose()?;
+    let mut app = App::new(repo, pr)?;
 
     enable_raw_mode().context("could not enable raw terminal mode")?;
     let _session = TerminalSession;
@@ -1650,45 +2394,45 @@ fn run(repo: &Repository) -> Result<()> {
 
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1);
-    let Some(first_arg) = args.next() else {
+    let mut repo_path = None;
+    let mut pr_spec = None;
+    while let Some(argument) = args.next() {
+        let value = argument.to_string_lossy().into_owned();
+        if matches!(value.as_ref(), "-h" | "--help") {
+            print_help();
+            return Ok(());
+        } else if value == "--pr" {
+            if pr_spec.is_some() {
+                bail!("--pr may only be specified once");
+            }
+            let pr = args.next().context("--pr requires OWNER/REPO:NUM")?;
+            pr_spec = Some(parse_pr_spec(
+                pr.to_str().context("--pr argument must be valid UTF-8")?,
+            )?);
+        } else if let Some(pr) = value.strip_prefix("--pr=") {
+            if pr_spec.is_some() {
+                bail!("--pr may only be specified once");
+            }
+            pr_spec = Some(parse_pr_spec(pr)?);
+        } else if value == "--" {
+            let Some(path) = args.next() else {
+                print_usage_and_exit();
+            };
+            if repo_path.replace(PathBuf::from(path)).is_some() || args.next().is_some() {
+                bail!(
+                    "expected exactly one repository path\nRun 'code-reviewer --help' for details."
+                );
+            }
+            break;
+        } else if value.starts_with('-') {
+            bail!("unknown option: {value}\nRun 'code-reviewer --help' for available options.");
+        } else if repo_path.replace(PathBuf::from(argument)).is_some() {
+            bail!("expected exactly one repository path\nRun 'code-reviewer --help' for details.");
+        }
+    }
+    let Some(repo_path) = repo_path else {
         print_usage_and_exit();
     };
-
-    if matches!(first_arg.to_str(), Some("-h" | "--help")) {
-        print!(
-            r#"Usage: code-reviewer <REPOSITORY_PATH>
-       code-reviewer [-h | --help]
-Browse a Git repository's commits and working-tree changes.
-
-Arguments:
-  <REPOSITORY_PATH>  Repository directory (absolute or relative)
-
-Options:
-  -h, --help         Print this help screen
-  --                 End options; useful for paths starting with '-'
-"#
-        );
-        return Ok(());
-    }
-
-    let repo_arg = if first_arg.to_str() == Some("--") {
-        let Some(repo_arg) = args.next() else {
-            print_usage_and_exit();
-        };
-        repo_arg
-    } else {
-        if first_arg.to_string_lossy().starts_with('-') {
-            bail!(
-                "unknown option: {}\nRun 'code-reviewer --help' for available options.",
-                first_arg.to_string_lossy()
-            );
-        }
-        first_arg
-    };
-    let repo_path = PathBuf::from(repo_arg);
-    if args.next().is_some() {
-        bail!("expected exactly one repository path\nRun 'code-reviewer --help' for details.");
-    }
     if !repo_path.is_dir() {
         bail!(
             "repository path is not a directory: {}",
@@ -1698,11 +2442,27 @@ Options:
 
     let repo = Repository::discover(&repo_path)
         .with_context(|| format!("no Git repository found at {}", repo_path.display()))?;
-    run(&repo)
+    run(&repo, pr_spec)
+}
+
+fn print_help() {
+    println!(
+        r#"Usage: code-reviewer [--pr OWNER/REPO:NUM] <REPOSITORY_PATH>
+Browse a Git repository and optionally load public GitHub pull-request data.
+
+Arguments:
+  <REPOSITORY_PATH>  Repository directory (absolute or relative)
+
+Options:
+  --pr OWNER/REPO:NUM  Add public GitHub PR labels and line comments (no token required)
+  -h, --help           Print this help screen
+  --                   End options before the repository path
+"#
+    );
 }
 
 fn print_usage_and_exit() -> ! {
-    eprintln!("Usage: code-reviewer <REPOSITORY_PATH>");
+    eprintln!("Usage: code-reviewer [--pr OWNER/REPO:NUM] <REPOSITORY_PATH>");
     eprintln!("       code-reviewer [-h | --help]");
     std::process::exit(2);
 }
@@ -1710,6 +2470,7 @@ fn print_usage_and_exit() -> ! {
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::HashMap,
         fs,
         path::PathBuf,
         time::{SystemTime, UNIX_EPOCH},
@@ -1719,8 +2480,10 @@ mod tests {
     use git2::{Repository, Signature};
 
     use super::{
-        App, EntryKind, MIN_TERMINAL_HEIGHT, Pane, Rect, modal_close_rect, sanitize_terminal_text,
-        ui_areas,
+        App, Color, CommentSide, EntryKind, MIN_TERMINAL_HEIGHT, Pane, PrCommentAnchor, PrCommit,
+        PrData, PrFile, PrReviewComment, Rect, align_file_lines, build_patch_summary,
+        label_foreground, mark_pr_comments, modal_close_rect, parse_github_color, parse_pr_spec,
+        pr_file_has_comment, review_thread_for_row, sanitize_terminal_text, ui_areas,
     };
 
     struct TempDirectory(PathBuf);
@@ -1750,6 +2513,90 @@ mod tests {
             sanitize_terminal_text("subject\n\u{1b}[31mred\u{7}"),
             "subject\n\\u{001b}[31mred\\u{0007}"
         );
+    }
+
+    #[test]
+    fn parses_public_pr_identifiers() {
+        let pr = parse_pr_spec("octocat/hello-world:42").unwrap();
+        assert_eq!(pr.owner, "octocat");
+        assert_eq!(pr.repository, "hello-world");
+        assert_eq!(pr.number, 42);
+        assert!(parse_pr_spec("octocat:42").is_err());
+        assert!(parse_pr_spec("octocat/repo:0").is_err());
+    }
+
+    #[test]
+    fn review_comment_lines_are_marked_on_the_matching_side() {
+        let mut rows = align_file_lines(&["old".to_owned()], &["new".to_owned()]);
+        let mut comments = HashMap::new();
+        comments.insert(
+            "src/file.rs".to_owned(),
+            vec![
+                PrCommentAnchor {
+                    line: 1,
+                    side: CommentSide::Left,
+                },
+                PrCommentAnchor {
+                    line: 1,
+                    side: CommentSide::Right,
+                },
+            ],
+        );
+        let pr = PrData {
+            owner: "owner".to_owned(),
+            repository: "repo".to_owned(),
+            head_sha: "head".to_owned(),
+            base_sha: "base".to_owned(),
+            commits: Vec::new(),
+            files: Vec::new(),
+            labels: Vec::new(),
+            comments,
+            review_comments: HashMap::new(),
+            review_comment_counts: HashMap::new(),
+            client: reqwest::blocking::Client::new(),
+        };
+        mark_pr_comments(&mut rows, "src/file.rs", "head", &pr);
+        assert!(rows[0].original_has_comment);
+        assert!(rows[0].modified_has_comment);
+        assert!(build_patch_summary(&rows)[1].commented);
+    }
+
+    #[test]
+    fn review_comment_modal_groups_replies_into_a_thread() {
+        let rows = align_file_lines(&["before".to_owned()], &["after".to_owned()]);
+        let comments = vec![
+            PrReviewComment {
+                id: 10,
+                in_reply_to_id: None,
+                line: Some(1),
+                side: CommentSide::Right,
+                body: "Please clarify this change.".to_owned(),
+                author: "reviewer".to_owned(),
+                created_at: "2026-10-27T10:00:00Z".to_owned(),
+            },
+            PrReviewComment {
+                id: 11,
+                in_reply_to_id: Some(10),
+                line: Some(1),
+                side: CommentSide::Right,
+                body: "Updated with more detail.".to_owned(),
+                author: "author".to_owned(),
+                created_at: "2026-10-27T11:00:00Z".to_owned(),
+            },
+        ];
+        let (line, thread) = review_thread_for_row(&comments, &rows[0]).unwrap();
+        assert_eq!(line, 1);
+        assert!(thread.contains("    Please clarify this change."));
+        assert!(thread.contains("    ------"));
+        assert!(thread.contains("    ↳ author"));
+        assert!(thread.contains("        Updated with more detail."));
+    }
+
+    #[test]
+    fn github_label_color_is_parsed_for_a_badge_background() {
+        let background = parse_github_color("ff0000");
+        assert_eq!(background, Color::Rgb(255, 0, 0));
+        assert_eq!(label_foreground(background), Color::White);
     }
 
     #[test]
@@ -1817,7 +2664,7 @@ mod tests {
         index.write().unwrap();
         fs::write(temp.0.join("untracked.txt"), "untracked\n").unwrap();
 
-        let mut app = App::new(&repo).unwrap();
+        let mut app = App::new(&repo, None).unwrap();
         assert_eq!(app.entries[0].label, "UNSTAGED");
         assert_eq!(app.entries[1].label, "STAGED");
         assert_eq!(app.entries.len(), 4);
@@ -1985,5 +2832,61 @@ mod tests {
         .unwrap();
         assert_eq!(app.selected_code_row, usize::from(previous_scroll) + 4);
         assert_eq!(app.diff_vertical, previous_scroll);
+
+        let mut pr_app = App::new(
+            &repo,
+            Some(PrData {
+                owner: "octocat".to_owned(),
+                repository: "hello-world".to_owned(),
+                head_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                base_sha: "fedcba9876543210fedcba9876543210fedcba98".to_owned(),
+                commits: vec![PrCommit {
+                    sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                    message: "PR-only commit".to_owned(),
+                }],
+                files: vec![PrFile {
+                    filename: "pr-file.rs".to_owned(),
+                    previous_filename: None,
+                    status: "added".to_owned(),
+                    additions: 1,
+                    deletions: 0,
+                    patch: Some("@@ -0,0 +1 @@\n+fn from_pr() {}".to_owned()),
+                }],
+                labels: Vec::new(),
+                comments: HashMap::new(),
+                review_comments: HashMap::from([(
+                    "pr-file.rs".to_owned(),
+                    vec![PrReviewComment {
+                        id: 100,
+                        in_reply_to_id: None,
+                        line: Some(1),
+                        side: CommentSide::Right,
+                        body: "Review note".to_owned(),
+                        author: "reviewer".to_owned(),
+                        created_at: "2026-10-27T12:00:00Z".to_owned(),
+                    }],
+                )]),
+                review_comment_counts: HashMap::from([(
+                    "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                    2,
+                )]),
+                client: reqwest::blocking::Client::new(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(pr_app.entries.len(), 3);
+        assert!(pr_app.entries[2].label.contains("PR-only commit"));
+        assert!(pr_app.entries[2].label.contains("💬 2"));
+        assert!(
+            !pr_app
+                .entries
+                .iter()
+                .any(|entry| entry.label.contains("Initial commit"))
+        );
+        pr_app.move_selection(2, &repo).unwrap();
+        assert_eq!(pr_app.files.len(), 1);
+        assert_eq!(pr_app.files[0].path, "pr-file.rs");
+        assert!(pr_file_has_comment(&pr_app, &pr_app.files[0]));
+        assert!(pr_app.comparison_pending);
     }
 }
