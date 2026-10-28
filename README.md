@@ -6,13 +6,14 @@ A small terminal UI for browsing a Git repository's current changes and commit h
 
 ```sh
 cargo run --bin code-reviewer -- <REPOSITORY_PATH>
-cargo run --bin code-reviewer -- --pr OWNER/REPO:NUM <REPOSITORY_PATH>
+cargo run --bin code-reviewer -- --repo OWNER/REPO --pr NUM <REPOSITORY_PATH>
+cargo run --bin code-reviewer -- --repo OWNER/REPO --label LABEL <REPOSITORY_PATH>
 cargo run --bin code-reviewer -- --help
 ```
 
 `REPOSITORY_PATH` is required and may be absolute or relative to the current directory. Starting without a path prints usage. `-h` and `--help` display the available options.
 
-`--pr OWNER/REPO:NUM` loads public pull-request commits, files, patches, labels, review comments, and base/head file contents from GitHub without authentication or external commands. In PR mode the commit list shows PR commits instead of local history, with each commit's review-comment count; `UNSTAGED` and `STAGED` still reflect the local repository. Files, lines, and hunks with comments are marked with `💬`. Labels appear as colored badges in commit-message modals. Press `Enter` or double-click a marked source line to open its review-comment thread.
+`--repo OWNER/REPO --pr NUM` loads public pull-request commits, files, patches, labels, review comments, and base/head file contents from GitHub without authentication or external commands. `--repo OWNER/REPO --label LABEL` displays a selector of open pull requests with a case-insensitive matching label; selecting one starts PR review, while cancelling starts regular repository review. In PR mode the commit list shows PR commits instead of local history, with each commit's review-comment count; `UNSTAGED` and `STAGED` still reflect the local repository. Files, lines, and hunks with comments are marked with `💬`. Labels appear as colored badges in commit-message modals. Press `Enter` or double-click a marked source line to open its review-comment thread.
 
 The top pane always starts with `UNSTAGED` and `STAGED`, followed by local commits or PR commits from newest to oldest. The next row places the changed-file list beside a patch summary for the selected file. The patch summary shows hunk line ranges and added/deleted line counts, without patch contents. Below it, `Original` and `Modified` panes show the selected file side by side with syntax highlighting and synchronized scrolling. On commit or file selection, source text appears immediately and syntax highlighting updates in the background. Changed lines have dark red/green backgrounds. Press `Enter` in the commit list to show the selected commit message in a centered, scrollable modal; press `Esc` to dismiss it. Contextual navigation hints appear in the terminal's bottom status line.
 

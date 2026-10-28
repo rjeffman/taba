@@ -108,6 +108,14 @@ struct Modal {
     labels: Vec<PrLabel>,
 }
 
+struct PullRequestSelector {
+    owner: String,
+    repository: String,
+    label: String,
+    items: Vec<PrSummary>,
+    selected: usize,
+}
+
 struct HighlightResult {
     generation: u64,
     original_tokens: Vec<Vec<CodeToken>>,
@@ -161,6 +169,16 @@ struct PrCommit {
     message: String,
 }
 
+struct PrSummary {
+    number: u64,
+    title: String,
+    state: String,
+    draft: bool,
+    author: String,
+    updated_at: String,
+    labels: Vec<PrLabel>,
+}
+
 struct PrFile {
     filename: String,
     previous_filename: Option<String>,
@@ -176,11 +194,28 @@ struct PrSpec {
     number: u64,
 }
 
+struct RepoSpec {
+    owner: String,
+    repository: String,
+}
+
 #[derive(Deserialize)]
 struct GithubPullRequest {
     head: GithubBranch,
     base: GithubBranch,
     labels: Vec<GithubLabel>,
+}
+
+#[derive(Deserialize)]
+struct GithubPullRequestSummary {
+    number: u64,
+    title: String,
+    state: String,
+    draft: Option<bool>,
+    user: Option<GithubUser>,
+    updated_at: String,
+    labels: Vec<GithubLabel>,
+    pull_request: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -243,6 +278,7 @@ struct App {
     patch_lines: Vec<PatchLine>,
     selected_patch: usize,
     modal: Option<Modal>,
+    selector: Option<PullRequestSelector>,
     history_offset: usize,
     files_offset: usize,
     patch_offset: usize,
@@ -355,6 +391,7 @@ impl App {
             patch_lines: Vec::new(),
             selected_patch: 0,
             modal: None,
+            selector: None,
             history_offset: 0,
             files_offset: 0,
             patch_offset: 0,
@@ -374,6 +411,75 @@ impl App {
         };
         app.refresh_comparison(repo)?;
         Ok(app)
+    }
+
+    fn open_selector(&mut self, repo: RepoSpec, label: String, items: Vec<PrSummary>) {
+        self.selector = Some(PullRequestSelector {
+            owner: repo.owner,
+            repository: repo.repository,
+            label,
+            items,
+            selected: 0,
+        });
+    }
+
+    fn move_selector(&mut self, offset: isize) {
+        if let Some(selector) = &mut self.selector {
+            selector.selected = (selector.selected as isize + offset)
+                .clamp(0, selector.items.len().saturating_sub(1) as isize)
+                as usize;
+        }
+    }
+
+    fn select_pull_request(&mut self, repo: &Repository) -> Result<()> {
+        let selector = self
+            .selector
+            .take()
+            .context("pull-request selector is not open")?;
+        let item = selector
+            .items
+            .get(selector.selected)
+            .context("invalid pull-request selection")?;
+        let pr = fetch_pr_data(&PrSpec {
+            owner: selector.owner,
+            repository: selector.repository,
+            number: item.number,
+        })?;
+        self.pr = Some(pr);
+        self.rebuild_entries(repo)
+    }
+
+    fn rebuild_entries(&mut self, repo: &Repository) -> Result<()> {
+        let (unstaged, staged) = load_worktree_changes(repo)?;
+        self.entries = vec![
+            Entry {
+                label: "UNSTAGED".to_owned(),
+                kind: EntryKind::Unstaged(unstaged),
+            },
+            Entry {
+                label: "STAGED".to_owned(),
+                kind: EntryKind::Staged(staged),
+            },
+        ];
+        if let Some(pr) = &self.pr {
+            self.entries.extend(pr.commits.iter().map(|commit| Entry {
+                label: format!(
+                        "{}  {}",
+                        &commit.sha[..7],
+                        commit
+                            .message
+                            .lines()
+                            .next()
+                            .unwrap_or("(no commit message)")
+                    ),
+                kind: EntryKind::Commit {
+                    id: commit.sha.clone(),
+                    message: commit.message.clone(),
+                },
+            }));
+        }
+        self.selected = 0;
+        self.refresh_files(repo)
     }
 
     fn selected_entry(&self) -> &Entry {
@@ -775,6 +881,20 @@ impl App {
     }
 
     fn handle_key(&mut self, code: KeyCode, repo: &Repository) -> Result<bool> {
+        if self.selector.is_some() {
+            match code {
+                KeyCode::Esc => self.selector = None,
+                KeyCode::Up => self.move_selector(-1),
+                KeyCode::Down => self.move_selector(1),
+                KeyCode::PageUp => self.move_selector(-10),
+                KeyCode::PageDown => self.move_selector(10),
+                KeyCode::Home => self.move_selector(isize::MIN),
+                KeyCode::End => self.move_selector(isize::MAX),
+                KeyCode::Enter => self.select_pull_request(repo)?,
+                _ => {}
+            }
+            return Ok(false);
+        }
         self.last_commit_click = None;
         self.last_code_click = None;
         if self.modal.is_some() {
@@ -1315,40 +1435,100 @@ fn review_thread_for_row(comments: &[PrReviewComment], row: &AlignedRow) -> Opti
     Some((line, message))
 }
 
-fn parse_pr_spec(value: &str) -> Result<PrSpec> {
-    let (repository_path, number) = value
-        .rsplit_once(':')
-        .context("PR must use OWNER/REPO:NUM format")?;
-    let (owner, repository) = repository_path
+fn parse_repo_spec(value: &str) -> Result<RepoSpec> {
+    let (owner, repository) = value
         .split_once('/')
-        .context("PR must use OWNER/REPO:NUM format")?;
+        .context("repository must use OWNER/REPO format")?;
     let valid_name = |name: &str| {
         !name.is_empty()
             && name
                 .chars()
-                .all(|character| character.is_ascii_alphanumeric() || "-_.".contains(character))
+                .all(|character| character.is_ascii_alphanumeric() || "-_".contains(character))
     };
-    if !valid_name(owner)
-        || !valid_name(repository)
-        || owner == "."
-        || owner == ".."
-        || repository == "."
-        || repository == ".."
-        || repository.contains('/')
-    {
-        bail!("PR must use OWNER/REPO:NUM format with valid GitHub names");
+    if !valid_name(owner) || !valid_name(repository) {
+        bail!("repository must use OWNER/REPO format with valid GitHub names");
     }
-    let number = number
+    Ok(RepoSpec {
+        owner: owner.to_owned(),
+        repository: repository.to_owned(),
+    })
+}
+
+fn parse_pr_spec(owner: &RepoSpec, value: &str) -> Result<PrSpec> {
+    let number = value
         .parse::<u64>()
         .context("PR number must be a positive integer")?;
     if number == 0 {
         bail!("PR number must be a positive integer");
     }
     Ok(PrSpec {
-        owner: owner.to_owned(),
-        repository: repository.to_owned(),
+        owner: owner.owner.clone(),
+        repository: owner.repository.clone(),
         number,
     })
+}
+
+fn fetch_pull_requests_by_label(repo: &RepoSpec, label: &str) -> Result<Vec<PrSummary>> {
+    let client = reqwest::blocking::Client::builder()
+        .user_agent("code-reviewer")
+        .timeout(Duration::from_secs(20))
+        .build()
+        .context("could not initialize the GitHub API client")?;
+    let mut results = Vec::new();
+    let mut page = 1_u32;
+    loop {
+        let mut url = reqwest::Url::parse(&format!(
+            "https://api.github.com/repos/{}/{}/issues",
+            repo.owner, repo.repository
+        ))?;
+        url.query_pairs_mut()
+            .append_pair("state", "open")
+            .append_pair("labels", label)
+            .append_pair("per_page", "100")
+            .append_pair("page", &page.to_string());
+        let issues: Vec<GithubPullRequestSummary> = github_json(&client, url.as_str())?;
+        let count = issues.len();
+        for issue in issues {
+            if issue.pull_request.is_none()
+                || !issue
+                    .labels
+                    .iter()
+                    .any(|item| item.name.eq_ignore_ascii_case(label))
+            {
+                continue;
+            }
+            let labels = issue
+                .labels
+                .into_iter()
+                .map(|item| {
+                    let background = parse_github_color(&item.color);
+                    PrLabel {
+                        name: sanitize_terminal_text(&item.name),
+                        background,
+                        foreground: label_foreground(background),
+                    }
+                })
+                .collect();
+            results.push(PrSummary {
+                number: issue.number,
+                title: sanitize_terminal_text(&issue.title),
+                state: sanitize_terminal_text(&issue.state),
+                draft: issue.draft.unwrap_or(false),
+                author: sanitize_terminal_text(
+                    &issue
+                        .user
+                        .map_or_else(|| "Unknown".to_owned(), |user| user.login),
+                ),
+                updated_at: sanitize_terminal_text(&issue.updated_at),
+                labels,
+            });
+        }
+        if count < 100 {
+            break;
+        }
+        page = page.saturating_add(1);
+    }
+    Ok(results)
 }
 
 fn fetch_pr_data(spec: &PrSpec) -> Result<PrData> {
@@ -2064,14 +2244,18 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &mut App) {
     draw_patch(frame, app, areas.patch);
     draw_code_pane(frame, app, areas.original, true);
     draw_code_pane(frame, app, areas.modified, false);
-    if let Some(modal) = &app.modal {
+    if let Some(selector) = &app.selector {
+        draw_selector(frame, selector, areas.content);
+    } else if let Some(modal) = &app.modal {
         draw_modal(frame, modal, areas.content);
     }
     draw_status_line(frame, app, areas.status);
 }
 
 fn draw_status_line(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
-    let navigation = if app.modal.is_some() {
+    let navigation = if app.selector.is_some() {
+        "↑/↓ select PR · Enter review · Esc cancel"
+    } else if app.modal.is_some() {
         "↑/↓ scroll · Page Up/Down page · Esc dismiss · Ctrl+C quit"
     } else {
         match app.active_pane {
@@ -2240,6 +2424,76 @@ fn draw_code_pane(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect, origina
     frame.render_widget(code, area);
 }
 
+fn draw_selector(frame: &mut ratatui::Frame<'_>, selector: &PullRequestSelector, area: Rect) {
+    let popup = modal_rect(area);
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(format!(" Pull requests · label: {} ", selector.label));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    let items = selector
+        .items
+        .iter()
+        .map(|item| {
+            let draft = if item.draft { " · draft" } else { "" };
+            let labels = item
+                .labels
+                .iter()
+                .map(|label| label.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let labels = if labels.is_empty() {
+                "no labels".to_owned()
+            } else {
+                labels
+            };
+            ListItem::new(vec![
+                Line::from(vec![
+                    Span::styled(
+                        format!("#{}", item.number),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw("  "),
+                    Span::styled(
+                        item.title.clone(),
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::raw("    "),
+                    Span::styled(
+                        item.author.clone(),
+                        Style::default()
+                            .fg(Color::LightCyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(
+                            " · {} · updated {}{} · labels: {}",
+                            item.state, item.updated_at, draft, labels
+                        ),
+                        Style::default().fg(Color::Gray),
+                    ),
+                ]),
+            ])
+        })
+        .collect::<Vec<_>>();
+    let list = List::new(items).highlight_symbol("› ").highlight_style(
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    );
+    let mut state = ListState::default().with_selected(Some(selector.selected));
+    frame.render_stateful_widget(list, inner, &mut state);
+}
+
 fn draw_modal(frame: &mut ratatui::Frame<'_>, modal: &Modal, area: Rect) {
     let popup = modal_rect(area);
     frame.render_widget(Clear, popup);
@@ -2398,7 +2652,7 @@ impl Drop for TerminalSession {
     }
 }
 
-fn run(repo: &Repository, pr_spec: Option<PrSpec>) -> Result<()> {
+fn run(repo: &Repository, pr_spec: Option<(RepoSpec, Option<u64>, Option<String>)>) -> Result<()> {
     let (_, height) = crossterm::terminal::size().context("could not determine terminal size")?;
     if height < MIN_TERMINAL_HEIGHT {
         bail!(
@@ -2406,8 +2660,21 @@ fn run(repo: &Repository, pr_spec: Option<PrSpec>) -> Result<()> {
         );
     }
 
-    let pr = pr_spec.map(|spec| fetch_pr_data(&spec)).transpose()?;
-    let mut app = App::new(repo, pr)?;
+    let mut app = App::new(repo, None)?;
+    match pr_spec {
+        Some((repo_spec, Some(number), None)) => {
+            let spec = parse_pr_spec(&repo_spec, &number.to_string())?;
+            app.pr = Some(fetch_pr_data(&spec)?);
+            app.rebuild_entries(repo)?;
+        }
+        Some((repo_spec, None, Some(label))) => {
+            let items = fetch_pull_requests_by_label(&repo_spec, &label)?;
+            if !items.is_empty() {
+                app.open_selector(repo_spec, label, items);
+            }
+        }
+        _ => {}
+    }
 
     enable_raw_mode().context("could not enable raw terminal mode")?;
     let _session = TerminalSession;
@@ -2462,25 +2729,65 @@ fn run(repo: &Repository, pr_spec: Option<PrSpec>) -> Result<()> {
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1);
     let mut repo_path = None;
-    let mut pr_spec = None;
+    let mut repo_spec = None;
+    let mut pr_number = None;
+    let mut label = None;
     while let Some(argument) = args.next() {
         let value = argument.to_string_lossy().into_owned();
         if matches!(value.as_ref(), "-h" | "--help") {
             print_help();
             return Ok(());
-        } else if value == "--pr" {
-            if pr_spec.is_some() {
-                bail!("--pr may only be specified once");
+        } else if value == "--repo" {
+            if repo_spec.is_some() {
+                bail!("--repo may only be specified once");
             }
-            let pr = args.next().context("--pr requires OWNER/REPO:NUM")?;
-            pr_spec = Some(parse_pr_spec(
-                pr.to_str().context("--pr argument must be valid UTF-8")?,
+            let repo = args.next().context("--repo requires OWNER/REPO")?;
+            repo_spec = Some(parse_repo_spec(
+                repo.to_str()
+                    .context("--repo argument must be valid UTF-8")?,
             )?);
-        } else if let Some(pr) = value.strip_prefix("--pr=") {
-            if pr_spec.is_some() {
+        } else if let Some(repo) = value.strip_prefix("--repo=") {
+            if repo_spec.is_some() {
+                bail!("--repo may only be specified once");
+            }
+            repo_spec = Some(parse_repo_spec(repo)?);
+        } else if value == "--pr" {
+            if pr_number.is_some() {
                 bail!("--pr may only be specified once");
             }
-            pr_spec = Some(parse_pr_spec(pr)?);
+            let number = args.next().context("--pr requires a number")?;
+            pr_number = Some(
+                number
+                    .to_str()
+                    .context("--pr argument must be valid UTF-8")?
+                    .parse::<u64>()
+                    .context("--pr requires a positive integer")?,
+            );
+        } else if let Some(number) = value.strip_prefix("--pr=") {
+            if pr_number.is_some() {
+                bail!("--pr may only be specified once");
+            }
+            pr_number = Some(
+                number
+                    .parse::<u64>()
+                    .context("--pr requires a positive integer")?,
+            );
+        } else if value == "--label" {
+            if label.is_some() {
+                bail!("--label may only be specified once");
+            }
+            label = Some(
+                args.next()
+                    .context("--label requires a label")?
+                    .to_str()
+                    .context("--label argument must be valid UTF-8")?
+                    .to_owned(),
+            );
+        } else if let Some(value) = value.strip_prefix("--label=") {
+            if label.is_some() {
+                bail!("--label may only be specified once");
+            }
+            label = Some(value.to_owned());
         } else if value == "--" {
             let Some(path) = args.next() else {
                 print_usage_and_exit();
@@ -2509,19 +2816,30 @@ fn main() -> Result<()> {
 
     let repo = Repository::discover(&repo_path)
         .with_context(|| format!("no Git repository found at {}", repo_path.display()))?;
-    run(&repo, pr_spec)
+    if repo_spec.is_none() && (pr_number.is_some() || label.is_some()) {
+        bail!("--pr and --label require --repo OWNER/REPO");
+    }
+    if pr_number.is_some() && label.is_some() {
+        bail!("--pr and --label cannot be used together");
+    }
+    if pr_number.is_none() && label.is_none() && repo_spec.is_some() {
+        bail!("--repo requires --pr or --label");
+    }
+    run(&repo, repo_spec.map(|repo| (repo, pr_number, label)))
 }
 
 fn print_help() {
     println!(
-        r#"Usage: code-reviewer [--pr OWNER/REPO:NUM] <REPOSITORY_PATH>
+        r#"Usage: code-reviewer [--repo OWNER/REPO (--pr NUM | --label LABEL)] <REPOSITORY_PATH>
 Browse a Git repository and optionally load public GitHub pull-request data.
 
 Arguments:
   <REPOSITORY_PATH>  Repository directory (absolute or relative)
 
 Options:
-  --pr OWNER/REPO:NUM  Add public GitHub PR labels and line comments (no token required)
+  --repo OWNER/REPO    GitHub repository used for PR review
+  --pr NUM             Review a specific pull request number
+  --label LABEL        Select an open pull request by label (case-insensitive)
   -h, --help           Print this help screen
   --                   End options before the repository path
 "#
@@ -2529,7 +2847,9 @@ Options:
 }
 
 fn print_usage_and_exit() -> ! {
-    eprintln!("Usage: code-reviewer [--pr OWNER/REPO:NUM] <REPOSITORY_PATH>");
+    eprintln!(
+        "Usage: code-reviewer [--repo OWNER/REPO (--pr NUM | --label LABEL)] <REPOSITORY_PATH>"
+    );
     eprintln!("       code-reviewer [-h | --help]");
     std::process::exit(2);
 }
@@ -2550,8 +2870,8 @@ mod tests {
         App, Color, CommentSide, EntryKind, MIN_TERMINAL_HEIGHT, Pane, PrCommentAnchor, PrCommit,
         PrData, PrFile, PrReviewComment, Rect, align_file_lines, build_patch_summary,
         label_foreground, mark_pr_comments, modal_close_rect, parse_github_color, parse_pr_spec,
-        pr_file_change, pr_file_has_comment, review_thread_for_row, sanitize_terminal_text,
-        ui_areas,
+        parse_repo_spec, pr_file_change, pr_file_has_comment, review_thread_for_row,
+        sanitize_terminal_text, ui_areas,
     };
 
     struct TempDirectory(PathBuf);
@@ -2585,12 +2905,13 @@ mod tests {
 
     #[test]
     fn parses_public_pr_identifiers() {
-        let pr = parse_pr_spec("octocat/hello-world:42").unwrap();
+        let repo = parse_repo_spec("octocat/hello-world").unwrap();
+        let pr = parse_pr_spec(&repo, "42").unwrap();
         assert_eq!(pr.owner, "octocat");
         assert_eq!(pr.repository, "hello-world");
         assert_eq!(pr.number, 42);
-        assert!(parse_pr_spec("octocat:42").is_err());
-        assert!(parse_pr_spec("octocat/repo:0").is_err());
+        assert!(parse_repo_spec("octocat").is_err());
+        assert!(parse_pr_spec(&repo, "0").is_err());
     }
 
     #[test]
