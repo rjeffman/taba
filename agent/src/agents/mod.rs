@@ -6,6 +6,7 @@ pub mod validate;
 use std::sync::mpsc::Sender;
 
 use serde::Serialize;
+use std::sync::{Condvar, Mutex};
 
 use crate::diff::FileDiff;
 use crate::llm::{ChatMessage, LlmClient, LlmOutput};
@@ -27,6 +28,58 @@ pub fn correctness() -> AgentDefinition {
         id: "correctness",
         system_prompt: include_str!("../../prompts/correctness.md"),
         max_findings: 10,
+    }
+}
+
+/// The specialist registry: all review angles from design 001.
+pub fn registry() -> Vec<AgentDefinition> {
+    let angle = |id: &'static str, max_findings: usize| AgentDefinition {
+        id,
+        system_prompt: match id {
+            "security" => include_str!("../../prompts/security.md"),
+            "tests" => include_str!("../../prompts/tests.md"),
+            "api-compat" => include_str!("../../prompts/api-compat.md"),
+            "performance" => include_str!("../../prompts/performance.md"),
+            "maintainability" => include_str!("../../prompts/maintainability.md"),
+            _ => include_str!("../../prompts/correctness.md"),
+        },
+        max_findings,
+    };
+    vec![
+        correctness(),
+        angle("security", 10),
+        angle("tests", 10),
+        angle("api-compat", 10),
+        angle("performance", 10),
+        angle("maintainability", 10),
+    ]
+}
+
+/// Counting semaphore over Mutex+Condvar (mpsc Receiver is !Sync, so a
+/// channel-based permit pool cannot be shared across worker threads).
+pub(crate) struct Semaphore {
+    permits: Mutex<usize>,
+    condvar: Condvar,
+}
+
+impl Semaphore {
+    pub(crate) fn new(permits: usize) -> Self {
+        Self { permits: Mutex::new(permits.max(1)), condvar: Condvar::new() }
+    }
+
+    pub(crate) fn acquire(&self) {
+        let mut permits = self.permits.lock().expect("semaphore lock");
+        while *permits == 0 {
+            permits = self.condvar.wait(permits).expect("semaphore wait");
+        }
+        *permits -= 1;
+    }
+
+    pub(crate) fn release(&self) {
+        let mut permits = self.permits.lock().expect("semaphore lock");
+        *permits += 1;
+        drop(permits);
+        self.condvar.notify_one();
     }
 }
 

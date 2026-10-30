@@ -16,6 +16,19 @@ pub enum Severity {
 }
 
 impl Severity {
+    /// Importance rank: higher is more severe. The derived `Ord` orders
+    /// variants by declaration (critical first) for display sorting and
+    /// must not be used for severity comparisons.
+    pub fn rank(&self) -> u8 {
+        match self {
+            Severity::Critical => 5,
+            Severity::High => 4,
+            Severity::Medium => 3,
+            Severity::Low => 2,
+            Severity::Info => 1,
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Severity::Critical => "critical",
@@ -44,7 +57,7 @@ impl fmt::Display for Severity {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Confidence {
     High,
     Medium,

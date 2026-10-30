@@ -1,9 +1,9 @@
 //! Multi-agent code reviewer library.
 //!
 //! Library surface shared by the `reviewer` binary and the
-//! `code-reviewer` TUI (`Ctrl+R` integration). Phase 2: one specialist
-//! (`correctness`) runs end-to-end over an OpenAI-compatible endpoint,
-//! with schema validation, a repair round-trip, and evidence checks.
+//! `code-reviewer` TUI (`Ctrl+R` integration). Phase 3: bounded-parallel
+//! specialist fan-out over all angles, deterministic pre-merge, and a
+//! synthesizer pass whose output is mechanically validated.
 
 pub mod agents;
 pub mod config;
@@ -11,13 +11,17 @@ pub mod diff;
 pub mod llm;
 pub mod manifest;
 pub mod report;
+pub mod synthesis;
 
+pub use agents::{registry, AgentDefinition, AgentRunOutcome, AgentStats};
 pub use config::{Config, LimitsConfig};
 pub use diff::{parse_unified_diff, FileDiff, Hunk};
 pub use llm::{LlmClient, LlmConfig, LlmError, LlmOutput};
 pub use manifest::{Manifest, ProviderSummary};
 pub use report::{Confidence, Finding, FindingCategory, Question, Report, ReviewMetadata, Severity};
+pub use synthesis::{run_synthesis, pre_merge, SynthesisOutcome};
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
@@ -32,6 +36,8 @@ pub struct ReviewRequest {
     pub repository: PathBuf,
     /// Resolved configuration.
     pub config: Config,
+    /// Specialist subset to run (agent ids); `None` runs all enabled.
+    pub agents: Option<Vec<String>>,
 }
 
 /// Progress events emitted during a review. The TUI drains these from a
@@ -44,6 +50,10 @@ pub enum ReviewEvent {
     AgentStarted { agent: String },
     /// A specialist agent finished; counts are post-validation.
     AgentFinished { agent: String, findings: usize, questions: usize },
+    /// The synthesizer started.
+    SynthesisStarted,
+    /// The synthesizer finished; counts are post-validation.
+    SynthesisFinished { findings: usize, questions: usize },
     /// The final report is ready.
     Finished { report: Report },
 }
@@ -95,27 +105,68 @@ pub fn resolve_provider(config: &Config) -> anyhow::Result<(LlmConfig, Option<St
     Ok((llm_config, api_key))
 }
 
-/// Run a full review over the default HTTP transport.
+/// Run a full review over the default HTTP transport, selecting agents
+/// from configuration and the request's agent subset.
 pub fn run_review(
     request: &ReviewRequest,
     events: Option<&Sender<ReviewEvent>>,
 ) -> anyhow::Result<ReviewOutcome> {
     let (llm_config, api_key) = resolve_provider(&request.config)?;
-    let api_key_used = api_key.is_some();
-    let client = LlmClient::new(llm_config, api_key)?;
-    let mut outcome = run_review_with_client(request, client, events)?;
-    outcome.manifest.provider.api_key_used = api_key_used;
+
+    let selection = registry()
+        .into_iter()
+        .filter(|def| {
+            request
+                .config
+                .agents
+                .get(def.id)
+                .and_then(|agent| agent.enabled)
+                .unwrap_or(true)
+        })
+        .filter(|def| {
+            request
+                .agents
+                .as_ref()
+                .map_or(true, |selected| selected.iter().any(|id| id == def.id))
+        })
+        .collect::<Vec<_>>();
+    if selection.is_empty() {
+        anyhow::bail!("no agents selected for this review");
+    }
+
+    let mut clients: BTreeMap<String, LlmClient> = BTreeMap::new();
+    for def in &selection {
+        let mut config = llm_config.clone();
+        if let Some(model) = request.config.agents.get(def.id).and_then(|a| a.model.clone()) {
+            config.model = model;
+        }
+        clients.insert(def.id.to_owned(), LlmClient::new(config, api_key.clone())?);
+    }
+    let mut synth_config = llm_config.clone();
+    synth_config.model = request
+        .config
+        .synthesizer_model
+        .clone()
+        .unwrap_or_else(|| llm_config.model.clone());
+    clients.insert(synthesis::SYNTHESIZER_ID.to_owned(), LlmClient::new(synth_config, api_key.clone())?);
+
+    let mut outcome = run_review_with_clients(request, clients, events)?;
+    outcome.manifest.provider.api_key_used = api_key.is_some();
     Ok(outcome)
 }
 
-/// Run a full review over an injected client (tests, embedders).
-pub fn run_review_with_client(
+/// Run a full review over injected per-agent clients (tests, embedders).
+/// The specialist set is the registry restricted to the client map's
+/// keys; a `synthesizer` client must be present. Runs specialists with
+/// bounded concurrency, pre-merges findings, synthesizes, and validates.
+pub fn run_review_with_clients(
     request: &ReviewRequest,
-    client: LlmClient,
+    clients: BTreeMap<String, LlmClient>,
     events: Option<&Sender<ReviewEvent>>,
 ) -> anyhow::Result<ReviewOutcome> {
     let files = parse_unified_diff(&request.diff_text)
         .map_err(|e| anyhow::anyhow!("diff parse error: {e}"))?;
+    let files = std::sync::Arc::new(files);
     let hunks: usize = files.iter().map(|f| f.hunks.len()).sum();
     let changed: usize = files.iter().map(FileDiff::changed_line_count).sum();
 
@@ -123,28 +174,104 @@ pub fn run_review_with_client(
         tx.send(ReviewEvent::Started { files: files.len(), hunks })?;
     }
 
-    let llm_config = client.config().clone();
-    let mut manifest = Manifest::new(ProviderSummary {
-        base_url: llm_config.base_url.clone(),
-        model: llm_config.model.clone(),
-        api_key_used: false,
-    });
+    let synth_client = clients
+        .get(synthesis::SYNTHESIZER_ID)
+        .ok_or_else(|| anyhow::anyhow!("no synthesizer client provided"))?;
 
-    // Phase 3 replaces this single specialist with the fan-out registry.
-    let def = agents::correctness();
-    let outcome =
-        agents::run_specialist(&def, &client, &request.diff_text, &files, &request.repository, events)?;
-    manifest.record(outcome.stats.clone());
+    let defs: Vec<AgentDefinition> = registry()
+        .into_iter()
+        .filter(|def| clients.contains_key(def.id))
+        .collect();
+    if defs.is_empty() {
+        anyhow::bail!("no specialist clients provided");
+    }
+
+    // Fan out with bounded concurrency; aggregate in registry order.
+    let semaphore = agents::Semaphore::new(request.config.limits.max_concurrency);
+    let (result_tx, result_rx) = std::sync::mpsc::channel::<(String, anyhow::Result<AgentRunOutcome>)>();
+    std::thread::scope(|scope| {
+        for def in &defs {
+            let client = clients
+                .get(def.id)
+                .expect("client checked for every definition");
+            let semaphore = &semaphore;
+            let result_tx = result_tx.clone();
+            let events = events;
+            let files = std::sync::Arc::clone(&files);
+            scope.spawn(move || {
+                semaphore.acquire();
+                let outcome = agents::run_specialist(
+                    def,
+                    client,
+                    &request.diff_text,
+                    &files,
+                    &request.repository,
+                    events,
+                );
+                semaphore.release();
+                let _ = result_tx.send((def.id.to_owned(), outcome));
+            });
+        }
+    });
+    drop(result_tx);
+    let mut results: BTreeMap<String, anyhow::Result<AgentRunOutcome>> = result_rx.iter().collect();
+
+    let mut findings: Vec<Finding> = Vec::new();
+    let mut questions: Vec<Question> = Vec::new();
+    let mut agent_stats: Vec<AgentStats> = Vec::new();
+    for def in &defs {
+        match results.remove(def.id).expect("result for every agent") {
+            Ok(outcome) => {
+                findings.extend(outcome.findings);
+                questions.extend(outcome.questions);
+                agent_stats.push(outcome.stats);
+            }
+            Err(err) => return Err(anyhow::anyhow!("agent {} failed: {err}", def.id)),
+        }
+    }
+
+    let mut merged = synthesis::pre_merge(findings);
+    let synthesis_outcome =
+        synthesis::run_synthesis(synth_client, &merged, &files, &mut questions, events)?;
+    merged.clear();
+    agent_stats.push(synthesis_outcome.stats.clone());
 
     let mut report = Report::empty_with_scope(files.len(), hunks, changed, &request.repository);
-    report.findings = outcome.findings;
-    report.questions = outcome.questions;
+    report.findings = synthesis_outcome.findings;
+    report.questions = questions;
+    report.summary = if synthesis_outcome.summary.trim().is_empty() {
+        format!(
+            "Reviewed {} file(s) and {hunks} hunk(s); {} finding(s), {} question(s).",
+            files.len(),
+            report.findings.len(),
+            report.questions.len()
+        )
+    } else {
+        synthesis_outcome.summary
+    };
     report.checks_not_performed.clear();
     report.checks_not_performed
         .push("Repository contents were not inspected (diff-only review).".to_owned());
-    report.metadata.model = llm_config.model.clone();
+    for def in registry() {
+        if !defs.iter().any(|d| d.id == def.id) {
+            report.checks_not_performed.push(format!("Agent `{}` did not run in this review.", def.id));
+        }
+    }
+    let mut models: Vec<String> = agent_stats.iter().map(|s| s.model.clone()).collect();
+    models.sort();
+    models.dedup();
+    report.metadata.model = models.join(", ");
     if let Some(source) = &request.config.source {
         report.metadata.config_source = Some(source.display().to_string());
+    }
+
+    let mut manifest = Manifest::new(ProviderSummary {
+        base_url: synth_client.config().base_url.clone(),
+        model: synth_client.config().model.clone(),
+        api_key_used: false,
+    });
+    for stats in agent_stats {
+        manifest.record(stats);
     }
 
     if let Some(tx) = events {
@@ -162,13 +289,19 @@ mod tests {
         std::fs::read_to_string(path).expect("fixture readable")
     }
 
+    fn request() -> ReviewRequest {
+        ReviewRequest {
+            diff_text: fixture("valid.diff"),
+            repository: PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+            config: Config::default(),
+            agents: None,
+        }
+    }
+
     #[test]
     fn run_review_rejects_malformed_diff() {
-        let request = ReviewRequest {
-            diff_text: fixture("malformed.diff"),
-            repository: PathBuf::from("/repo"),
-            config: Config::default(),
-        };
+        let mut request = request();
+        request.diff_text = fixture("malformed.diff");
         assert!(run_review(&request, None).is_err());
     }
 
@@ -198,4 +331,51 @@ mod tests {
         let err = resolve_provider(&config).unwrap_err();
         assert!(err.to_string().contains("REVIEWER_TEST_MISSING_KEY_VAR"));
     }
+
+    #[test]
+    fn registry_has_six_angles() {
+        let ids: Vec<&str> = registry().iter().map(|d| d.id).collect();
+        assert_eq!(
+            ids,
+            vec!["correctness", "security", "tests", "api-compat", "performance", "maintainability"]
+        );
+    }
+
+    #[test]
+    fn missing_synthesizer_client_is_rejected() {
+        let transport = crate::tests_support::scripted_transport(vec![]);
+        let mut clients = BTreeMap::new();
+        clients.insert(
+            "correctness".to_owned(),
+            LlmClient::with_transport(LlmConfig::new("http://x", "m"), Box::new(transport)),
+        );
+        let err = run_review_with_clients(&request(), clients, None).unwrap_err();
+        assert!(err.to_string().contains("no synthesizer client"));
+    }
 }
+
+/// Test-support helpers shared between unit and integration tests.
+#[cfg(any(test, doc))]
+pub mod tests_support {
+    use crate::llm::{LlmError, Transport};
+
+    /// Minimal scripted transport for unit tests.
+    pub struct UnitTransport {
+        pub steps: std::sync::Mutex<Vec<Result<String, LlmError>>>,
+    }
+
+    impl Transport for UnitTransport {
+        fn send(&self, _url: &str, _body: &str) -> Result<String, LlmError> {
+            self.steps
+                .lock()
+                .unwrap()
+                .pop()
+                .unwrap_or_else(|| Err(LlmError::Network("script exhausted".into())))
+        }
+    }
+
+    pub fn scripted_transport(steps: Vec<Result<String, LlmError>>) -> UnitTransport {
+        let mut steps = steps;
+        steps.reverse();
+        UnitTransport { steps: std::sync::Mutex::new(steps) }
+    }}

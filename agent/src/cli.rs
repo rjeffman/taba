@@ -24,6 +24,8 @@ pub struct Args {
     pub base_url: Option<String>,
     pub model: Option<String>,
     pub manifest: Option<PathBuf>,
+    /// Specialist subset (agent ids), or None for all enabled.
+    pub agents: Option<Vec<String>>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -42,7 +44,8 @@ impl std::fmt::Display for CliError {
 
 fn usage() -> String {
     "Usage: reviewer review [--repository DIR] [--output FILE] [--config FILE] \
-     [--base-url URL] [--model MODEL] [--manifest FILE] [--format md] [--verbose] DIFF_FILE"
+     [--base-url URL] [--model MODEL] [--manifest FILE] [--agents a,b,c] \
+     [--format md] [--verbose] DIFF_FILE"
         .to_owned()
 }
 
@@ -70,6 +73,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, CliError> {
     let mut base_url: Option<String> = None;
     let mut model: Option<String> = None;
     let mut manifest: Option<PathBuf> = None;
+    let mut agents: Option<Vec<String>> = None;
 
     let mut it = rest.iter();
     while let Some(arg) = it.next() {
@@ -92,6 +96,18 @@ pub fn parse_args(argv: &[String]) -> Result<Args, CliError> {
             "--base-url" => base_url = Some(value(&mut it, arg)?),
             "--model" | "-m" => model = Some(value(&mut it, arg)?),
             "--manifest" => manifest = Some(PathBuf::from(value(&mut it, arg)?)),
+            "--agents" | "-a" => {
+                let list = value(&mut it, arg)?;
+                let parsed: Vec<String> = list
+                    .split(',')
+                    .map(|id| id.trim().to_owned())
+                    .filter(|id| !id.is_empty())
+                    .collect();
+                if parsed.is_empty() {
+                    return invalid("--agents requires at least one agent id".to_owned());
+                }
+                agents = Some(parsed);
+            }
             "--verbose" | "-v" => verbose = true,
             other if other.starts_with("--") => {
                 return invalid(format!("Unknown option: {other}"));
@@ -140,7 +156,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, CliError> {
         }
     }
 
-    Ok(Args { diff_file, repository, output, config, format, verbose, base_url, model, manifest })
+    Ok(Args { diff_file, repository, output, config, format, verbose, base_url, model, manifest, agents })
 }
 
 /// Execute a validated run. Returns the process exit code.
@@ -177,6 +193,7 @@ fn run_inner(args: &Args) -> Result<i32, CliError> {
         diff_text,
         repository: args.repository.clone(),
         config,
+        agents: args.agents.clone(),
     };
     let outcome = run_review(&request, None)
         .map_err(|e| CliError::Runtime(format!("Review failed: {e}")))?;
@@ -304,6 +321,16 @@ mod tests {
         let diff = write_fixture(dir.path(), "valid.diff");
         let err = parse_args(&args(&diff, &["--bogus"])).unwrap_err();
         assert!(err.to_string().contains("Unknown option"));
+    }
+
+    #[test]
+    fn agents_flag_parses_comma_list() {
+        let dir = tmp();
+        let diff = write_fixture(dir.path(), "valid.diff");
+        let parsed = parse_args(&args(&diff, &["--agents", "correctness, security"])).unwrap();
+        assert_eq!(parsed.agents, Some(vec!["correctness".to_owned(), "security".to_owned()]));
+        let err = parse_args(&args(&diff, &["--agents", " "])).unwrap_err();
+        assert!(err.to_string().contains("at least one agent"));
     }
 
     #[test]

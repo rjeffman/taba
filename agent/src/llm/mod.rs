@@ -41,7 +41,7 @@ impl LlmConfig {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum LlmError {
     /// HTTP status with (truncated) response body.
     Http(u16, String),
@@ -71,8 +71,9 @@ impl LlmError {
 }
 
 /// One chat-completions round trip: POST `url` with `body` (serialized
-/// JSON), returning the response body text.
-pub trait Transport {
+/// JSON), returning the response body text. `Send + Sync` is required
+/// because clients are shared across fan-out worker threads.
+pub trait Transport: Send + Sync {
     fn send(&self, url: &str, body: &str) -> Result<String, LlmError>;
 }
 

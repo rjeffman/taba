@@ -5,9 +5,12 @@ use std::sync::{Arc, Mutex};
 
 use reviewer::llm::{LlmError, Transport};
 
+#[derive(Clone)]
 pub enum Step {
     /// A successful HTTP 200 body.
     Ok(String),
+    /// A successful body after sleeping (drives concurrency timing tests).
+    DelayOk(u64, String),
     /// An HTTP error status with body.
     Status(u16),
     /// A transport-level failure (timeout, network).
@@ -56,10 +59,15 @@ impl Transport for ScriptedTransport {
             .expect("steps lock")
             .pop()
             .ok_or_else(|| LlmError::Network("script exhausted".to_owned()))?;
-        match step {
-            Step::Ok(body) => Ok(body),
-            Step::Status(code) => Err(LlmError::Http(code, String::new())),
-            Step::Fail(err) => Err(err),
+        let (delay_ms, body) = match step {
+            Step::Ok(body) => (0, body),
+            Step::DelayOk(ms, body) => (ms, body),
+            Step::Status(code) => return Err(LlmError::Http(code, String::new())),
+            Step::Fail(err) => return Err(err),
+        };
+        if delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
         }
+        Ok(body)
     }
 }
