@@ -1,0 +1,313 @@
+//! Finding and report types, and the Markdown renderer.
+//!
+//! Structure follows `docs/review-format.md` exactly; that document is
+//! the contract. Findings count toward exit code `1`; questions do not.
+
+use std::fmt;
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+    Critical,
+    High,
+    Medium,
+    Low,
+    Info,
+}
+
+impl Severity {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Severity::Critical => "critical",
+            Severity::High => "high",
+            Severity::Medium => "medium",
+            Severity::Low => "low",
+            Severity::Info => "info",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "critical" => Some(Severity::Critical),
+            "high" => Some(Severity::High),
+            "medium" => Some(Severity::Medium),
+            "low" => Some(Severity::Low),
+            "info" => Some(Severity::Info),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Severity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confidence {
+    High,
+    Medium,
+    Low,
+}
+
+impl Confidence {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Confidence::High => "high",
+            Confidence::Medium => "medium",
+            Confidence::Low => "low",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "high" => Some(Confidence::High),
+            "medium" => Some(Confidence::Medium),
+            "low" => Some(Confidence::Low),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Confidence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Confirmed findings are caused by the patch or expose a pre-existing
+/// defect. Questions requiring human confirmation are not findings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FindingCategory {
+    CausedByPatch,
+    ExposedByPatch,
+}
+
+impl FindingCategory {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FindingCategory::CausedByPatch => "Caused by the patch",
+            FindingCategory::ExposedByPatch => "Existing issue exposed by the patch",
+        }
+    }
+}
+
+/// One confirmed finding, per the finding contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    pub title: String,
+    pub severity: Severity,
+    pub confidence: Confidence,
+    pub file: String,
+    pub line: u32,
+    pub category: FindingCategory,
+    pub problem: String,
+    pub impact: String,
+    pub evidence: String,
+    pub recommendation: String,
+    /// Sub-agents that reported this finding (after merging).
+    pub sources: Vec<String>,
+}
+
+/// A question requiring human confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Question {
+    pub title: String,
+    pub file: Option<String>,
+    pub line: Option<u32>,
+    pub problem: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewMetadata {
+    pub agent: String,
+    pub model: String,
+    /// Configuration file the run used, when any.
+    pub config_source: Option<String>,
+}
+
+/// The final review report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    pub summary: String,
+    pub findings: Vec<Finding>,
+    pub questions: Vec<Question>,
+    pub checks_not_performed: Vec<String>,
+    pub metadata: ReviewMetadata,
+}
+
+impl Report {
+    /// Phase 1 report: scope is parsed, but no inference has run. The
+    /// report must not imply that any review agent executed.
+    pub fn empty_with_scope(
+        files: usize,
+        hunks: usize,
+        changed_lines: usize,
+        repository: &Path,
+    ) -> Self {
+        Self {
+            summary: format!(
+                "Parsed the diff covering {files} file(s), {hunks} hunk(s), and \
+                 {changed_lines} changed line(s) against repository `{}`.",
+                repository.display()
+            ),
+            findings: Vec::new(),
+            questions: Vec::new(),
+            checks_not_performed: vec![
+                "Inference was not performed: no review agents ran.".to_owned(),
+                "Repository contents were not inspected.".to_owned(),
+            ],
+            metadata: ReviewMetadata {
+                agent: "reviewer".to_owned(),
+                model: "none".to_owned(),
+                config_source: None,
+            },
+        }
+    }
+
+    pub fn has_confirmed_findings(&self) -> bool {
+        !self.findings.is_empty()
+    }
+
+    /// Render the Markdown report per `docs/review-format.md`.
+    pub fn render_markdown(&self) -> String {
+        let mut out = String::new();
+        out.push_str("# Code Review\n\n");
+        out.push_str("## Summary\n\n");
+        out.push_str(&self.summary);
+        out.push_str("\n\n");
+
+        out.push_str("## Findings\n\n");
+        if self.findings.is_empty() {
+            out.push_str("No findings.\n\n");
+        } else {
+            let mut ordered: Vec<&Finding> = self.findings.iter().collect();
+            ordered.sort_by_key(|f| f.severity);
+            for finding in ordered {
+                out.push_str(&format!("### [{}] {}\n\n", finding.severity, finding.title));
+                out.push_str(&format!("- File: `{}`\n", finding.file));
+                out.push_str(&format!("- Line: {}\n", finding.line));
+                out.push_str(&format!("- Confidence: {}\n", finding.confidence));
+                out.push_str(&format!("- Category: {}\n", finding.category.as_str()));
+                out.push_str(&format!("- Problem: {}\n", finding.problem));
+                out.push_str(&format!("- Impact: {}\n", finding.impact));
+                out.push_str(&format!("- Evidence: {}\n", finding.evidence));
+                out.push_str(&format!("- Recommendation: {}\n", finding.recommendation));
+                if !finding.sources.is_empty() {
+                    out.push_str(&format!(
+                        "- Sources: {}\n",
+                        finding.sources.join(", ")
+                    ));
+                }
+                out.push('\n');
+            }
+        }
+
+        out.push_str("## Questions Requiring Human Confirmation\n\n");
+        if self.questions.is_empty() {
+            out.push_str("None.\n\n");
+        } else {
+            for question in &self.questions {
+                out.push_str(&format!("- {}\n", question.title));
+                if let (Some(file), Some(line)) = (&question.file, question.line) {
+                    out.push_str(&format!("  - File: `{file}` line {line}\n"));
+                }
+                out.push_str(&format!("  - {}\n", question.problem));
+            }
+            out.push('\n');
+        }
+
+        out.push_str("## Checks Not Performed\n\n");
+        if self.checks_not_performed.is_empty() {
+            out.push_str("None.\n\n");
+        } else {
+            for check in &self.checks_not_performed {
+                out.push_str(&format!("- {check}\n"));
+            }
+            out.push('\n');
+        }
+
+        out.push_str("## Review Metadata\n\n");
+        out.push_str(&format!("- Agent: `{}`\n", self.metadata.agent));
+        out.push_str(&format!("- Model: `{}`\n", self.metadata.model));
+        if let Some(source) = &self.metadata.config_source {
+            out.push_str(&format!("- Config: `{source}`\n"));
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_report_matches_contract_structure() {
+        let report = Report::empty_with_scope(1, 1, 2, Path::new("/repo"));
+        let md = report.render_markdown();
+        for section in [
+            "# Code Review",
+            "## Summary",
+            "## Findings",
+            "No findings.",
+            "## Questions Requiring Human Confirmation",
+            "## Checks Not Performed",
+            "## Review Metadata",
+            "- Agent: `reviewer`",
+            "- Model: `none`",
+        ] {
+            assert!(md.contains(section), "missing section: {section}");
+        }
+        assert!(md.contains("Inference was not performed"));
+        assert!(!report.has_confirmed_findings());
+    }
+
+    #[test]
+    fn findings_render_with_contract_fields() {
+        let report = Report {
+            summary: "s".into(),
+            findings: vec![Finding {
+                title: "Off-by-one".into(),
+                severity: Severity::High,
+                confidence: Confidence::High,
+                file: "src/auth.c".into(),
+                line: 12,
+                category: FindingCategory::CausedByPatch,
+                problem: "p".into(),
+                impact: "i".into(),
+                evidence: "return 1;".into(),
+                recommendation: "r".into(),
+                sources: vec!["correctness".into(), "security".into()],
+            }],
+            questions: vec![Question {
+                title: "Is the flag documented?".into(),
+                file: Some("README.md".into()),
+                line: Some(3),
+                problem: "q".into(),
+            }],
+            checks_not_performed: vec![],
+            metadata: ReviewMetadata {
+                agent: "reviewer".into(),
+                model: "none".into(),
+                config_source: None,
+            },
+        };
+        let md = report.render_markdown();
+        assert!(md.contains("### [high] Off-by-one"));
+        assert!(md.contains("- File: `src/auth.c`"));
+        assert!(md.contains("- Line: 12"));
+        assert!(md.contains("- Category: Caused by the patch"));
+        assert!(md.contains("- Sources: correctness, security"));
+        assert!(md.contains("- Is the flag documented?"));
+        assert!(!md.contains("No findings."));
+        assert!(report.has_confirmed_findings());
+    }
+
+    #[test]
+    fn severity_parses_case_insensitively() {
+        assert_eq!(Severity::parse("HIGH"), Some(Severity::High));
+        assert_eq!(Severity::parse("bogus"), None);
+        assert_eq!(Confidence::parse("Low"), Some(Confidence::Low));
+    }
+}

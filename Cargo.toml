@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 description = "A terminal UI for browsing Git commits and working-tree changes"
 
+[workspace]
+resolver = "2"
+members = ["agent"]
+
 [dependencies]
 crossterm = "0.28"
 git2 = "0.20"

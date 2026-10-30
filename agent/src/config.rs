@@ -1,0 +1,225 @@
+//! Configuration: `reviewer.toml` discovery, env overrides, defaults.
+//!
+//! Precedence: CLI flags > env (`REVIEWER_*`) > config file > defaults.
+//! A missing config file is not an error; a malformed one is.
+
+use std::path::{Path, PathBuf};
+use serde::Deserialize;
+
+pub const CONFIG_FILE_NAME: &str = "reviewer.toml";
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderConfig {
+    pub base_url: Option<String>,
+    /// Name of the env var holding the API key. The key itself is never
+    /// stored in config.
+    pub api_key_env: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct RoleConfig {
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct RolesConfig {
+    pub specialist: Option<RoleConfig>,
+    pub synthesizer: Option<RoleConfig>,
+    pub planner: Option<RoleConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LimitsConfig {
+    pub max_concurrency: usize,
+    pub request_timeout_secs: u64,
+    pub max_retries: u32,
+    pub max_diff_tokens: usize,
+    pub context_expansion_lines: usize,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrency: 4,
+            request_timeout_secs: 120,
+            max_retries: 3,
+            max_diff_tokens: 60_000,
+            context_expansion_lines: 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct AgentConfig {
+    pub enabled: Option<bool>,
+    pub model: Option<String>,
+    pub max_findings: Option<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigFile {
+    pub provider: Option<ProviderConfig>,
+    pub roles: Option<RolesConfig>,
+    pub limits: Option<LimitsConfig>,
+    #[serde(default)]
+    pub agents: std::collections::BTreeMap<String, AgentConfig>,
+}
+
+/// Fully resolved, read-only configuration for a review run.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub base_url: Option<String>,
+    pub api_key_env: Option<String>,
+    pub specialist_model: Option<String>,
+    pub synthesizer_model: Option<String>,
+    pub planner_model: Option<String>,
+    pub limits: LimitsConfig,
+    pub agents: std::collections::BTreeMap<String, AgentConfig>,
+    /// Path the configuration was loaded from, for metadata.
+    pub source: Option<PathBuf>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            base_url: None,
+            api_key_env: None,
+            specialist_model: None,
+            synthesizer_model: None,
+            planner_model: None,
+            limits: LimitsConfig::default(),
+            agents: std::collections::BTreeMap::new(),
+            source: None,
+        }
+    }
+}
+
+impl Config {
+    /// Load configuration from an explicit path, or discover it:
+    /// `./reviewer.toml`, then `~/.config/reviewer/reviewer.toml`.
+    /// A missing file yields defaults; a malformed file is an error.
+    pub fn load(explicit: Option<&Path>) -> anyhow::Result<Self> {
+        let (path, file): (Option<PathBuf>, Option<ConfigFile>) = match explicit {
+            Some(path) => {
+                if !path.is_file() {
+                    anyhow::bail!("config file is not a readable file: {}", path.display());
+                }
+                let text = std::fs::read_to_string(path)?;
+                (Some(path.to_owned()), Some(toml::from_str(&text)?))
+            }
+            None => match discover_config_file() {
+                Some(path) => {
+                    let text = std::fs::read_to_string(&path)?;
+                    (Some(path), Some(toml::from_str(&text)?))
+                }
+                None => (None, None),
+            },
+        };
+
+        let mut config = Self::from_file(file.unwrap_or_default());
+        config.source = path;
+        config.apply_env();
+        Ok(config)
+    }
+
+    fn from_file(file: ConfigFile) -> Self {
+        let provider = file.provider.unwrap_or_default();
+        let roles = file.roles.unwrap_or_default();
+        Self {
+            base_url: provider.base_url,
+            api_key_env: provider.api_key_env,
+            specialist_model: roles.specialist.and_then(|r| r.model),
+            synthesizer_model: roles.synthesizer.and_then(|r| r.model),
+            planner_model: roles.planner.and_then(|r| r.model),
+            limits: file.limits.unwrap_or_default(),
+            agents: file.agents,
+            source: None,
+        }
+    }
+
+    fn apply_env(&mut self) {
+        for (var, target) in [
+            ("REVIEWER_BASE_URL", &mut self.base_url),
+            ("REVIEWER_API_KEY_ENV", &mut self.api_key_env),
+        ] {
+            if let Ok(v) = std::env::var(var) {
+                if !v.is_empty() {
+                    *target = Some(v);
+                }
+            }
+        }
+        if let Ok(v) = std::env::var("REVIEWER_MODEL") {
+            if !v.is_empty() {
+                self.specialist_model = Some(v.clone());
+                self.synthesizer_model = Some(v);
+            }
+        }
+    }
+}
+
+fn discover_config_file() -> Option<PathBuf> {
+    if Path::new(CONFIG_FILE_NAME).is_file() {
+        return Some(PathBuf::from(CONFIG_FILE_NAME));
+    }
+    if let Ok(dir) = std::env::var("HOME") {
+        let path = PathBuf::from(dir).join(".config/reviewer").join(CONFIG_FILE_NAME);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_apply_without_file() {
+        let config = Config::from_file(ConfigFile::default());
+        assert_eq!(config.limits.max_concurrency, 4);
+        assert_eq!(config.limits.max_retries, 3);
+        assert!(config.base_url.is_none());
+    }
+
+    #[test]
+    fn toml_overrides_defaults() {
+        let text = r#"
+[provider]
+base_url = "http://localhost:18082/v1"
+api_key_env = "LOCAL_KEY"
+
+[limits]
+max_concurrency = 2
+
+[agents.security]
+enabled = false
+max_findings = 5
+"#;
+        let file: ConfigFile = toml::from_str(text).unwrap();
+        let config = Config::from_file(file);
+        assert_eq!(config.base_url.as_deref(), Some("http://localhost:18082/v1"));
+        assert_eq!(config.limits.max_concurrency, 2);
+        assert_eq!(config.limits.request_timeout_secs, 120);
+        let security = config.agents.get("security").unwrap();
+        assert_eq!(security.enabled, Some(false));
+        assert_eq!(security.max_findings, Some(5));
+    }
+
+    #[test]
+    fn malformed_toml_is_rejected() {
+        assert!(toml::from_str::<ConfigFile>("[provider\nbase_url").is_err());
+    }
+
+    #[test]
+    fn explicit_missing_file_is_an_error() {
+        let err = Config::load(Some(Path::new("/nonexistent/reviewer.toml"))).unwrap_err();
+        assert!(err.to_string().contains("not a readable file"));
+    }
+}

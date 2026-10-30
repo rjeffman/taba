@@ -1,0 +1,62 @@
+#!/bin/sh
+# CLI contract tests for the reviewer binary, mirroring the assertions in
+# tests/scripts/test-review-diff (planning tree) per docs/design/003 Phase 1.
+
+set -u
+
+script_dir=${0%/*}
+script_dir=$(CDPATH= cd -- "$script_dir" && pwd)
+tui_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
+fixtures="$tui_dir/agent/tests/fixtures"
+bin="$tui_dir/target/debug/reviewer"
+
+cd "$tui_dir" || exit 3
+cargo build -p reviewer --offline >/dev/null 2>&1 || cargo build -p reviewer >/dev/null 2>&1 || {
+    printf '%s\n' 'Unable to build reviewer.' >&2
+    exit 3
+}
+
+assert_exit() {
+    expected=$1
+    shift
+    "$bin" "$@" >/dev/null 2>&1
+    status=$?
+    [ "$status" -eq "$expected" ] || {
+        printf 'Expected exit %s, got %s: %s\n' "$expected" "$status" "$*" >&2
+        exit 1
+    }
+}
+
+# Invalid input exits 2 and never starts a review.
+assert_exit 2 review "$fixtures/empty.diff"
+assert_exit 2 review "$fixtures/malformed.diff"
+assert_exit 2 review "$fixtures/does-not-exist.diff"
+assert_exit 2 review "$fixtures/valid.diff" --repository "$fixtures/does-not-exist"
+assert_exit 2 review "$fixtures/valid.diff" --output "$fixtures/does-not-exist/review.md"
+assert_exit 2
+
+# Valid diff completes with no findings: exit 0, contract-shaped report.
+out=$("$bin" review "$fixtures/valid.diff" --repository "$tui_dir") || {
+    printf '%s\n' 'Expected clean review for valid.diff.' >&2
+    exit 1
+}
+printf '%s\n' "$out" | grep -q '^# Code Review$' || {
+    printf '%s\n' 'Report missing title.' >&2
+    exit 1
+}
+printf '%s\n' "$out" | grep -q '^No findings\.$' || {
+    printf '%s\n' 'Report missing empty-findings statement.' >&2
+    exit 1
+}
+for section in '## Summary' '## Questions Requiring Human Confirmation' \
+               '## Checks Not Performed' '## Review Metadata'; do
+    printf '%s\n' "$out" | grep -q "^$section\$" || {
+        printf 'Report missing section: %s\n' "$section" >&2
+        exit 1
+    }
+done
+
+# Runtime failure (unwritable output path is a directory) exits 3.
+assert_exit 3 review "$fixtures/valid.diff" --repository "$tui_dir" --output "$fixtures"
+
+printf '%s\n' 'reviewer CLI contract tests passed'
