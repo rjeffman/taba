@@ -5,3 +5,7 @@
 .*.sw[a-p]
 *.un~
 *~
+
+# local configuration
+/reviewer.toml
+/.arkai.yaml
