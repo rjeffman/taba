@@ -69,6 +69,53 @@ pub struct ReviewOutcome {
     pub manifest: Manifest,
 }
 
+/// Default keyring account (user) name when none is configured.
+const DEFAULT_KEYRING_ACCOUNT: &str = "api_key";
+
+/// Resolve the API key: the environment variable named by
+/// `provider.api_key_env` wins when set; otherwise the system keyring
+/// entry named by `provider.api_key_keyring` (service) and
+/// `provider.api_key_keyring_account` (account, default `"api_key"`)
+/// is read. An unset or empty key on every configured source is a
+/// configuration error.
+fn resolve_api_key(config: &Config) -> anyhow::Result<Option<String>> {
+    let mut env_missing: Option<&String> = None;
+    if let Some(var) = &config.api_key_env {
+        match std::env::var(var) {
+            Ok(key) if !key.is_empty() => return Ok(Some(key)),
+            Ok(_) => anyhow::bail!("API key environment variable {var} is empty"),
+            Err(_) => env_missing = Some(var),
+        }
+    }
+    if let Some(service) = &config.api_key_keyring {
+        let account = config
+            .api_key_keyring_account
+            .as_deref()
+            .unwrap_or(DEFAULT_KEYRING_ACCOUNT);
+        let entry = keyring::Entry::new(service, account).map_err(|e| {
+            anyhow::anyhow!("could not open system keyring entry {service}/{account}: {e}")
+        })?;
+        let key = entry.get_password().map_err(|e| {
+            if let Some(var) = env_missing {
+                anyhow::anyhow!(
+                    "API key environment variable {var} is not set and the system keyring \
+                     entry {service}/{account} could not be read: {e}"
+                )
+            } else {
+                anyhow::anyhow!("could not read API key from system keyring entry {service}/{account}: {e}")
+            }
+        })?;
+        if key.is_empty() {
+            anyhow::bail!("API key in system keyring entry {service}/{account} is empty");
+        }
+        return Ok(Some(key));
+    }
+    if let Some(var) = env_missing {
+        anyhow::bail!("API key environment variable {var} is not set");
+    }
+    Ok(None)
+}
+
 /// Resolve the provider settings from configuration. Missing base URL,
 /// model, or API key is a configuration error — callers surface it as
 /// exit code `2` before any agent runs.
@@ -85,17 +132,7 @@ pub fn resolve_provider(config: &Config) -> anyhow::Result<(LlmConfig, Option<St
              REVIEWER_MODEL, or --model"
         )
     })?;
-    let api_key = match &config.api_key_env {
-        Some(var) => {
-            let key = std::env::var(var)
-                .map_err(|_| anyhow::anyhow!("API key environment variable {var} is not set"))?;
-            if key.is_empty() {
-                anyhow::bail!("API key environment variable {var} is empty");
-            }
-            Some(key)
-        }
-        None => None,
-    };
+    let api_key = resolve_api_key(config)?;
     let llm_config = LlmConfig {
         base_url: base_url.clone(),
         model,
@@ -380,6 +417,32 @@ mod tests {
         config.api_key_env = Some("REVIEWER_TEST_MISSING_KEY_VAR".into());
         let err = resolve_provider(&config).unwrap_err();
         assert!(err.to_string().contains("REVIEWER_TEST_MISSING_KEY_VAR"));
+    }
+
+    #[test]
+    fn provider_resolution_reports_keyring_failures() {
+        let mut config = Config::default();
+        config.base_url = Some("http://localhost:1/v1".into());
+        config.specialist_model = Some("m".into());
+        config.api_key_keyring = Some("reviewer-test-missing-service".into());
+        let err = resolve_provider(&config).unwrap_err();
+        assert!(err.to_string().contains("keyring"));
+
+        // An empty service name cannot be opened at all.
+        config.api_key_keyring = Some(String::new());
+        let err = resolve_provider(&config).unwrap_err();
+        assert!(err.to_string().contains("keyring"));
+    }
+
+    #[test]
+    fn provider_resolution_prefers_env_over_keyring() {
+        let mut config = Config::default();
+        config.base_url = Some("http://localhost:1/v1".into());
+        config.specialist_model = Some("m".into());
+        config.api_key_env = Some("PATH".into()); // always set and non-empty
+        config.api_key_keyring = Some("reviewer-test-missing-service".into());
+        let (_, key) = resolve_provider(&config).unwrap();
+        assert!(key.is_some());
     }
 
     #[test]

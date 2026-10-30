@@ -15,6 +15,13 @@ pub struct ProviderConfig {
     /// Name of the env var holding the API key. The key itself is never
     /// stored in config.
     pub api_key_env: Option<String>,
+    /// System keyring service name to read the API key from when the
+    /// environment variable is not set. macOS Keychain and the Linux
+    /// Secret Service are supported.
+    pub api_key_keyring: Option<String>,
+    /// Keyring account (user) name for `api_key_keyring`; defaults to
+    /// `"api_key"`.
+    pub api_key_keyring_account: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -89,6 +96,8 @@ pub struct ConfigFile {
 pub struct Config {
     pub base_url: Option<String>,
     pub api_key_env: Option<String>,
+    pub api_key_keyring: Option<String>,
+    pub api_key_keyring_account: Option<String>,
     pub specialist_model: Option<String>,
     pub synthesizer_model: Option<String>,
     pub planner_model: Option<String>,
@@ -103,6 +112,8 @@ impl Default for Config {
         Self {
             base_url: None,
             api_key_env: None,
+            api_key_keyring: None,
+            api_key_keyring_account: None,
             specialist_model: None,
             synthesizer_model: None,
             planner_model: None,
@@ -161,6 +172,8 @@ impl Config {
         Self {
             base_url: provider.base_url,
             api_key_env: provider.api_key_env,
+            api_key_keyring: provider.api_key_keyring,
+            api_key_keyring_account: provider.api_key_keyring_account,
             specialist_model: roles.specialist.and_then(|r| r.model),
             synthesizer_model: roles.synthesizer.and_then(|r| r.model),
             planner_model: roles.planner.and_then(|r| r.model),
@@ -174,6 +187,11 @@ impl Config {
         for (var, target) in [
             ("REVIEWER_BASE_URL", &mut self.base_url),
             ("REVIEWER_API_KEY_ENV", &mut self.api_key_env),
+            ("REVIEWER_API_KEY_KEYRING", &mut self.api_key_keyring),
+            (
+                "REVIEWER_API_KEY_ACCOUNT",
+                &mut self.api_key_keyring_account,
+            ),
         ] {
             if let Ok(v) = std::env::var(var) {
                 if !v.is_empty() {
@@ -221,6 +239,8 @@ mod tests {
 [provider]
 base_url = "http://localhost:18082/v1"
 api_key_env = "LOCAL_KEY"
+api_key_keyring = "reviewer"
+api_key_keyring_account = "openai"
 
 [limits]
 max_concurrency = 2
@@ -237,6 +257,8 @@ max_findings = 5
         let security = config.agents.get("security").unwrap();
         assert_eq!(security.enabled, Some(false));
         assert_eq!(security.max_findings, Some(5));
+        assert_eq!(config.api_key_keyring.as_deref(), Some("reviewer"));
+        assert_eq!(config.api_key_keyring_account.as_deref(), Some("openai"));
     }
 
     #[test]
