@@ -37,6 +37,7 @@ pub struct LimitsConfig {
     pub max_concurrency: usize,
     pub request_timeout_secs: u64,
     pub max_retries: u32,
+    pub retry_base_delay_ms: u64,
     pub max_diff_tokens: usize,
     pub context_expansion_lines: usize,
 }
@@ -47,6 +48,7 @@ impl Default for LimitsConfig {
             max_concurrency: 4,
             request_timeout_secs: 120,
             max_retries: 3,
+            retry_base_delay_ms: 500,
             max_diff_tokens: 60_000,
             context_expansion_lines: 5,
         }

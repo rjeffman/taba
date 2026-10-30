@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use reviewer::{diff, run_review, Config, ReviewRequest};
+use reviewer::{diff, resolve_provider, run_review, ReviewRequest};
 
 /// Exit codes per `docs/review-format.md`.
 pub const EXIT_OK: i32 = 0;
@@ -21,6 +21,9 @@ pub struct Args {
     pub config: Option<PathBuf>,
     pub format: String,
     pub verbose: bool,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub manifest: Option<PathBuf>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -39,7 +42,7 @@ impl std::fmt::Display for CliError {
 
 fn usage() -> String {
     "Usage: reviewer review [--repository DIR] [--output FILE] [--config FILE] \
-     [--format md] [--verbose] DIFF_FILE"
+     [--base-url URL] [--model MODEL] [--manifest FILE] [--format md] [--verbose] DIFF_FILE"
         .to_owned()
 }
 
@@ -64,6 +67,9 @@ pub fn parse_args(argv: &[String]) -> Result<Args, CliError> {
     let mut config: Option<PathBuf> = None;
     let mut format = "md".to_owned();
     let mut verbose = false;
+    let mut base_url: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut manifest: Option<PathBuf> = None;
 
     let mut it = rest.iter();
     while let Some(arg) = it.next() {
@@ -83,6 +89,9 @@ pub fn parse_args(argv: &[String]) -> Result<Args, CliError> {
                     return invalid(format!("unsupported format: {format} (Phase 1 supports md)"));
                 }
             }
+            "--base-url" => base_url = Some(value(&mut it, arg)?),
+            "--model" | "-m" => model = Some(value(&mut it, arg)?),
+            "--manifest" => manifest = Some(PathBuf::from(value(&mut it, arg)?)),
             "--verbose" | "-v" => verbose = true,
             other if other.starts_with("--") => {
                 return invalid(format!("Unknown option: {other}"));
@@ -131,7 +140,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, CliError> {
         }
     }
 
-    Ok(Args { diff_file, repository, output, config, format, verbose })
+    Ok(Args { diff_file, repository, output, config, format, verbose, base_url, model, manifest })
 }
 
 /// Execute a validated run. Returns the process exit code.
@@ -150,8 +159,16 @@ pub fn run(args: &Args) -> i32 {
 }
 
 fn run_inner(args: &Args) -> Result<i32, CliError> {
-    let config = Config::load(args.config.as_deref())
+    let mut config = reviewer::Config::load(args.config.as_deref())
         .map_err(|e| CliError::InvalidInput(format!("Invalid configuration: {e}")))?;
+    if let Some(url) = &args.base_url {
+        config.base_url = Some(url.clone());
+    }
+    if let Some(model) = &args.model {
+        config.specialist_model = Some(model.clone());
+    }
+    // Configuration problems are exit 2, before any agent runs.
+    resolve_provider(&config).map_err(|e| CliError::InvalidInput(format!("Invalid configuration: {e}")))?;
 
     let diff_text = std::fs::read_to_string(&args.diff_file)
         .map_err(|_| CliError::Runtime(format!("Unable to read diff file: {}", args.diff_file.display())))?;
@@ -161,23 +178,28 @@ fn run_inner(args: &Args) -> Result<i32, CliError> {
         repository: args.repository.clone(),
         config,
     };
-    let report = run_review(&request, None).map_err(|e| CliError::Runtime(format!("Review failed: {e}")))?;
-    let markdown = report.render_markdown();
+    let outcome = run_review(&request, None)
+        .map_err(|e| CliError::Runtime(format!("Review failed: {e}")))?;
+    let markdown = outcome.report.render_markdown();
 
     match &args.output {
         Some(path) => std::fs::write(path, markdown)
             .map_err(|e| CliError::Runtime(format!("Unable to write output file: {e}")))?,
         None => print!("{markdown}"),
     }
+    if let Some(path) = &args.manifest {
+        std::fs::write(path, outcome.manifest.render_json())
+            .map_err(|e| CliError::Runtime(format!("Unable to write manifest file: {e}")))?;
+    }
 
     if args.verbose {
         eprintln!(
             "reviewer: {} finding(s), {} question(s)",
-            report.findings.len(),
-            report.questions.len()
+            outcome.report.findings.len(),
+            outcome.report.questions.len()
         );
     }
-    Ok(if report.has_confirmed_findings() { EXIT_FINDINGS } else { EXIT_OK })
+    Ok(if outcome.report.has_confirmed_findings() { EXIT_FINDINGS } else { EXIT_OK })
 }
 
 #[cfg(test)]
@@ -285,29 +307,20 @@ mod tests {
     }
 
     #[test]
-    fn run_writes_report_and_exits_zero() {
+    fn run_without_provider_is_config_error() {
         let dir = tmp();
         let diff = write_fixture(dir.path(), "valid.diff");
         let out = dir.path().join("review.md");
-        let parsed =
-            parse_args(&args(&diff, &["--output", out.to_str().unwrap(), "-r", dir.path().to_str().unwrap()]))
-                .unwrap();
-        assert_eq!(run(&parsed), EXIT_OK);
-        let report = std::fs::read_to_string(&out).unwrap();
-        assert!(report.contains("# Code Review"));
-        assert!(report.contains("No findings."));
-    }
-
-    #[test]
-    fn unwritable_output_is_runtime_failure() {
-        let dir = tmp();
-        let diff = write_fixture(dir.path(), "valid.diff");
-        // The output path is a directory: writing fails at runtime.
         let parsed = parse_args(&args(
             &diff,
-            &["--output", dir.path().to_str().unwrap(), "-r", dir.path().to_str().unwrap()],
+            &["--output", out.to_str().unwrap(), "-r", dir.path().to_str().unwrap()],
         ))
         .unwrap();
-        assert_eq!(run(&parsed), EXIT_RUNTIME_FAILURE);
+        // No provider configured in an empty temp config: exit 2, no report.
+        let empty_config = dir.path().join("empty.toml");
+        std::fs::write(&empty_config, "").unwrap();
+        let parsed = Args { config: Some(empty_config), ..parsed };
+        assert_eq!(run(&parsed), EXIT_INVALID_INPUT);
+        assert!(!out.exists());
     }
 }

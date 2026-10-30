@@ -35,28 +35,17 @@ assert_exit 2 review "$fixtures/valid.diff" --repository "$fixtures/does-not-exi
 assert_exit 2 review "$fixtures/valid.diff" --output "$fixtures/does-not-exist/review.md"
 assert_exit 2
 
-# Valid diff completes with no findings: exit 0, contract-shaped report.
-out=$("$bin" review "$fixtures/valid.diff" --repository "$tui_dir") || {
-    printf '%s\n' 'Expected clean review for valid.diff.' >&2
-    exit 1
-}
-printf '%s\n' "$out" | grep -q '^# Code Review$' || {
-    printf '%s\n' 'Report missing title.' >&2
-    exit 1
-}
-printf '%s\n' "$out" | grep -q '^No findings\.$' || {
-    printf '%s\n' 'Report missing empty-findings statement.' >&2
-    exit 1
-}
-for section in '## Summary' '## Questions Requiring Human Confirmation' \
-               '## Checks Not Performed' '## Review Metadata'; do
-    printf '%s\n' "$out" | grep -q "^$section\$" || {
-        printf 'Report missing section: %s\n' "$section" >&2
-        exit 1
-    }
-done
+# Provider configuration is validated before any agent runs: exit 2
+# for a valid diff with no provider configured.
+assert_exit 2 review "$fixtures/valid.diff" --repository "$tui_dir"
 
-# Runtime failure (unwritable output path is a directory) exits 3.
-assert_exit 3 review "$fixtures/valid.diff" --repository "$tui_dir" --output "$fixtures"
+# Unreachable provider is a runtime failure after retries: exit 3.
+REVIEWER_BASE_URL=http://127.0.0.1:1 REVIEWER_MODEL=test \
+    "$bin" review "$fixtures/valid.diff" --repository "$tui_dir" >/dev/null 2>&1
+status=$?
+[ "$status" -eq 3 ] || {
+    printf 'Expected exit 3 with unreachable provider, got %s\n' "$status" >&2
+    exit 1
+}
 
 printf '%s\n' 'reviewer CLI contract tests passed'
