@@ -1,0 +1,58 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.com/code-reviewer/report-v1.json",
+  "title": "Code review report",
+  "type": "object",
+  "required": ["summary", "findings", "questions", "checks_not_performed", "metadata"],
+  "properties": {
+    "summary": { "type": "string" },
+    "findings": { "type": "array", "items": { "$ref": "#/definitions/finding" } },
+    "questions": { "type": "array", "items": { "$ref": "#/definitions/question" } },
+    "checks_not_performed": { "type": "array", "items": { "type": "string" } },
+    "metadata": { "$ref": "#/definitions/metadata" }
+  },
+  "definitions": {
+    "severity": { "enum": ["critical", "high", "medium", "low", "info"] },
+    "confidence": { "enum": ["high", "medium", "low"] },
+    "category": { "enum": ["caused-by-patch", "exposed-by-patch"] },
+    "finding": {
+      "type": "object",
+      "required": [
+        "title", "severity", "confidence", "file", "line", "category",
+        "problem", "impact", "evidence", "recommendation", "sources"
+      ],
+      "properties": {
+        "title": { "type": "string" },
+        "severity": { "$ref": "#/definitions/severity" },
+        "confidence": { "$ref": "#/definitions/confidence" },
+        "file": { "type": "string" },
+        "line": { "type": "integer", "minimum": 1 },
+        "category": { "$ref": "#/definitions/category" },
+        "problem": { "type": "string" },
+        "impact": { "type": "string" },
+        "evidence": { "type": "string" },
+        "recommendation": { "type": "string" },
+        "sources": { "type": "array", "items": { "type": "string" }, "uniqueItems": true }
+      }
+    },
+    "question": {
+      "type": "object",
+      "required": ["title", "problem"],
+      "properties": {
+        "title": { "type": "string" },
+        "file": { "type": ["string", "null"] },
+        "line": { "type": ["integer", "null"], "minimum": 1 },
+        "problem": { "type": "string" }
+      }
+    },
+    "metadata": {
+      "type": "object",
+      "required": ["agent", "model"],
+      "properties": {
+        "agent": { "type": "string" },
+        "model": { "type": "string" },
+        "config_source": { "type": ["string", "null"] }
+      }
+    }
+  }
+}

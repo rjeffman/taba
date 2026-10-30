@@ -92,8 +92,8 @@ pub fn parse_args(argv: &[String]) -> Result<Args, CliError> {
             "--config" | "-c" => config = Some(PathBuf::from(value(&mut it, arg)?)),
             "--format" | "-f" => {
                 format = value(&mut it, arg)?;
-                if format != "md" {
-                    return invalid(format!("unsupported format: {format} (Phase 1 supports md)"));
+                if format != "md" && format != "json" {
+                    return invalid(format!("unsupported format: {format} (supported: md, json)"));
                 }
             }
             "--base-url" => base_url = Some(value(&mut it, arg)?),
@@ -204,12 +204,16 @@ fn run_inner(args: &Args) -> Result<i32, CliError> {
     };
     let outcome = run_review(&request, None)
         .map_err(|e| CliError::Runtime(format!("Review failed: {e}")))?;
-    let markdown = outcome.report.render_markdown();
+    let content = if args.format == "json" {
+        outcome.report.render_json()
+    } else {
+        outcome.report.render_markdown()
+    };
 
     match &args.output {
-        Some(path) => std::fs::write(path, markdown)
+        Some(path) => std::fs::write(path, content)
             .map_err(|e| CliError::Runtime(format!("Unable to write output file: {e}")))?,
-        None => print!("{markdown}"),
+        None => print!("{content}"),
     }
     if let Some(path) = &args.manifest {
         std::fs::write(path, outcome.manifest.render_json())
@@ -315,10 +319,12 @@ mod tests {
     }
 
     #[test]
-    fn json_format_is_rejected_in_phase1() {
+    fn json_format_is_accepted() {
         let dir = tmp();
         let diff = write_fixture(dir.path(), "valid.diff");
-        let err = parse_args(&args(&diff, &["--format", "json"])).unwrap_err();
+        let parsed = parse_args(&args(&diff, &["--format", "json"])).unwrap();
+        assert_eq!(parsed.format, "json");
+        let err = parse_args(&args(&diff, &["--format", "yaml"])).unwrap_err();
         assert!(err.to_string().contains("unsupported format"));
     }
 

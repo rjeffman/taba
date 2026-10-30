@@ -3,10 +3,12 @@
 //! Structure follows `docs/review-format.md` exactly; that document is
 //! the contract. Findings count toward exit code `1`; questions do not.
 
+use serde::Serialize;
 use std::fmt;
 use std::path::Path;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Severity {
     Critical,
     High,
@@ -57,7 +59,8 @@ impl fmt::Display for Severity {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Confidence {
     High,
     Medium,
@@ -91,7 +94,8 @@ impl fmt::Display for Confidence {
 
 /// Confirmed findings are caused by the patch or expose a pre-existing
 /// defect. Questions requiring human confirmation are not findings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum FindingCategory {
     CausedByPatch,
     ExposedByPatch,
@@ -107,7 +111,7 @@ impl FindingCategory {
 }
 
 /// One confirmed finding, per the finding contract.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Finding {
     pub title: String,
     pub severity: Severity,
@@ -124,7 +128,7 @@ pub struct Finding {
 }
 
 /// A question requiring human confirmation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Question {
     pub title: String,
     pub file: Option<String>,
@@ -132,7 +136,7 @@ pub struct Question {
     pub problem: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReviewMetadata {
     pub agent: String,
     pub model: String,
@@ -141,7 +145,7 @@ pub struct ReviewMetadata {
 }
 
 /// The final review report.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Report {
     pub summary: String,
     pub findings: Vec<Finding>,
@@ -181,6 +185,11 @@ impl Report {
 
     pub fn has_confirmed_findings(&self) -> bool {
         !self.findings.is_empty()
+    }
+
+    /// Machine-readable output matching `schema/report-v1.json`.
+    pub fn render_json(&self) -> String {
+        serde_json::to_string_pretty(self).expect("report serializes")
     }
 
     /// Render the Markdown report per `docs/review-format.md`.
@@ -322,5 +331,47 @@ mod tests {
         assert_eq!(Severity::parse("HIGH"), Some(Severity::High));
         assert_eq!(Severity::parse("bogus"), None);
         assert_eq!(Confidence::parse("Low"), Some(Confidence::Low));
+    }
+
+    #[test]
+    fn json_output_matches_schema_shape() {
+        let report = Report {
+            summary: "s".into(),
+            findings: vec![Finding {
+                title: "T".into(),
+                severity: Severity::High,
+                confidence: Confidence::Medium,
+                file: "f.c".into(),
+                line: 3,
+                category: FindingCategory::CausedByPatch,
+                problem: "p".into(),
+                impact: "i".into(),
+                evidence: "e".into(),
+                recommendation: "r".into(),
+                sources: vec!["correctness".into()],
+            }],
+            questions: vec![],
+            checks_not_performed: vec!["c".into()],
+            metadata: ReviewMetadata {
+                agent: "reviewer".into(),
+                model: "m".into(),
+                config_source: None,
+            },
+        };
+        let json: serde_json::Value = serde_json::from_str(&report.render_json()).unwrap();
+        for key in ["summary", "findings", "questions", "checks_not_performed", "metadata"] {
+            assert!(json.get(key).is_some(), "missing {key}");
+        }
+        let finding = &json["findings"][0];
+        for key in [
+            "title", "severity", "confidence", "file", "line", "category", "problem",
+            "impact", "evidence", "recommendation", "sources",
+        ] {
+            assert!(finding.get(key).is_some(), "missing finding.{key}");
+        }
+        assert_eq!(finding["severity"], "high");
+        assert_eq!(finding["confidence"], "medium");
+        assert_eq!(finding["category"], "caused-by-patch");
+        assert_eq!(json["metadata"]["agent"], "reviewer");
     }
 }

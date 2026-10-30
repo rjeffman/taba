@@ -58,6 +58,8 @@ pub enum ReviewEvent {
     SynthesisFinished { findings: usize, questions: usize },
     /// The final report is ready.
     Finished { report: Report },
+    /// The review failed; the error text is included.
+    Failed { error: String },
 }
 
 /// Result of a completed review: the report plus the run manifest.
@@ -108,8 +110,16 @@ pub fn resolve_provider(config: &Config) -> anyhow::Result<(LlmConfig, Option<St
 }
 
 /// Run a full review over the default HTTP transport, selecting agents
-/// from configuration and the request's agent subset.
+/// from configuration and the request's agent subset. Failures are
+/// reported as [`ReviewEvent::Failed`] before being returned.
 pub fn run_review(
+    request: &ReviewRequest,
+    events: Option<&Sender<ReviewEvent>>,
+) -> anyhow::Result<ReviewOutcome> {
+    emit_failure(events, run_review_default(request, events))
+}
+
+fn run_review_default(
     request: &ReviewRequest,
     events: Option<&Sender<ReviewEvent>>,
 ) -> anyhow::Result<ReviewOutcome> {
@@ -161,7 +171,26 @@ pub fn run_review(
 /// The specialist set is the registry restricted to the client map's
 /// keys; a `synthesizer` client must be present. Runs specialists with
 /// bounded concurrency, pre-merges findings, synthesizes, and validates.
+/// Failures are reported as [`ReviewEvent::Failed`] before being returned.
 pub fn run_review_with_clients(
+    request: &ReviewRequest,
+    clients: BTreeMap<String, LlmClient>,
+    events: Option<&Sender<ReviewEvent>>,
+) -> anyhow::Result<ReviewOutcome> {
+    emit_failure(events, run_review_with_clients_inner(request, clients, events))
+}
+
+fn emit_failure(
+    events: Option<&Sender<ReviewEvent>>,
+    result: anyhow::Result<ReviewOutcome>,
+) -> anyhow::Result<ReviewOutcome> {
+    if let (Err(err), Some(tx)) = (&result, events) {
+        let _ = tx.send(ReviewEvent::Failed { error: err.to_string() });
+    }
+    result
+}
+
+fn run_review_with_clients_inner(
     request: &ReviewRequest,
     clients: BTreeMap<String, LlmClient>,
     events: Option<&Sender<ReviewEvent>>,

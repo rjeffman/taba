@@ -34,6 +34,8 @@ use serde::Deserialize;
 use similar::{ChangeTag, TextDiff};
 use syntect::{easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet};
 
+mod review;
+
 #[derive(Clone, Copy)]
 enum ChangeGroup {
     Unstaged,
@@ -295,6 +297,7 @@ struct App {
     code_viewport_height: usize,
     diff_vertical: u16,
     diff_horizontal: u16,
+    review: review::ReviewState,
 }
 
 #[derive(Clone, Copy)]
@@ -411,6 +414,7 @@ impl App {
             code_viewport_height: 5,
             diff_vertical: 0,
             diff_horizontal: 0,
+            review: review::ReviewState::default(),
         };
         app.refresh_comparison(repo)?;
         Ok(app)
@@ -905,6 +909,31 @@ impl App {
         self.last_commit_click = None;
         self.last_code_click = None;
         if self.modal.is_some() {
+            if self.review_modal_open() {
+                match code {
+                    KeyCode::Esc => self.modal = None,
+                    KeyCode::Up => self.move_review_selection(-1),
+                    KeyCode::Down => self.move_review_selection(1),
+                    KeyCode::Enter => self.jump_to_review_finding(repo)?,
+                    KeyCode::Char('s') => {
+                        if let Err(err) = self.save_review_report(repo) {
+                            self.review.fail_public(err.to_string());
+                        }
+                    }
+                    KeyCode::PageUp => {
+                        if let Some(modal) = &mut self.modal {
+                            modal.scroll = modal.scroll.saturating_sub(10);
+                        }
+                    }
+                    KeyCode::PageDown => {
+                        if let Some(modal) = &mut self.modal {
+                            modal.scroll = modal.scroll.saturating_add(10);
+                        }
+                    }
+                    _ => {}
+                }
+                return Ok(false);
+            }
             match code {
                 KeyCode::Esc => self.modal = None,
                 KeyCode::Up => {
@@ -933,6 +962,9 @@ impl App {
         }
 
         match code {
+            KeyCode::Char('r') if self.review.has_results() => {
+                self.open_findings_modal();
+            }
             KeyCode::Char('q') | KeyCode::Esc => return Ok(true),
             KeyCode::Tab => {
                 self.active_pane = match self.active_pane {
@@ -2260,23 +2292,27 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &mut App) {
 }
 
 fn draw_status_line(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
-    let navigation = if app.selector.is_some() {
-        "↑/↓ select PR · Enter review · Esc cancel"
+    let navigation: std::borrow::Cow<'static, str> = if app.selector.is_some() {
+        "↑/↓ select PR · Enter review · Esc cancel".into()
+    } else if app.review_modal_open() {
+        "↑/↓ select finding · Enter jump · s save report · Page Up/Down page · Esc dismiss · Ctrl+C quit".into()
+    } else if let Some(review_status) = app.review.status_line() {
+        std::borrow::Cow::Owned(review_status)
     } else if app.modal.is_some() {
-        "↑/↓ scroll · Page Up/Down page · Esc dismiss · Ctrl+C quit"
+        "↑/↓ scroll · Page Up/Down page · Esc dismiss · Ctrl+C quit".into()
     } else {
         match app.active_pane {
             Pane::Commits => {
-                "↑/↓ select commit · Enter show details · Tab next · Shift+Tab previous · q/Esc quit"
+                "↑/↓ select commit · Enter show details · Tab next · Shift+Tab previous · q/Esc quit".into()
             }
             Pane::Files => {
-                "↑/↓ select file · Home/End first/last · Tab next · Shift+Tab previous · q/Esc quit"
+                "↑/↓ select file · Home/End first/last · Tab next · Shift+Tab previous · q/Esc quit".into()
             }
             Pane::Patch => {
-                "↑/↓ select hunk and jump · Page Up/Down ±5 hunks · Enter review · Tab next · Shift+Tab previous · q/Esc quit"
+                "↑/↓ select hunk and jump · Page Up/Down ±5 hunks · Enter review · Tab next · Shift+Tab previous · q/Esc quit".into()
             }
             Pane::Code => {
-                "↑/↓ move line · click select · Enter comments · wheel moves both views · ←/→ horizontal · Page Up/Down page · Tab next · Shift+Tab previous · q/Esc quit"
+                "↑/↓ move line · click select · Enter comments · wheel moves both views · ←/→ horizontal · Page Up/Down page · Tab next · Shift+Tab previous · q/Esc quit".into()
             }
         }
     };
@@ -2411,6 +2447,18 @@ fn draw_code_pane(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect, origina
                         " 💬",
                         Style::default().fg(Color::Yellow).bg(background),
                     ));
+                }
+                // Review findings cite new-file lines: mark them on the
+                // modified side, colored by severity.
+                if !original {
+                    if let Some(severity) =
+                        app.review.finding_severity(path, row.modified_number)
+                    {
+                        spans.push(Span::styled(
+                            " ⚠",
+                            Style::default().fg(review::severity_color(severity)).bg(background),
+                        ));
+                    }
                 }
                 if selected {
                     spans.push(Span::styled(
@@ -2659,7 +2707,11 @@ impl Drop for TerminalSession {
     }
 }
 
-fn run(repo: &Repository, pr_spec: Option<(RepoSpec, Option<u64>, Option<String>)>) -> Result<()> {
+fn run(
+    repo: &Repository,
+    pr_spec: Option<(RepoSpec, Option<u64>, Option<String>)>,
+    auto_review: bool,
+) -> Result<()> {
     let (_, height) = crossterm::terminal::size().context("could not determine terminal size")?;
     if height < MIN_TERMINAL_HEIGHT {
         bail!(
@@ -2673,6 +2725,9 @@ fn run(repo: &Repository, pr_spec: Option<(RepoSpec, Option<u64>, Option<String>
             let spec = parse_pr_spec(&repo_spec, &number.to_string())?;
             app.pr = Some(fetch_pr_data(&spec)?);
             app.rebuild_entries(repo)?;
+            if auto_review {
+                app.start_review(repo);
+            }
         }
         Some((repo_spec, None, Some(label))) => {
             let items = fetch_pull_requests_by_label(&repo_spec, &label)?;
@@ -2698,6 +2753,7 @@ fn run(repo: &Repository, pr_spec: Option<(RepoSpec, Option<u64>, Option<String>
     let mut terminal = Terminal::new(backend).context("could not initialize terminal")?;
     loop {
         app.poll_highlighting();
+        app.poll_review();
         terminal.draw(|frame| draw(frame, &mut app))?;
 
         if event::poll(Duration::from_millis(100))? {
@@ -2707,6 +2763,13 @@ fn run(repo: &Repository, pr_spec: Option<(RepoSpec, Option<u64>, Option<String>
                         && key.modifiers.contains(KeyModifiers::CONTROL)
                     {
                         break;
+                    }
+                    if key.code == KeyCode::Char('r')
+                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                        && app.selector.is_none()
+                    {
+                        app.toggle_review(repo);
+                        continue;
                     }
                     let code = if key.code == KeyCode::Tab
                         && key.modifiers.contains(KeyModifiers::SHIFT)
@@ -2739,6 +2802,7 @@ fn main() -> Result<()> {
     let mut repo_spec = None;
     let mut pr_number = None;
     let mut label = None;
+    let mut auto_review = false;
     while let Some(argument) = args.next() {
         let value = argument.to_string_lossy().into_owned();
         if matches!(value.as_ref(), "-h" | "--help") {
@@ -2795,6 +2859,8 @@ fn main() -> Result<()> {
                 bail!("--label may only be specified once");
             }
             label = Some(value.to_owned());
+        } else if value == "--review" {
+            auto_review = true;
         } else if value == "--" {
             let Some(path) = args.next() else {
                 print_usage_and_exit();
@@ -2832,7 +2898,10 @@ fn main() -> Result<()> {
     if pr_number.is_none() && label.is_none() && repo_spec.is_some() {
         bail!("--repo requires --pr or --label");
     }
-    run(&repo, repo_spec.map(|repo| (repo, pr_number, label)))
+    if auto_review && pr_number.is_none() {
+        bail!("--review requires --pr NUM");
+    }
+    run(&repo, repo_spec.map(|repo| (repo, pr_number, label)), auto_review)
 }
 
 fn print_help() {
@@ -2847,6 +2916,7 @@ Options:
   --repo OWNER/REPO    GitHub repository used for PR review
   --pr NUM             Review a specific pull request number
   --label LABEL        Select an open pull request by label (case-insensitive)
+  --review             Start an AI code review once PR data is loaded (with --pr)
   -h, --help           Print this help screen
   --                   End options before the repository path
 "#
