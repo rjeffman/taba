@@ -360,8 +360,16 @@ impl App {
         if files.iter().all(|file| file.changed_line_count() == 0) {
             bail!("no changes to review in {scope}");
         }
-        let config = ReviewerConfig::load(None, None)
-            .context("could not load reviewer configuration")?;
+        let config = ReviewerConfig::load(None, None).map_err(|err| {
+            let mut chain = err.to_string();
+            let mut source = err.source();
+            while let Some(cause) = source {
+                chain.push_str(": ");
+                chain.push_str(&cause.to_string());
+                source = cause.source();
+            }
+            anyhow::anyhow!("could not load reviewer configuration: {chain}")
+        })?;
         reviewer::resolve_provider(&config)?;
         let repository = repo
             .workdir()
@@ -634,9 +642,15 @@ mod tests {
         let mut app = App::new(&repo, None).unwrap();
         app.move_selection(1, &repo).unwrap(); // STAGED has the change
 
+        // Run from the temporary repository so `reviewer.toml` discovery
+        // cannot pick up a configuration file from the working tree.
+        let original_dir = std::env::current_dir().unwrap();
+        std::env::set_current_dir(repo.workdir().unwrap()).unwrap();
+
         // Unconfigured provider: the review fails with a status message,
         // and the TUI stays fully usable.
         app.start_review(&repo);
+        std::env::set_current_dir(original_dir).unwrap();
         assert!(!app.review.is_running());
         app.poll_review();
         assert!(matches!(&app.review.status, ReviewStatus::Failed(error) if error.contains("base URL")));

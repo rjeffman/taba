@@ -2316,7 +2316,11 @@ fn draw_status_line(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
             }
         }
     };
-    let style = Style::default().fg(Color::White).bg(Color::DarkGray);
+    let style = if matches!(app.review.status, review::ReviewStatus::Failed(_)) {
+        Style::default().fg(Color::Yellow).bg(Color::LightRed)
+    } else {
+        Style::default().fg(Color::White).bg(Color::DarkGray)
+    };
     if app.highlight_rx.is_some() {
         let indicator = "[ Rendering... ]";
         let indicator_width = area.width.min(indicator.len() as u16);
