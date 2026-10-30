@@ -23,7 +23,7 @@ fn llm_config() -> LlmConfig {
 fn request() -> ReviewRequest {
     ReviewRequest {
         diff_text: fixture("valid.diff"),
-        repository: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        repository: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/repo"),
         config: Config::default(),
         agents: None,
     }
@@ -117,6 +117,8 @@ fn happy_path_produces_confirmed_finding() {
     let outcome = run_review_with_clients(&request(), clients, Some(&tx)).expect("review runs");
 
     let report = &outcome.report;
+    assert_eq!(outcome.manifest.context.as_ref().unwrap().toolchains, vec!["rust".to_owned()]);
+    assert_eq!(outcome.manifest.context.as_ref().unwrap().expanded_files, 1);
     assert!(report.has_confirmed_findings());
     assert_eq!(report.findings.len(), 1);
     let finding = &report.findings[0];
@@ -151,6 +153,15 @@ fn happy_path_produces_confirmed_finding() {
     let content = recorded["messages"][1]["content"].as_str().unwrap();
     assert!(content.contains("Subtraction replaces addition"));
     assert_eq!(recorded["response_format"]["type"], "json_object");
+
+    // The specialist saw repo facts and expanded context alongside the diff.
+    let correctness_log = logs.get("correctness").unwrap();
+    let specialist_request = correctness_log.request(0);
+    let specialist_content = specialist_request["messages"][1]["content"].as_str().unwrap();
+    assert!(specialist_content.contains("--- BEGIN DIFF ---"));
+    assert!(specialist_content.contains("toolchains: rust"));
+    assert!(specialist_content.contains("REPOSITORY CONTEXT"));
+    assert!(specialist_content.contains("multiply"));
 
     // Event stream: started, agent lifecycle, synthesis, finished.
     drop(tx);
@@ -410,4 +421,80 @@ fn selection_via_request_filters_agents() {
     request.agents = Some(vec!["correctness".to_owned()]);
     let outcome = run_review_with_clients(&request, clients, None).expect("review runs");
     assert!(outcome.report.has_confirmed_findings());
+}
+
+#[test]
+fn evidence_from_expanded_context_validates() {
+    // "return left * right;" exists only in the repository file (line 7),
+    // not in the diff: it validates via the expanded context.
+    let finding = finding_json("correctness", "return left * right;", 2, "caused-by-patch");
+    let synth = synth_body(
+        r#"[{"title":"Subtraction replaces addition","severity":"high","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","problem":"p","impact":"i","evidence":"return left * right;","recommendation":"r"}]"#,
+        "s",
+    );
+    let outcome = run(
+        &[("correctness", vec![ok(&finding)])],
+        vec![ok(&synth)],
+    );
+    assert!(outcome.report.has_confirmed_findings(), "context evidence must validate");
+    assert_eq!(outcome.report.findings[0].line, 2);
+}
+
+#[test]
+fn context_evidence_demoted_without_expansion() {
+    let finding = finding_json("correctness", "return left * right;", 2, "caused-by-patch");
+    let synth = synth_body("[]", "s");
+    let (clients, _logs) = clients_for(&[("correctness", vec![ok(&finding)])], vec![ok(&synth)]);
+    let mut request = request();
+    request.config.limits.context_expansion_lines = 0;
+    let outcome = run_review_with_clients(&request, clients, None).expect("review runs");
+    assert!(outcome.report.findings.is_empty());
+    assert_eq!(outcome.report.questions.len(), 1);
+    assert!(outcome.report.questions[0].problem.contains("evidence not found"));
+}
+
+#[test]
+fn over_budget_diff_degrades_gracefully() {
+    let (clients, _logs) = clients_for(
+        &[("correctness", vec![ok(&finding_json("correctness", "return left - right;", 2, "caused-by-patch"))])],
+        vec![synth_ok()],
+    );
+    let mut request = request();
+    request.config.limits.max_diff_tokens = 5; // far below the diff itself
+    let outcome = run_review_with_clients(&request, clients, None).expect("review runs");
+
+    // The review still completes with diff-backed findings...
+    assert!(outcome.report.has_confirmed_findings());
+    // ...and the skipped expansion is recorded honestly.
+    assert!(outcome
+        .report
+        .checks_not_performed
+        .iter()
+        .any(|c| c.contains("exceeds the token budget")));
+    assert_eq!(outcome.manifest.context.as_ref().unwrap().expanded_files, 0);
+    assert!(outcome.manifest.context.as_ref().unwrap().truncated_files >= 1);
+}
+
+#[test]
+fn repeated_runs_produce_identical_findings() {
+    let signature = |outcome: &reviewer::ReviewOutcome| {
+        outcome
+            .report
+            .findings
+            .iter()
+            .map(|f| (f.title.clone(), f.file.clone(), f.line, f.severity, f.sources.clone()))
+            .collect::<Vec<_>>()
+    };
+    let first = run(
+        &[("correctness", vec![ok(&finding_json("correctness", "return left - right;", 2, "caused-by-patch"))])],
+        vec![synth_ok()],
+    );
+    let baseline = signature(&first);
+    for _ in 0..2 {
+        let repeat = run(
+            &[("correctness", vec![ok(&finding_json("correctness", "return left - right;", 2, "caused-by-patch"))])],
+            vec![synth_ok()],
+        );
+        assert_eq!(signature(&repeat), baseline);
+    }
 }

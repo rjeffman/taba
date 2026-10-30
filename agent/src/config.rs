@@ -63,6 +63,15 @@ pub struct AgentConfig {
     pub max_findings: Option<usize>,
 }
 
+/// A named provider/roles profile selected with `--profile NAME`.
+/// Profile fields replace their base counterparts.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileConfig {
+    pub provider: Option<ProviderConfig>,
+    pub roles: Option<RolesConfig>,
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigFile {
@@ -71,6 +80,8 @@ pub struct ConfigFile {
     pub limits: Option<LimitsConfig>,
     #[serde(default)]
     pub agents: std::collections::BTreeMap<String, AgentConfig>,
+    #[serde(default)]
+    pub profiles: std::collections::BTreeMap<String, ProfileConfig>,
 }
 
 /// Fully resolved, read-only configuration for a review run.
@@ -106,7 +117,8 @@ impl Config {
     /// Load configuration from an explicit path, or discover it:
     /// `./reviewer.toml`, then `~/.config/reviewer/reviewer.toml`.
     /// A missing file yields defaults; a malformed file is an error.
-    pub fn load(explicit: Option<&Path>) -> anyhow::Result<Self> {
+    /// When `profile` is given, its provider/roles replace the base ones.
+    pub fn load(explicit: Option<&Path>, profile: Option<&str>) -> anyhow::Result<Self> {
         let (path, file): (Option<PathBuf>, Option<ConfigFile>) = match explicit {
             Some(path) => {
                 if !path.is_file() {
@@ -124,7 +136,20 @@ impl Config {
             },
         };
 
-        let mut config = Self::from_file(file.unwrap_or_default());
+        let mut file = file.unwrap_or_default();
+        if let Some(name) = profile {
+            let selected = file.profiles.remove(name).ok_or_else(|| {
+                anyhow::anyhow!("profile '{name}' is not defined in the configuration")
+            })?;
+            if let Some(provider) = selected.provider {
+                file.provider = Some(provider);
+            }
+            if let Some(roles) = selected.roles {
+                file.roles = Some(roles);
+            }
+        }
+
+        let mut config = Self::from_file(file);
         config.source = path;
         config.apply_env();
         Ok(config)
@@ -221,7 +246,36 @@ max_findings = 5
 
     #[test]
     fn explicit_missing_file_is_an_error() {
-        let err = Config::load(Some(Path::new("/nonexistent/reviewer.toml"))).unwrap_err();
+        let err = Config::load(Some(Path::new("/nonexistent/reviewer.toml")), None).unwrap_err();
         assert!(err.to_string().contains("not a readable file"));
+    }
+
+    #[test]
+    fn profiles_replace_provider_and_roles() {
+        let text = r#"
+[provider]
+base_url = "https://api.openai.com/v1"
+
+[roles]
+specialist = { model = "base-model" }
+
+[profiles.local]
+provider = { base_url = "http://localhost:18082/v1" }
+roles = { specialist = { model = "local-model" } }
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reviewer.toml");
+        std::fs::write(&path, text).unwrap();
+
+        let base = Config::load(Some(&path), None).unwrap();
+        assert_eq!(base.base_url.as_deref(), Some("https://api.openai.com/v1"));
+        assert_eq!(base.specialist_model.as_deref(), Some("base-model"));
+
+        let local = Config::load(Some(&path), Some("local")).unwrap();
+        assert_eq!(local.base_url.as_deref(), Some("http://localhost:18082/v1"));
+        assert_eq!(local.specialist_model.as_deref(), Some("local-model"));
+
+        let err = Config::load(Some(&path), Some("missing")).unwrap_err();
+        assert!(err.to_string().contains("profile 'missing' is not defined"));
     }
 }

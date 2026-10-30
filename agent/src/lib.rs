@@ -7,6 +7,7 @@
 
 pub mod agents;
 pub mod config;
+pub mod context;
 pub mod diff;
 pub mod llm;
 pub mod manifest;
@@ -15,6 +16,7 @@ pub mod synthesis;
 
 pub use agents::{registry, AgentDefinition, AgentRunOutcome, AgentStats};
 pub use config::{Config, LimitsConfig};
+pub use context::{RepoContext, Toolchain};
 pub use diff::{parse_unified_diff, FileDiff, Hunk};
 pub use llm::{LlmClient, LlmConfig, LlmError, LlmOutput};
 pub use manifest::{Manifest, ProviderSummary};
@@ -174,6 +176,16 @@ pub fn run_review_with_clients(
         tx.send(ReviewEvent::Started { files: files.len(), hunks })?;
     }
 
+    // Repository context: toolchain detection, triage notes, and hunk
+    // expansion within the token budget (never truncating the diff).
+    let context = context::RepoContext::build(
+        &request.repository,
+        &files,
+        request.config.limits.context_expansion_lines,
+        request.config.limits.max_diff_tokens,
+        request.diff_text.len(),
+    );
+
     let synth_client = clients
         .get(synthesis::SYNTHESIZER_ID)
         .ok_or_else(|| anyhow::anyhow!("no synthesizer client provided"))?;
@@ -198,6 +210,7 @@ pub fn run_review_with_clients(
             let result_tx = result_tx.clone();
             let events = events;
             let files = std::sync::Arc::clone(&files);
+            let context = std::sync::Arc::new(context.clone());
             scope.spawn(move || {
                 semaphore.acquire();
                 let outcome = agents::run_specialist(
@@ -205,7 +218,7 @@ pub fn run_review_with_clients(
                     client,
                     &request.diff_text,
                     &files,
-                    &request.repository,
+                    &context,
                     events,
                 );
                 semaphore.release();
@@ -232,7 +245,7 @@ pub fn run_review_with_clients(
 
     let mut merged = synthesis::pre_merge(findings);
     let synthesis_outcome =
-        synthesis::run_synthesis(synth_client, &merged, &files, &mut questions, events)?;
+        synthesis::run_synthesis(synth_client, &merged, &files, &context, &mut questions, events)?;
     merged.clear();
     agent_stats.push(synthesis_outcome.stats.clone());
 
@@ -252,6 +265,9 @@ pub fn run_review_with_clients(
     report.checks_not_performed.clear();
     report.checks_not_performed
         .push("Repository contents were not inspected (diff-only review).".to_owned());
+    for check in context.checks_not_performed() {
+        report.checks_not_performed.push(check);
+    }
     for def in registry() {
         if !defs.iter().any(|d| d.id == def.id) {
             report.checks_not_performed.push(format!("Agent `{}` did not run in this review.", def.id));
@@ -269,6 +285,11 @@ pub fn run_review_with_clients(
         base_url: synth_client.config().base_url.clone(),
         model: synth_client.config().model.clone(),
         api_key_used: false,
+    });
+    manifest.context = Some(manifest::ContextSummary {
+        toolchains: context.toolchains.iter().map(|t| t.as_str().to_owned()).collect(),
+        expanded_files: context.expansion.len(),
+        truncated_files: context.truncated.len() + usize::from(context.budget_exceeded),
     });
     for stats in agent_stats {
         manifest.record(stats);

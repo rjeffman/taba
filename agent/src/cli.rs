@@ -26,6 +26,8 @@ pub struct Args {
     pub manifest: Option<PathBuf>,
     /// Specialist subset (agent ids), or None for all enabled.
     pub agents: Option<Vec<String>>,
+    /// Configuration profile name.
+    pub profile: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -44,8 +46,8 @@ impl std::fmt::Display for CliError {
 
 fn usage() -> String {
     "Usage: reviewer review [--repository DIR] [--output FILE] [--config FILE] \
-     [--base-url URL] [--model MODEL] [--manifest FILE] [--agents a,b,c] \
-     [--format md] [--verbose] DIFF_FILE"
+     [--base-url URL] [--model MODEL] [--profile NAME] [--manifest FILE] \
+     [--agents a,b,c] [--format md] [--verbose] DIFF_FILE"
         .to_owned()
 }
 
@@ -74,6 +76,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, CliError> {
     let mut model: Option<String> = None;
     let mut manifest: Option<PathBuf> = None;
     let mut agents: Option<Vec<String>> = None;
+    let mut profile: Option<String> = None;
 
     let mut it = rest.iter();
     while let Some(arg) = it.next() {
@@ -96,6 +99,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, CliError> {
             "--base-url" => base_url = Some(value(&mut it, arg)?),
             "--model" | "-m" => model = Some(value(&mut it, arg)?),
             "--manifest" => manifest = Some(PathBuf::from(value(&mut it, arg)?)),
+            "--profile" | "-p" => profile = Some(value(&mut it, arg)?),
             "--agents" | "-a" => {
                 let list = value(&mut it, arg)?;
                 let parsed: Vec<String> = list
@@ -156,7 +160,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, CliError> {
         }
     }
 
-    Ok(Args { diff_file, repository, output, config, format, verbose, base_url, model, manifest, agents })
+    Ok(Args { diff_file, repository, output, config, format, verbose, base_url, model, manifest, agents, profile })
 }
 
 /// Execute a validated run. Returns the process exit code.
@@ -175,7 +179,10 @@ pub fn run(args: &Args) -> i32 {
 }
 
 fn run_inner(args: &Args) -> Result<i32, CliError> {
-    let mut config = reviewer::Config::load(args.config.as_deref())
+    let profile = args.profile.clone().or_else(|| {
+        std::env::var("REVIEWER_PROFILE").ok().filter(|value| !value.is_empty())
+    });
+    let mut config = reviewer::Config::load(args.config.as_deref(), profile.as_deref())
         .map_err(|e| CliError::InvalidInput(format!("Invalid configuration: {e}")))?;
     if let Some(url) = &args.base_url {
         config.base_url = Some(url.clone());
@@ -321,6 +328,14 @@ mod tests {
         let diff = write_fixture(dir.path(), "valid.diff");
         let err = parse_args(&args(&diff, &["--bogus"])).unwrap_err();
         assert!(err.to_string().contains("Unknown option"));
+    }
+
+    #[test]
+    fn profile_flag_parses() {
+        let dir = tmp();
+        let diff = write_fixture(dir.path(), "valid.diff");
+        let parsed = parse_args(&args(&diff, &["--profile", "local"])).unwrap();
+        assert_eq!(parsed.profile.as_deref(), Some("local"));
     }
 
     #[test]

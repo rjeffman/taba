@@ -6,7 +6,8 @@
 use serde::Deserialize;
 use std::sync::mpsc::Sender;
 
-use crate::agents::{AgentStats, validate};
+use crate::agents::{validate, AgentStats};
+use crate::context::RepoContext;
 use crate::diff::FileDiff;
 use crate::llm::{ChatMessage, LlmClient, LlmOutput};
 use crate::report::{Confidence, Finding, FindingCategory, Question, Severity};
@@ -180,6 +181,7 @@ fn finalize_synthesis(
     raw: &RawSynthesisResult,
     inputs: &[Finding],
     files: &[FileDiff],
+    context: &RepoContext,
     questions: &mut Vec<Question>,
 ) -> Result<Vec<Finding>, String> {
     let mut finalized: Vec<Finding> = Vec::new();
@@ -225,7 +227,7 @@ fn finalize_synthesis(
             sources,
         };
 
-        if validate::evidence_found(&evidence, files, &finding.file)
+        if validate::evidence_found(&evidence, files, context, &finding.file)
             && validate::line_in_diff(line, files, &finding.file).unwrap_or(true)
         {
             finalized.push(finding);
@@ -259,6 +261,7 @@ pub fn run_synthesis(
     client: &LlmClient,
     findings: &[Finding],
     files: &[FileDiff],
+    context: &RepoContext,
     questions: &mut Vec<Question>,
     events: Option<&Sender<ReviewEvent>>,
 ) -> anyhow::Result<SynthesisOutcome> {
@@ -316,7 +319,7 @@ pub fn run_synthesis(
         stats.completion_tokens = usage.completion_tokens;
     }
 
-    let finalized = finalize_synthesis(&raw, findings, files, questions)
+    let finalized = finalize_synthesis(&raw, findings, files, context, questions)
         .map_err(anyhow::Error::msg)
         .map_err(|e| anyhow::anyhow!("synthesizer output rejected: {e}"))?;
     stats.findings_accepted = finalized.len();

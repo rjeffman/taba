@@ -10,7 +10,17 @@ pub struct Manifest {
     pub agent: String,
     pub version: String,
     pub provider: ProviderSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextSummary>,
     pub agents: Vec<AgentStats>,
+}
+
+/// Repository context summary for the manifest.
+#[derive(Debug, Clone, Serialize)]
+pub struct ContextSummary {
+    pub toolchains: Vec<String>,
+    pub expanded_files: usize,
+    pub truncated_files: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -27,6 +37,7 @@ impl Manifest {
             agent: "reviewer".to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             provider,
+            context: None,
             agents: Vec::new(),
         }
     }

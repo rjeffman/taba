@@ -112,9 +112,14 @@ fn normalize(text: &str) -> String {
 }
 
 /// Evidence check: the (whitespace-normalized) evidence must appear in
-/// the diff's hunk lines — changed or context — for the cited file, or
-/// anywhere in the diff when no file matches exactly.
-pub fn evidence_found(evidence: &str, files: &[FileDiff], cited_file: &str) -> bool {
+/// the diff's hunk lines — changed or context — for the cited file (or
+/// anywhere in the diff), or in the expanded repository context.
+pub fn evidence_found(
+    evidence: &str,
+    files: &[FileDiff],
+    context: &crate::context::RepoContext,
+    cited_file: &str,
+) -> bool {
     let needle = normalize(evidence);
     if needle.is_empty() {
         return false;
@@ -126,10 +131,13 @@ pub fn evidence_found(evidence: &str, files: &[FileDiff], cited_file: &str) -> b
             .flat_map(|h| &h.lines)
             .any(|l| normalize(&l.text).contains(&needle))
     };
+    let in_context = |line: &crate::context::ContextLine| normalize(&line.text).contains(&needle);
     // Prefer the cited file; fall back to any file so a slightly wrong
-    // path still validates against the diff it quotes.
+    // path still validates against the code it quotes.
     files.iter().filter(|f| matches_file(&f.path)).any(in_file)
         || files.iter().any(in_file)
+        || context.lines_for(cited_file).any(in_context)
+        || context.expansion.iter().any(|f| f.lines.iter().any(in_context))
 }
 
 /// Line check: the cited new-file line must fall inside a hunk of the
@@ -222,14 +230,31 @@ mod tests {
     #[test]
     fn evidence_matches_diff_lines() {
         let files = parse_unified_diff(&fixture("valid.diff")).unwrap();
-        assert!(evidence_found("return left - right;", &files, "src/example.c"));
-        assert!(evidence_found("int add(int left, int right) {", &files, "src/example.c"));
+        let context = crate::context::RepoContext::default();
+        assert!(evidence_found("return left - right;", &files, &context, "src/example.c"));
+        assert!(evidence_found("int add(int left, int right) {", &files, &context, "src/example.c"));
         // Whitespace-insensitive.
-        assert!(evidence_found("return   left -   right;", &files, "src/example.c"));
+        assert!(evidence_found("return   left -   right;", &files, &context, "src/example.c"));
         // Fabricated evidence fails.
-        assert!(!evidence_found("totally made up code", &files, "src/example.c"));
+        assert!(!evidence_found("totally made up code", &files, &context, "src/example.c"));
         // Evidence quoting the removed side still validates (it is in the diff).
-        assert!(evidence_found("return left + right;", &files, "src/example.c"));
+        assert!(evidence_found("return left + right;", &files, &context, "src/example.c"));
+    }
+
+    #[test]
+    fn evidence_matches_expanded_context_lines() {
+        use crate::context::{ContextLine, FileContext};
+        let files = parse_unified_diff(&fixture("valid.diff")).unwrap();
+        let mut context = crate::context::RepoContext::default();
+        context.expansion.push(FileContext {
+            path: "src/example.c".to_owned(),
+            lines: vec![ContextLine { line: 5, text: "int multiply(int left, int right) {".to_owned() }],
+        });
+        // In the expanded context but not in the diff.
+        assert!(evidence_found("int multiply(int left, int right) {", &files, &context, "src/example.c"));
+        // A cited file that only exists in the context.
+        assert!(evidence_found("multiply", &files, &context, "src/example.c"));
+        assert!(!evidence_found("totally made up", &files, &context, "src/example.c"));
     }
 
     #[test]
