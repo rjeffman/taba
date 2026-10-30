@@ -315,16 +315,19 @@ impl App {
     fn new(repo: &Repository, pr: Option<PrData>) -> Result<Self> {
         let (unstaged, staged) = load_worktree_changes(repo)?;
         let files = unstaged.clone();
-        let mut entries = vec![
-            Entry {
-                label: "UNSTAGED".to_owned(),
-                kind: EntryKind::Unstaged(unstaged),
-            },
-            Entry {
-                label: "STAGED".to_owned(),
-                kind: EntryKind::Staged(staged),
-            },
-        ];
+        let mut entries = Vec::new();
+        if pr.is_none() {
+            entries.extend([
+                Entry {
+                    label: "UNSTAGED".to_owned(),
+                    kind: EntryKind::Unstaged(unstaged),
+                },
+                Entry {
+                    label: "STAGED".to_owned(),
+                    kind: EntryKind::Staged(staged),
+                },
+            ]);
+        }
 
         if let Some(pr_data) = &pr {
             for commit in &pr_data.commits {
@@ -451,18 +454,21 @@ impl App {
 
     fn rebuild_entries(&mut self, repo: &Repository) -> Result<()> {
         let (unstaged, staged) = load_worktree_changes(repo)?;
-        self.entries = vec![
-            Entry {
-                label: "UNSTAGED".to_owned(),
-                kind: EntryKind::Unstaged(unstaged),
-            },
-            Entry {
-                label: "STAGED".to_owned(),
-                kind: EntryKind::Staged(staged),
-            },
-        ];
+        let mut entries = Vec::new();
+        if self.pr.is_none() {
+            entries.extend([
+                Entry {
+                    label: "UNSTAGED".to_owned(),
+                    kind: EntryKind::Unstaged(unstaged),
+                },
+                Entry {
+                    label: "STAGED".to_owned(),
+                    kind: EntryKind::Staged(staged),
+                },
+            ]);
+        }
         if let Some(pr) = &self.pr {
-            self.entries.extend(pr.commits.iter().map(|commit| Entry {
+            entries.extend(pr.commits.iter().map(|commit| Entry {
                 label: format!(
                         "{}  {}",
                         &commit.sha[..7],
@@ -478,6 +484,7 @@ impl App {
                 },
             }));
         }
+        self.entries = entries;
         self.selected = 0;
         self.refresh_files(repo)
     }
@@ -3256,16 +3263,18 @@ mod tests {
             }),
         )
         .unwrap();
-        assert_eq!(pr_app.entries.len(), 3);
-        assert!(pr_app.entries[2].label.contains("PR-only commit"));
-        assert!(pr_app.entries[2].label.contains("💬 2"));
+        assert_eq!(pr_app.entries.len(), 1);
+        assert!(pr_app.entries[0].label.contains("PR-only commit"));
+        assert!(pr_app.entries[0].label.contains("💬 2"));
         assert!(
             !pr_app
                 .entries
                 .iter()
                 .any(|entry| entry.label.contains("Initial commit"))
         );
-        pr_app.selected = 2;
+        assert!(!pr_app.entries.iter().any(|entry| entry.label == "UNSTAGED"));
+        assert!(!pr_app.entries.iter().any(|entry| entry.label == "STAGED"));
+        pr_app.selected = 0;
         pr_app.files = pr_app
             .pr
             .as_ref()
