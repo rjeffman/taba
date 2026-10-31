@@ -309,10 +309,16 @@ struct App {
     diff_vertical: u16,
     diff_horizontal: u16,
     review: review::ReviewState,
+    /// Screen rect of the PR header (URL line is clickable).
+    pr_header_rect: Option<Rect>,
+    /// Whether mouse capture is enabled; when off, the terminal's native
+    /// text selection works.
+    mouse_capture: bool,
 }
 
 #[derive(Clone, Copy)]
 struct UiAreas {
+    header: Rect,
     content: Rect,
     status: Rect,
     commits: Rect,
@@ -426,6 +432,8 @@ impl App {
             diff_vertical: 0,
             diff_horizontal: 0,
             review: review::ReviewState::default(),
+            pr_header_rect: None,
+            mouse_capture: true,
         };
         app.refresh_comparison(repo)?;
         Ok(app)
@@ -1109,6 +1117,19 @@ impl App {
     ) -> Result<()> {
         let x = mouse.column;
         let y = mouse.row;
+
+        // Clicking the PR header's URL line opens the pull request in the
+        // system browser.
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+            && let Some(rect) = self.pr_header_rect
+            && y == rect.y + 2
+            && x >= rect.x
+            && x < rect.x + rect.width
+            && let Some(pr) = &self.pr
+        {
+            open_in_browser(&pr.url);
+            return Ok(());
+        }
 
         if let Some(modal) = &mut self.modal {
             if matches!(
@@ -2212,12 +2233,16 @@ fn sanitize_terminal_text(text: &str) -> String {
         .collect()
 }
 
-fn ui_areas(area: Rect) -> UiAreas {
+fn ui_areas(area: Rect, header_height: u16) -> UiAreas {
     let regions = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .constraints([
+            Constraint::Length(header_height),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
         .split(area);
-    let heights = allocate_pane_heights(regions[0].height);
+    let heights = allocate_pane_heights(regions[1].height);
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -2225,7 +2250,7 @@ fn ui_areas(area: Rect) -> UiAreas {
             Constraint::Length(heights[1]),
             Constraint::Length(heights[2]),
         ])
-        .split(regions[0]);
+        .split(regions[1]);
     let file_patch = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
@@ -2236,8 +2261,9 @@ fn ui_areas(area: Rect) -> UiAreas {
         .split(rows[2]);
 
     UiAreas {
-        content: regions[0],
-        status: regions[1],
+        header: regions[0],
+        content: regions[1],
+        status: regions[2],
         commits: rows[0],
         files: file_patch[0],
         patch: file_patch[1],
@@ -2292,6 +2318,29 @@ fn allocate_pane_heights(total: u16) -> [u16; 3] {
     heights.map(|height| height as u16)
 }
 
+/// Open a URL with the platform browser. Best effort: failures are
+/// ignored (the URL is still visible in the header for manual use).
+fn open_in_browser(url: &str) {
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(target_os = "windows") {
+        "cmd"
+    } else {
+        "xdg-open"
+    };
+    let result = if cfg!(target_os = "windows") {
+        std::process::Command::new(program)
+            .args(["/c", "start", ""])
+            .arg(url)
+            .spawn()
+    } else {
+        std::process::Command::new(program).arg(url).spawn()
+    };
+    if let Err(err) = result {
+        eprintln!("could not open browser for {url}: {err}");
+    }
+}
+
 fn modal_no_scroll(app: &App) -> bool {
     app.modal.as_ref().is_some_and(|modal| modal.no_scroll)
 }
@@ -2329,10 +2378,12 @@ fn modal_close_rect(area: Rect) -> Option<Rect> {
 }
 
 fn draw(frame: &mut ratatui::Frame<'_>, app: &mut App) {
-    if frame.area().height < MIN_TERMINAL_HEIGHT {
+    let header_height = pr_header_height(app);
+    if frame.area().height < MIN_TERMINAL_HEIGHT + header_height {
         let area = frame.area();
         let warning = Paragraph::new(format!(
-            "Resize terminal to at least {MIN_TERMINAL_HEIGHT} lines to show all panes."
+            "Resize terminal to at least {} lines to show all panes.",
+            MIN_TERMINAL_HEIGHT + header_height
         ))
         .alignment(Alignment::Center)
         .block(
@@ -2344,13 +2395,16 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &mut App) {
         frame.render_widget(warning, area);
         return;
     }
-    let areas = ui_areas(frame.area());
+    let areas = ui_areas(frame.area(), header_height);
     let viewport_height = usize::from(areas.original.height.saturating_sub(2)).max(1);
     if app.code_viewport_height != viewport_height {
         app.code_viewport_height = viewport_height;
         app.update_code_scroll();
     }
 
+    if header_height > 0 {
+        draw_pr_header(frame, app, areas.header);
+    }
     draw_history(frame, app, areas.commits);
     draw_file_list(frame, app, areas.files);
     draw_patch(frame, app, areas.patch);
@@ -2364,9 +2418,72 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &mut App) {
     draw_status_line(frame, app, areas.status);
 }
 
+/// Height of the pull-request header pane: a bordered pane with three
+/// content lines; none outside PR mode.
+fn pr_header_height(app: &App) -> u16 {
+    if app.pr.is_some() {
+        5
+    } else {
+        0
+    }
+}
+
+/// Pull-request information pane above the other panes: the same frame
+/// as regular panes, but with a light gray border and title ("AI
+/// Assisted Review") because it is never focusable — there is nothing
+/// to choose in it. Content: PR title, author / creation date / labels,
+/// and the pull-request URL (click to open). Bright text colors, no
+/// background fill.
+fn draw_pr_header(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
+    let Some(pr) = &app.pr else { return };
+    let labels = if pr.labels.is_empty() {
+        "none".to_owned()
+    } else {
+        pr.labels
+            .iter()
+            .map(|label| label.name.clone())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let gray = Style::default().fg(Color::Gray);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(gray)
+        .title(Span::styled(" AI Assisted Review ", gray));
+    let inner = block.inner(area);
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(
+                "PR: ",
+                Style::default().fg(Color::Gray),
+            ),
+            Span::styled(
+                pr.title.clone(),
+                Style::default()
+                    .fg(Color::LightYellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::styled(
+            format!("{} · {} · labels: {}", pr.author, pr.created_at, labels),
+            Style::default().fg(Color::LightCyan),
+        ),
+        Line::styled(
+            format!("{}  (click to open)", pr.url),
+            Style::default()
+                .fg(Color::LightBlue)
+                .add_modifier(Modifier::UNDERLINED),
+        ),
+    ];
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+    app.pr_header_rect = Some(inner);
+}
+
 fn draw_status_line(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
     let navigation: std::borrow::Cow<'static, str> = if app.selector.is_some() {
         "↑/↓ select PR · Enter review · Esc cancel".into()
+    } else if !app.mouse_capture {
+        "terminal selection mode · drag to select, copy as usual · m re-enable mouse · Ctrl+C quit".into()
     } else if app.review_modal_open() {
         "↑/↓ select finding · Enter jump · s save report · Page Up/Down page · Esc dismiss · Ctrl+C quit".into()
     } else if let Some(review_status) = app.review.status_line() {
@@ -2390,7 +2507,7 @@ fn draw_status_line(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
         }
     };
     let style = if matches!(app.review.status, review::ReviewStatus::Failed(_)) {
-        Style::default().fg(Color::Yellow).bg(Color::LightRed)
+        Style::default().fg(Color::LightYellow).bg(Color::LightRed)
     } else {
         Style::default().fg(Color::White).bg(Color::DarkGray)
     };
@@ -2848,6 +2965,19 @@ fn run(
                         app.toggle_review(repo);
                         continue;
                     }
+                    // `m` toggles mouse capture: with capture off, the
+                    // terminal's native text selection (drag to select,
+                    // copy) works over the whole screen.
+                    if key.code == KeyCode::Char('m') && app.selector.is_none() {
+                        app.mouse_capture = !app.mouse_capture;
+                        let mut stdout = io::stdout();
+                        if app.mouse_capture {
+                            let _ = execute!(stdout, EnableMouseCapture);
+                        } else {
+                            let _ = execute!(stdout, DisableMouseCapture);
+                        }
+                        continue;
+                    }
                     let code = if key.code == KeyCode::Tab
                         && key.modifiers.contains(KeyModifiers::SHIFT)
                     {
@@ -2862,7 +2992,10 @@ fn run(
                 Event::Mouse(mouse) => {
                     let size = terminal.size()?;
                     if size.height >= MIN_TERMINAL_HEIGHT {
-                        let areas = ui_areas(Rect::new(0, 0, size.width, size.height));
+                        let areas = ui_areas(
+                            Rect::new(0, 0, size.width, size.height),
+                            pr_header_height(&app),
+                        );
                         app.handle_mouse(mouse, &areas, repo)?;
                     }
                 }
@@ -3024,8 +3157,8 @@ mod tests {
         App, Color, CommentSide, EntryKind, MIN_TERMINAL_HEIGHT, Pane, PrCommentAnchor, PrCommit,
         PrData, PrFile, PrReviewComment, Rect, align_file_lines, build_patch_summary,
         label_foreground, mark_pr_comments, modal_close_rect, parse_github_color, parse_pr_spec,
-        parse_repo_spec, pr_file_change, pr_file_has_comment, review_thread_for_row,
-        sanitize_terminal_text, ui_areas,
+        parse_repo_spec, pr_file_change, pr_file_has_comment, pr_header_height,
+        review_thread_for_row, sanitize_terminal_text, ui_areas,
     };
 
     struct TempDirectory(PathBuf);
@@ -3149,7 +3282,7 @@ mod tests {
     #[test]
     fn panes_keep_five_content_rows_at_supported_terminal_heights() {
         for height in MIN_TERMINAL_HEIGHT..80 {
-            let areas = ui_areas(Rect::new(0, 0, 120, height));
+            let areas = ui_areas(Rect::new(0, 0, 120, height), 0);
             for pane in [
                 areas.commits,
                 areas.files,
@@ -3159,6 +3292,30 @@ mod tests {
             ] {
                 assert!(pane.height.saturating_sub(2) >= 5, "height={height}");
             }
+        }
+    }
+
+    #[test]
+    fn pr_mode_reserves_a_bordered_header_pane_above_the_panes() {
+        let temp = TempDirectory::new();
+        let repo = Repository::init(&temp.0).unwrap();
+        let app = App::new(&repo, None).unwrap();
+        assert_eq!(pr_header_height(&app), 0);
+        drop(app);
+
+        let areas = ui_areas(Rect::new(0, 0, 120, MIN_TERMINAL_HEIGHT + 5), 5);
+        assert_eq!(areas.header.height, 5);
+        assert_eq!(areas.header.y, 0);
+        assert_eq!(areas.status.y, MIN_TERMINAL_HEIGHT + 5 - 1);
+        for pane in [
+            areas.commits,
+            areas.files,
+            areas.patch,
+            areas.original,
+            areas.modified,
+        ] {
+            assert!(pane.y >= 5);
+            assert!(pane.height.saturating_sub(2) >= 5);
         }
     }
 
@@ -3286,7 +3443,7 @@ mod tests {
         assert_eq!(app.files[0].path, "tracked.txt");
         assert_eq!(app.files[0].code, 'A');
 
-        let areas = ui_areas(Rect::new(0, 0, 120, 120));
+        let areas = ui_areas(Rect::new(0, 0, 120, 120), 0);
         let commit_click = MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: areas.commits.x + 1,
