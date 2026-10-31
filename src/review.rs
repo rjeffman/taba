@@ -16,7 +16,7 @@ use git2::Repository;
 use ratatui::style::Color;
 use reviewer::{self, Config as ReviewerConfig, Finding, Question, ReviewEvent, ReviewRequest, Severity};
 
-use crate::{App, Entry, EntryKind, Modal, Pane, PrData};
+use crate::{App, Modal, Pane, PrData};
 
 pub const FINDINGS_MODAL_PREFIX: &str = "Review findings";
 const REPORT_FILE_NAME: &str = "code-review-report.md";
@@ -95,7 +95,7 @@ impl ReviewState {
             match receiver.try_recv() {
                 Ok(event) => {
                     match &event {
-                        ReviewEvent::AgentFinished { agent, findings, questions } => {
+                        ReviewEvent::AgentFinished { agent, findings, questions, .. } => {
                             self.agent_counts
                                 .insert(agent.clone(), (*findings, *questions));
                         }
@@ -254,36 +254,14 @@ pub fn severity_color(severity: Severity) -> Color {
     }
 }
 
-/// Build the unified diff text for the entry the TUI is showing.
-pub fn unified_diff_for_entry(
-    repo: &Repository,
-    entry: &Entry,
-    pr: Option<&PrData>,
-) -> Result<String> {
-    match &entry.kind {
-        EntryKind::Unstaged(_) => {
-            let diff = repo.diff_index_to_workdir(None, None)?;
-            diff_to_text(&diff)
-        }
-        EntryKind::Staged(_) => {
-            let head_tree = repo.head().ok().and_then(|head| head.peel_to_tree().ok());
-            let diff = repo.diff_tree_to_index(head_tree.as_ref(), None, None)?;
-            diff_to_text(&diff)
-        }
-        EntryKind::Commit { id, .. } => match pr {
-            // PR mode: review the whole pull request from its patches.
-            Some(pr) => pr_unified_diff(pr),
-            None => commit_unified_diff(repo, id),
-        },
-    }
-}
-
-fn commit_unified_diff(repo: &Repository, id: &str) -> Result<String> {
-    let oid = git2::Oid::from_str(id).context("invalid commit id")?;
-    let commit = repo.find_commit(oid)?;
-    let tree = commit.tree()?;
-    let parent_tree = commit.parent(0).ok().and_then(|p| p.tree().ok());
-    let diff = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)?;
+/// Every local change in one diff: HEAD (or the empty tree before the
+/// first commit) against the working tree through the index, so both
+/// staged and unstaged changes — including untracked files — appear.
+fn worktree_unified_diff(repo: &Repository) -> Result<String> {
+    let head_tree = repo.head().ok().and_then(|head| head.peel_to_tree().ok());
+    let mut options = git2::DiffOptions::new();
+    options.include_untracked(true).recurse_untracked_dirs(true);
+    let diff = repo.diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut options))?;
     diff_to_text(&diff)
 }
 
@@ -349,12 +327,13 @@ impl App {
     }
 
     fn begin_review(&mut self, repo: &Repository) -> Result<()> {
-        let diff_text = {
-            let entry = self.selected_entry();
-            let pr = self.pr.as_ref();
-            unified_diff_for_entry(repo, entry, pr)?
+        // The review covers the full pull request in PR mode, or every
+        // local change (staged and unstaged, including untracked files)
+        // otherwise — never a single commit.
+        let (diff_text, scope) = match self.pr.as_ref() {
+            Some(pr) => (pr_unified_diff(pr)?, "PULL REQUEST".to_owned()),
+            None => (worktree_unified_diff(repo)?, "WORKING TREE".to_owned()),
         };
-        let scope = self.selected_entry().label.clone();
         let files = reviewer::parse_unified_diff(&diff_text)
             .map_err(|e| anyhow::anyhow!("could not build a diff for {scope}: {e}"))?;
         if files.iter().all(|file| file.changed_line_count() == 0) {
@@ -601,13 +580,13 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_r_on_staged_matches_standalone_review() {
+    fn ctrl_r_on_worktree_matches_standalone_review() {
         let (temp, repo) = test_repo();
         let mut app = App::new(&repo, None).unwrap();
-        app.move_selection(1, &repo).unwrap(); // STAGED entry
-        assert_eq!(app.selected_entry().label, "STAGED");
 
-        let diff = unified_diff_for_entry(&repo, app.selected_entry(), None).unwrap();
+        // The review scope is the whole working tree (staged + unstaged),
+        // not the selected entry.
+        let diff = worktree_unified_diff(&repo).unwrap();
         // The TUI-built diff parses and describes the staged change.
         let files = reviewer::parse_unified_diff(&diff).unwrap();
         assert_eq!(files.len(), 1);
