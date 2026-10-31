@@ -167,14 +167,16 @@ fn happy_path_produces_confirmed_finding() {
     drop(tx);
     let events: Vec<ReviewEvent> = rx.iter().collect();
     assert!(matches!(events[0], ReviewEvent::Started { files: 1, .. }));
-    assert!(matches!(&events[1], ReviewEvent::AgentStarted { agent } if agent == "correctness"));
+    assert!(matches!(events[1], ReviewEvent::ContextStarted));
+    assert!(matches!(events[2], ReviewEvent::ContextFinished { .. }));
+    assert!(matches!(&events[3], ReviewEvent::AgentStarted { agent } if agent == "correctness"));
     // Live per-round usage arrives while the agent is still running.
-    assert!(matches!(&events[2], ReviewEvent::AgentUsage { agent, prompt_tokens: Some(10), completion_tokens: Some(5) } if agent == "correctness"));
-    assert!(matches!(&events[3], ReviewEvent::AgentFinished { findings: 1, .. }));
-    assert!(matches!(events[4], ReviewEvent::SynthesisStarted));
-    assert!(matches!(&events[5], ReviewEvent::AgentUsage { agent, .. } if agent == "synthesizer"));
-    assert!(matches!(&events[6], ReviewEvent::SynthesisFinished { findings: 1, .. }));
-    assert!(matches!(&events[7], ReviewEvent::Finished { .. }));
+    assert!(matches!(&events[4], ReviewEvent::AgentUsage { agent, prompt_tokens: Some(10), completion_tokens: Some(5) } if agent == "correctness"));
+    assert!(matches!(&events[5], ReviewEvent::AgentFinished { findings: 1, .. }));
+    assert!(matches!(events[6], ReviewEvent::SynthesisStarted));
+    assert!(matches!(&events[7], ReviewEvent::AgentUsage { agent, .. } if agent == "synthesizer"));
+    assert!(matches!(&events[8], ReviewEvent::SynthesisFinished { findings: 1, .. }));
+    assert!(matches!(&events[9], ReviewEvent::Finished { .. }));
 }
 
 #[test]

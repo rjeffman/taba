@@ -48,6 +48,13 @@ pub struct ReviewRequest {
 pub enum ReviewEvent {
     /// The pipeline accepted the input; `files`/`hunks` describe the scope.
     Started { files: usize, hunks: usize },
+    /// Repository context building (toolchains, hunk expansion) started.
+    ContextStarted,
+    /// Repository context building finished.
+    ContextFinished {
+        expanded_files: usize,
+        truncated_files: usize,
+    },
     /// A specialist agent started.
     AgentStarted { agent: String },
     /// Live token usage for one completed LLM round of an agent;
@@ -288,6 +295,9 @@ fn run_review_with_clients_inner(
 
     // Repository context: toolchain detection, triage notes, and hunk
     // expansion within the token budget (never truncating the diff).
+    if let Some(tx) = events {
+        tx.send(ReviewEvent::ContextStarted)?;
+    }
     let context = context::RepoContext::build(
         &request.repository,
         &files,
@@ -295,6 +305,12 @@ fn run_review_with_clients_inner(
         request.config.limits.max_diff_tokens,
         request.diff_text.len(),
     );
+    if let Some(tx) = events {
+        tx.send(ReviewEvent::ContextFinished {
+            expanded_files: context.expansion.len(),
+            truncated_files: context.truncated.len(),
+        })?;
+    }
 
     let synth_client = clients
         .get(synthesis::SYNTHESIZER_ID)
