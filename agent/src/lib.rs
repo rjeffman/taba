@@ -273,7 +273,9 @@ fn emit_failure(
     result: anyhow::Result<ReviewOutcome>,
 ) -> anyhow::Result<ReviewOutcome> {
     if let (Err(err), Some(tx)) = (&result, events) {
-        let _ = tx.send(ReviewEvent::Failed { error: err.to_string() });
+        let _ = tx.send(ReviewEvent::Failed {
+            error: format!("{err:#}"),
+        });
     }
     result
 }

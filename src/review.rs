@@ -19,7 +19,12 @@ use reviewer::{self, Config as ReviewerConfig, Finding, Question, ReviewEvent, R
 use crate::{App, Modal, Pane, PrData};
 
 pub const FINDINGS_MODAL_PREFIX: &str = "Review findings";
+pub const PROGRESS_MODAL_PREFIX: &str = "Review in progress";
+pub const FAILURE_MODAL_PREFIX: &str = "Review diagnostics";
 const REPORT_FILE_NAME: &str = "code-review-report.md";
+const DIAGNOSTICS_FILE_NAME: &str = "code-review-diagnostics.md";
+/// Key under which the synthesizer reports live token usage.
+const SYNTHESIZER_KEY: &str = "synthesizer";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReviewStatus {
@@ -51,12 +56,55 @@ pub struct ReviewState {
     pub findings_selection: usize,
     /// Where the last report save wrote, for the status line.
     pub saved_to: Option<String>,
+    /// Sanitized request/config context captured for a failed review.
+    diagnostic_context: Option<String>,
+    /// Full failure report, excluding prompts, diffs, and credential values.
+    diagnostic_report: Option<String>,
+    diagnostic_saved_to: Option<String>,
     started_at: Option<Instant>,
-    agent_counts: BTreeMap<String, (usize, usize)>,
+    agent_counts: BTreeMap<String, AgentProgress>,
+    /// Agents currently running, in start order.
+    agents_running: Vec<String>,
+    /// When each running agent started, for elapsed-time display.
+    agent_starts: BTreeMap<String, Instant>,
+    /// Live cumulative token usage per agent, updated after each LLM
+    /// round while the agent is still running.
+    agent_live_tokens: BTreeMap<String, (u64, u64)>,
+    /// Last retry of each running agent: (failed attempt, error).
+    agent_retries: BTreeMap<String, (u32, String)>,
+    /// Agents whose current LLM round has returned and whose output is
+    /// being validated/repaired. Distinguishes "waiting on the model"
+    /// from "checking output" on the running line.
+    agent_round_done: BTreeMap<String, ()>,
+    /// Agents enabled for this review (disabled angles are hidden).
+    enabled_agents: Vec<String>,
+    /// Scope size reported by `ReviewEvent::Started`.
+    scope_files: usize,
+    scope_hunks: usize,
+    /// Repository-context build phase.
+    context_running: bool,
+    context_stats: Option<(usize, usize)>,
+    /// Whether the synthesizer is running.
+    synthesis_running: bool,
+    /// When the synthesizer started, for elapsed-time display.
+    synthesis_started_at: Option<Instant>,
+    /// Synthesizer results once it finishes.
+    synthesis_progress: AgentProgress,
+}
+
+/// Per-agent progress: findings/questions plus token usage and timing.
+#[derive(Default, Clone, Copy)]
+struct AgentProgress {
+    findings: usize,
+    questions: usize,
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+    latency_ms: Option<u64>,
+    attempts: u32,
 }
 
 impl ReviewState {
-    fn begin(&mut self, scope: String, receiver: Receiver<ReviewEvent>) {
+    fn begin(&mut self, scope: String, enabled_agents: Vec<String>, receiver: Receiver<ReviewEvent>) {
         self.receiver = Some(receiver);
         self.scope = scope;
         self.status = ReviewStatus::Running;
@@ -66,8 +114,24 @@ impl ReviewState {
         self.report_markdown.clear();
         self.findings_selection = 0;
         self.saved_to = None;
+        self.diagnostic_context = None;
+        self.diagnostic_report = None;
+        self.diagnostic_saved_to = None;
         self.started_at = Some(Instant::now());
         self.agent_counts.clear();
+        self.agents_running.clear();
+        self.agent_starts.clear();
+        self.agent_live_tokens.clear();
+        self.agent_retries.clear();
+        self.agent_round_done.clear();
+        self.enabled_agents = enabled_agents;
+        self.scope_files = 0;
+        self.scope_hunks = 0;
+        self.context_running = false;
+        self.context_stats = None;
+        self.synthesis_running = false;
+        self.synthesis_started_at = None;
+        self.synthesis_progress = AgentProgress::default();
     }
 
     fn fail(&mut self, error: String) {
@@ -95,9 +159,101 @@ impl ReviewState {
             match receiver.try_recv() {
                 Ok(event) => {
                     match &event {
-                        ReviewEvent::AgentFinished { agent, findings, questions, .. } => {
-                            self.agent_counts
-                                .insert(agent.clone(), (*findings, *questions));
+                        ReviewEvent::Started { files, hunks } => {
+                            self.scope_files = *files;
+                            self.scope_hunks = *hunks;
+                        }
+                        ReviewEvent::ContextStarted => {
+                            self.context_running = true;
+                        }
+                        ReviewEvent::ContextFinished {
+                            expanded_files,
+                            truncated_files,
+                        } => {
+                            self.context_running = false;
+                            self.context_stats = Some((*expanded_files, *truncated_files));
+                        }
+                        ReviewEvent::AgentStarted { agent } => {
+                            if !self.agents_running.contains(agent) {
+                                self.agents_running.push(agent.clone());
+                            }
+                            self.agent_starts.insert(agent.clone(), Instant::now());
+                            self.agent_round_done.remove(agent);
+                        }
+                        ReviewEvent::AgentRetrying { agent, attempt, error } => {
+                            self.agent_retries
+                                .insert(agent.clone(), (*attempt, error.clone()));
+                            // A retry means a new request is in flight.
+                            self.agent_round_done.remove(agent);
+                        }
+                        ReviewEvent::AgentUsage {
+                            agent,
+                            prompt_tokens,
+                            completion_tokens,
+                        } => {
+                            // A round succeeded: any retry state is stale.
+                            self.agent_retries.remove(agent);
+                            self.agent_round_done.insert(agent.clone(), ());
+                            if let (Some(prompt), Some(completion)) = (*prompt_tokens, *completion_tokens) {
+                                let entry = self
+                                    .agent_live_tokens
+                                    .entry(agent.clone())
+                                    .or_insert((0, 0));
+                                entry.0 += prompt;
+                                entry.1 += completion;
+                            }
+                        }
+                        ReviewEvent::AgentFinished {
+                            agent,
+                            findings,
+                            questions,
+                            prompt_tokens,
+                            completion_tokens,
+                            latency_ms,
+                            attempts,
+                        } => {
+                            self.agents_running.retain(|id| id != agent);
+                            self.agent_starts.remove(agent);
+                            self.agent_live_tokens.remove(agent);
+                            self.agent_retries.remove(agent);
+                            self.agent_round_done.remove(agent);
+                            self.agent_counts.insert(
+                                agent.clone(),
+                                AgentProgress {
+                                    findings: *findings,
+                                    questions: *questions,
+                                    prompt_tokens: *prompt_tokens,
+                                    completion_tokens: *completion_tokens,
+                                    latency_ms: *latency_ms,
+                                    attempts: *attempts,
+                                },
+                            );
+                        }
+                        ReviewEvent::SynthesisStarted => {
+                            self.synthesis_running = true;
+                            self.synthesis_started_at = Some(Instant::now());
+                        }
+                        ReviewEvent::SynthesisFinished {
+                            findings,
+                            questions,
+                            prompt_tokens,
+                            completion_tokens,
+                            latency_ms,
+                            attempts,
+                        } => {
+                            self.synthesis_running = false;
+                            self.synthesis_started_at = None;
+                            self.agent_live_tokens.remove(SYNTHESIZER_KEY);
+                            self.agent_retries.remove(SYNTHESIZER_KEY);
+                            self.agent_round_done.remove(SYNTHESIZER_KEY);
+                            self.synthesis_progress = AgentProgress {
+                                findings: *findings,
+                                questions: *questions,
+                                prompt_tokens: *prompt_tokens,
+                                completion_tokens: *completion_tokens,
+                                latency_ms: *latency_ms,
+                                attempts: *attempts,
+                            };
                         }
                         ReviewEvent::Finished { report } => {
                             self.findings = report.findings.clone();
@@ -111,7 +267,6 @@ impl ReviewState {
                             self.status = ReviewStatus::Failed(error.clone());
                             self.receiver = None;
                         }
-                        _ => {}
                     }
                     if matches!(event, ReviewEvent::Finished { .. } | ReviewEvent::Failed { .. }) {
                         terminal = Some(event);
@@ -139,20 +294,209 @@ impl ReviewState {
         }
     }
 
+    /// Progress-modal contents: per-agent stats and pipeline state.
+    /// The modal never scrolls, so the content stays compact. Disabled
+    /// agents are neither queued nor listed.
+    pub fn progress_message(&self) -> String {
+        let elapsed = self
+            .started_at
+            .map_or(0, |started| started.elapsed().as_secs());
+        let mut out = format!(
+            "scope: {}\ndiff: {} file(s) · {} changed hunk(s)\nelapsed: {elapsed}s\n\n",
+            self.scope, self.scope_files, self.scope_hunks
+        );
+        if self.context_running {
+            out.push_str("● context          building repository context…\n\n");
+        } else if let Some((expanded, truncated)) = self.context_stats {
+            out.push_str(&format!(
+                "✓ context          {expanded} file(s) expanded · {truncated} truncated\n\n"
+            ));
+        }
+        let mut total_prompt = 0;
+        let mut total_completion = 0;
+        let mut any_tokens = false;
+        let format_tokens = |progress: &AgentProgress| -> String {
+            match (progress.prompt_tokens, progress.completion_tokens) {
+                (Some(prompt), Some(completion)) => {
+                    format!("  · {prompt}+{completion} tok")
+                }
+                (Some(prompt), None) => format!("  · {prompt}+? tok"),
+                (None, Some(completion)) => format!("  · ?+{completion} tok"),
+                (None, None) => String::new(),
+            }
+        };
+        let format_latency = |progress: &AgentProgress| -> String {
+            let mut parts = Vec::new();
+            if let Some(latency) = progress.latency_ms {
+                parts.push(format!("{}.{:02}s", latency / 1000, (latency % 1000) / 10));
+            }
+            if progress.attempts > 1 {
+                parts.push(format!("{} tries", progress.attempts));
+            }
+            if parts.is_empty() {
+                String::new()
+            } else {
+                format!("  · {}", parts.join(" · "))
+            }
+        };
+        for def in reviewer::registry().into_iter().filter(|def| self.agent_enabled(def.id)) {
+            let line = if let Some(progress) = self.agent_counts.get(def.id) {
+                if let (Some(prompt), Some(completion)) =
+                    (progress.prompt_tokens, progress.completion_tokens)
+                {
+                    total_prompt += prompt;
+                    total_completion += completion;
+                    any_tokens = true;
+                }
+                format!(
+                    "✓ {:<15} {:>2} finding(s) · {} question(s){}{}",
+                    def.id,
+                    progress.findings,
+                    progress.questions,
+                    format_tokens(progress),
+                    format_latency(progress)
+                )
+            } else if self.agents_running.iter().any(|id| id == def.id) {
+                let running = self
+                    .agent_starts
+                    .get(def.id)
+                    .map_or(0, |started| started.elapsed().as_secs());
+                let mut line = format!("● {:<15} running… {running}s", def.id);
+                line.push_str(if self.agent_round_done.contains_key(def.id) {
+                    "  · checking output…"
+                } else {
+                    "  · waiting for model"
+                });
+                if let Some((attempt, error)) = self.agent_retries.get(def.id) {
+                    line.push_str(&format!("  · retrying after attempt {attempt}: {error}"));
+                }
+                if let Some((prompt, completion)) = self.agent_live_tokens.get(def.id) {
+                    line.push_str(&format!("  · {prompt}+{completion} tok"));
+                }
+                line
+            } else {
+                format!("○ {:<15} queued", def.id)
+            };
+            out.push_str(&line);
+            out.push('\n');
+        }
+        let synthesizer_line: String = if self.synthesis_running {
+            let running = self
+                .synthesis_started_at
+                .map_or(0, |started| started.elapsed().as_secs());
+            let mut line = format!("● synthesizer     running… {running}s");
+            line.push_str(if self.agent_round_done.contains_key(SYNTHESIZER_KEY) {
+                "  · checking output…"
+            } else {
+                "  · waiting for model"
+            });
+            if let Some((attempt, error)) = self.agent_retries.get(SYNTHESIZER_KEY) {
+                line.push_str(&format!("  · retrying after attempt {attempt}: {error}"));
+            }
+            if let Some((prompt, completion)) = self.agent_live_tokens.get(SYNTHESIZER_KEY) {
+                line.push_str(&format!("  · {prompt}+{completion} tok"));
+            }
+            line.push('\n');
+            line
+        } else if self.status == ReviewStatus::Running {
+            "○ synthesizer     queued\n".to_owned()
+        } else {
+            format!(
+                "✓ synthesizer     done{}{}\n",
+                format_tokens(&self.synthesis_progress),
+                format_latency(&self.synthesis_progress)
+            )
+        };
+        out.push_str(&synthesizer_line);
+        if let (Some(prompt), Some(completion)) = (
+            self.synthesis_progress.prompt_tokens,
+            self.synthesis_progress.completion_tokens,
+        ) {
+            total_prompt += prompt;
+            total_completion += completion;
+            any_tokens = true;
+        }
+        // Live usage of agents (and the synthesizer) that are still
+        // running counts toward the running total.
+        for (prompt, completion) in self.agent_live_tokens.values() {
+            total_prompt += prompt;
+            total_completion += completion;
+            any_tokens = true;
+        }
+        out.push('\n');
+        if any_tokens {
+            out.push_str(&format!(
+                "tokens so far: {} ({} prompt · {} completion)\n\n",
+                total_prompt + total_completion,
+                total_prompt,
+                total_completion
+            ));
+        } else {
+            out.push('\n');
+        }
+        out.push_str("Ctrl+R cancel · Esc hide (review continues in the status line)");
+        out
+    }
+
+    /// Number of agent angles running in this review (disabled angles
+    /// are not counted).
+    fn total_agents(&self) -> usize {
+        if self.enabled_agents.is_empty() {
+            reviewer::registry().len()
+        } else {
+            self.enabled_agents.len()
+        }
+    }
+
+    /// Whether an agent angle runs in this review: angles disabled
+    /// through `reviewer.toml` are hidden from the monitor entirely.
+    fn agent_enabled(&self, id: &str) -> bool {
+        self.enabled_agents.is_empty() || self.enabled_agents.iter().any(|a| a == id)
+    }
+
     /// Status-line text, or None when idle.
+    /// Compact retry summary for the status line: one entry per agent
+    /// currently retrying, e.g. `security retry 2 (provider returned
+    /// HTTP 500)`. Only the first line of the error is kept so the
+    /// status line stays one line.
+    fn retry_summary(&self) -> Option<String> {
+        if self.agent_retries.is_empty() {
+            return None;
+        }
+        let parts: Vec<String> = self
+            .agent_retries
+            .iter()
+            .map(|(agent, (attempt, error))| {
+                let label = if agent == SYNTHESIZER_KEY { "synthesizer" } else { agent.as_str() };
+                let mut reason = error.lines().next().unwrap_or("").to_owned();
+                if reason.len() > 48 {
+                    truncate_utf8(&mut reason, 48);
+                    reason.push('…');
+                }
+                format!("{label} retry {attempt} ({reason})")
+            })
+            .collect();
+        Some(format!("retrying: {}", parts.join(", ")))
+    }
+
     pub fn status_line(&self) -> Option<String> {
         match &self.status {
             ReviewStatus::Idle => None,
             ReviewStatus::Running => {
-                let total = reviewer::registry().len();
+                let total = self.total_agents();
                 let done = self.agent_counts.len();
                 let elapsed = self
                     .started_at
                     .map_or(0, |started| started.elapsed().as_secs());
-                Some(format!(
-                    "reviewing {} · {done}/{total} agents · {elapsed}s · Ctrl+R cancel",
+                let mut text = format!(
+                    "reviewing {} · {done}/{total} agents · {elapsed}s",
                     self.scope
-                ))
+                );
+                if let Some(retries) = self.retry_summary() {
+                    text.push_str(&format!(" · {retries}"));
+                }
+                text.push_str(" · Ctrl+R cancel");
+                Some(text)
             }
             ReviewStatus::Finished => {
                 let mut text = format!(
@@ -168,9 +512,9 @@ impl ReviewState {
             ReviewStatus::Failed(error) => {
                 let mut short = error.clone();
                 if short.len() > 90 {
-                    short.truncate(90);
+                    truncate_utf8(&mut short, 90);
                 }
-                Some(format!("review failed · {short} · Ctrl+R retry"))
+                Some(format!("review failed · {short} · r details · Ctrl+R retry"))
             }
             ReviewStatus::Cancelled => Some("review cancelled · Ctrl+R restart".to_owned()),
         }
@@ -307,6 +651,25 @@ fn diff_to_text(diff: &git2::Diff<'_>) -> Result<String> {
     Ok(out)
 }
 
+fn sanitized_endpoint(endpoint: &str) -> String {
+    let Ok(mut url) = reqwest::Url::parse(endpoint) else {
+        return "<unparseable endpoint; value redacted>".to_owned();
+    };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.to_string().trim_end_matches('/').to_owned()
+}
+
+fn truncate_utf8(text: &mut String, max_bytes: usize) {
+    let mut boundary = max_bytes.min(text.len());
+    while !text.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    text.truncate(boundary);
+}
+
 impl App {
     /// Start (or cancel) a review of the currently selected entry.
     pub fn toggle_review(&mut self, repo: &Repository) {
@@ -321,8 +684,11 @@ impl App {
         if self.review.is_running() {
             return;
         }
+        self.review.diagnostic_context = Some(self.diagnostic_context(repo, None, 0, 0, None, None));
+        self.review.diagnostic_report = None;
+        self.review.diagnostic_saved_to = None;
         if let Err(err) = self.begin_review(repo) {
-            self.review.fail(err.to_string());
+            self.record_review_failure(format!("{err:#}"));
         }
     }
 
@@ -339,6 +705,8 @@ impl App {
         if files.iter().all(|file| file.changed_line_count() == 0) {
             bail!("no changes to review in {scope}");
         }
+        let file_count = files.len();
+        let hunks = files.iter().map(|file| file.hunks.len()).sum();
         let config = ReviewerConfig::load(None, None).map_err(|err| {
             let mut chain = err.to_string();
             let mut source = err.source();
@@ -349,7 +717,34 @@ impl App {
             }
             anyhow::anyhow!("could not load reviewer configuration: {chain}")
         })?;
-        reviewer::resolve_provider(&config)?;
+        self.review.diagnostic_context = Some(self.diagnostic_context(
+            repo,
+            Some(&scope),
+            file_count,
+            hunks,
+            Some(&config),
+            None,
+        ));
+        let (llm_config, api_key) = reviewer::resolve_provider(&config)?;
+        self.review.diagnostic_context = Some(self.diagnostic_context(
+            repo,
+            Some(&scope),
+            file_count,
+            hunks,
+            Some(&config),
+            Some((&llm_config, api_key.is_some())),
+        ));
+        let enabled_agents: Vec<String> = reviewer::registry()
+            .into_iter()
+            .filter(|def| {
+                config
+                    .agents
+                    .get(def.id)
+                    .and_then(|agent| agent.enabled)
+                    .unwrap_or(true)
+            })
+            .map(|def| def.id.to_owned())
+            .collect();
         let repository = repo
             .workdir()
             .map(Path::to_path_buf)
@@ -357,24 +752,291 @@ impl App {
         let request = ReviewRequest { diff_text, repository, config, agents: None };
 
         let (sender, receiver) = std::sync::mpsc::channel();
-        self.review.begin(scope, receiver);
+        self.review.begin(scope.clone(), enabled_agents, receiver);
+        self.review.diagnostic_context = Some(self.diagnostic_context(
+            repo,
+            Some(&scope),
+            file_count,
+            hunks,
+            Some(&request.config),
+            Some((&llm_config, api_key.is_some())),
+        ));
+        self.modal = Some(Modal {
+            title: format!("{} · {}", PROGRESS_MODAL_PREFIX, scope),
+            message: self.review.progress_message(),
+            scroll: 0,
+            close_button: true,
+            no_scroll: true,
+            labels: Vec::new(),
+        });
         std::thread::spawn(move || {
             let _ = reviewer::run_review(&request, Some(&sender));
         });
         Ok(())
     }
 
-    /// Drain worker events; auto-opens the findings modal when finished.
+    /// Drain worker events; refreshes the progress modal while the
+    /// review runs, auto-opens the findings modal when finished, and
+    /// opens a diagnostic report when the review fails.
     pub fn poll_review(&mut self) {
-        if let Some(ReviewEvent::Finished { .. }) = self.review.poll() {
-            self.open_findings_modal();
+        let terminal = self.review.poll();
+        match terminal {
+            Some(ReviewEvent::Finished { .. }) => self.open_findings_modal(),
+            Some(ReviewEvent::Failed { error }) => self.record_review_failure(error),
+            _ if self.progress_modal_open() => {
+                if let Some(modal) = &mut self.modal {
+                    modal.message = self.review.progress_message();
+                }
+            }
+            _ => {}
         }
+    }
+
+    pub fn progress_modal_open(&self) -> bool {
+        self.modal
+            .as_ref()
+            .is_some_and(|modal| modal.title.starts_with(PROGRESS_MODAL_PREFIX))
     }
 
     pub fn review_modal_open(&self) -> bool {
         self.modal
             .as_ref()
             .is_some_and(|modal| modal.title.starts_with(FINDINGS_MODAL_PREFIX))
+    }
+
+    pub fn failure_modal_open(&self) -> bool {
+        self.modal
+            .as_ref()
+            .is_some_and(|modal| modal.title.starts_with(FAILURE_MODAL_PREFIX))
+    }
+
+    pub fn has_review_failure_diagnostics(&self) -> bool {
+        self.review.diagnostic_report.is_some()
+    }
+
+    pub fn open_review_failure_modal(&mut self) {
+        let Some(report) = &self.review.diagnostic_report else {
+            return;
+        };
+        let mut message = report.clone();
+        message.push_str("\n\nEsc close · s save diagnostics · m enable terminal text selection");
+        if let Some(path) = &self.review.diagnostic_saved_to {
+            message.push_str(&format!("\nSaved to: {path}"));
+        }
+        self.modal = Some(Modal {
+            title: format!("{FAILURE_MODAL_PREFIX} · {}", self.review.scope),
+            message,
+            scroll: 0,
+            close_button: true,
+            no_scroll: false,
+            labels: Vec::new(),
+        });
+    }
+
+    pub fn save_review_diagnostics(&mut self, repo: &Repository) -> Result<()> {
+        let report = self
+            .review
+            .diagnostic_report
+            .as_ref()
+            .context("no review diagnostics are available")?;
+        let directory = repo
+            .workdir()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| repo.path().to_path_buf());
+        let path = directory.join(DIAGNOSTICS_FILE_NAME);
+        std::fs::write(&path, report)
+            .with_context(|| format!("could not write {}", path.display()))?;
+        self.review.diagnostic_saved_to = Some(path.display().to_string());
+        self.open_review_failure_modal();
+        Ok(())
+    }
+
+    fn record_review_failure(&mut self, error: String) {
+        let error = crate::sanitize_terminal_text(&error);
+        self.review.fail(error.clone());
+        let mut report = String::from("# Code review diagnostics\n\n");
+        if let Some(context) = &self.review.diagnostic_context {
+            report.push_str(context);
+            report.push_str("\n\n");
+        }
+        if let Some(started) = self.review.started_at {
+            report.push_str("## Pipeline progress at failure\n\n");
+            report.push_str(&format!(
+                "Elapsed: {}s\nDiff accepted by pipeline: {} file(s), {} hunk(s)\n",
+                started.elapsed().as_secs(),
+                self.review.scope_files,
+                self.review.scope_hunks
+            ));
+            if self.review.context_running {
+                report.push_str("Repository context: building\n");
+            } else if let Some((expanded, truncated)) = self.review.context_stats {
+                report.push_str(&format!(
+                    "Repository context: complete ({expanded} expanded, {truncated} truncated)\n"
+                ));
+            } else {
+                report.push_str("Repository context: not started\n");
+            }
+            let agent_ids = if self.review.enabled_agents.is_empty() {
+                reviewer::registry()
+                    .into_iter()
+                    .map(|agent| agent.id.to_owned())
+                    .collect::<Vec<_>>()
+            } else {
+                self.review.enabled_agents.clone()
+            };
+            for id in agent_ids {
+                if let Some(progress) = self.review.agent_counts.get(&id) {
+                    report.push_str(&format!(
+                        "Agent {id}: finished ({} finding(s), {} question(s), {} attempt(s))\n",
+                        progress.findings,
+                        progress.questions,
+                        progress.attempts
+                    ));
+                } else if self.review.agents_running.contains(&id) {
+                    report.push_str(&format!("Agent {id}: running when failure surfaced\n"));
+                } else {
+                    report.push_str(&format!("Agent {id}: queued/not reached\n"));
+                }
+            }
+            report.push_str(&format!(
+                "Synthesizer: {}\n",
+                if self.review.synthesis_progress.attempts > 0 {
+                    format!("finished ({} attempt(s))", self.review.synthesis_progress.attempts)
+                } else if self.review.synthesis_running {
+                    "running when failure surfaced".to_owned()
+                } else {
+                    "queued/not reached".to_owned()
+                }
+            ));
+            for (agent, (attempt, retry_error)) in &self.review.agent_retries {
+                report.push_str(&format!(
+                    "Last retry for {agent}: attempt {attempt} ({})\n",
+                    retry_error.lines().next().unwrap_or("unknown error")
+                ));
+            }
+            report.push('\n');
+        }
+        report.push_str("## Error\n\n````text\n");
+        report.push_str(&error);
+        report.push_str("\n````\n\n");
+        report.push_str(
+            "Request prompts, diffs, and credential values are intentionally omitted. \
+             Save this report with `s` or copy it from the modal for troubleshooting.",
+        );
+        self.review.diagnostic_report = Some(crate::sanitize_terminal_text(&report));
+        self.open_review_failure_modal();
+    }
+
+    fn diagnostic_context(
+        &self,
+        repo: &Repository,
+        scope: Option<&str>,
+        file_count: usize,
+        hunks: usize,
+        config: Option<&ReviewerConfig>,
+        provider: Option<(&reviewer::LlmConfig, bool)>,
+    ) -> String {
+        let repo_path = repo.workdir().unwrap_or_else(|| repo.path());
+        let mut out = format!(
+            "## Run context\n\nRepository: {}\nWorking directory: {}\nScope: {}\nDiff size: {} file(s), {} hunk(s)\n",
+            repo_path.display(),
+            std::env::current_dir()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|_| "<unavailable>".to_owned()),
+            scope.unwrap_or("not started"),
+            file_count,
+            hunks,
+        );
+        if let Some(pr) = &self.pr {
+            out.push_str(&format!(
+                "Pull request: {}/{}\nTitle: {}\nURL: {}\nBase: {}\nHead: {}\n",
+                pr.owner,
+                pr.repository,
+                crate::sanitize_terminal_text(&pr.title),
+                crate::sanitize_terminal_text(&pr.url),
+                pr.base_sha,
+                pr.head_sha
+            ));
+        }
+        if let Some(config) = config {
+            out.push_str(&format!(
+                "\nConfiguration file: {}\n",
+                config
+                    .source
+                    .as_ref()
+                    .map_or_else(|| "<defaults/environment>".to_owned(), |path| path.display().to_string())
+            ));
+            let base_url = provider
+                .map(|(llm, _)| llm.base_url.as_str())
+                .or(config.base_url.as_deref());
+            if let Some(base_url) = base_url {
+                let endpoint = reviewer::llm::openai::chat_url(base_url);
+                out.push_str(&format!("Provider endpoint: {}\n", sanitized_endpoint(&endpoint)));
+            } else {
+                out.push_str("Provider endpoint: <not configured>\n");
+            }
+            out.push_str(&format!(
+                "Default model: {}\nSpecialist model: {}\nSynthesizer model: {}\n",
+                config.default_model.as_deref().unwrap_or("<provider default>"),
+                provider
+                    .map(|(llm, _)| llm.model.as_deref().unwrap_or("<provider default>"))
+                    .or(config.specialist_model.as_deref())
+                    .unwrap_or("<provider default>"),
+                config.synthesizer_model.as_deref().unwrap_or_else(|| {
+                    config.default_model.as_deref().unwrap_or("<provider default>")
+                })
+            ));
+            let overrides = config
+                .agents
+                .iter()
+                .filter_map(|(id, agent)| agent.model.as_deref().map(|model| format!("{id}={model}")))
+                .collect::<Vec<_>>();
+            if !overrides.is_empty() {
+                out.push_str(&format!("Agent model overrides: {}\n", overrides.join(", ")));
+            }
+            let auth_sources = [
+                config.api_key_env.as_deref().map(|name| format!("environment variable `{name}` (value omitted)")),
+                config.api_key_keyring.as_deref().map(|service| {
+                    format!(
+                        "keyring service `{service}` / account `{}` (value omitted)",
+                        config.api_key_keyring_account.as_deref().unwrap_or("api_key")
+                    )
+                }),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+            out.push_str(&format!(
+                "Authentication: {}\n",
+                if auth_sources.is_empty() {
+                    "no key source configured; request is unauthenticated".to_owned()
+                } else {
+                    format!("configured via {}", auth_sources.join("; "))
+                }
+            ));
+            if let Some((_, resolved)) = provider {
+                out.push_str(&format!(
+                    "Credential resolution: {} (value omitted)\n",
+                    if resolved { "available" } else { "not available" }
+                ));
+            }
+            out.push_str(&format!(
+                "Request options: stream=true, json_mode={}, timeout={}s, retries={}, concurrency={}\n",
+                config.json_mode,
+                config.limits.request_timeout_secs,
+                config.limits.max_retries,
+                config.limits.max_concurrency
+            ));
+            let enabled = reviewer::registry()
+                .into_iter()
+                .filter(|agent| config.agents.get(agent.id).and_then(|cfg| cfg.enabled).unwrap_or(true))
+                .map(|agent| agent.id)
+                .collect::<Vec<_>>();
+            out.push_str(&format!("Enabled agents: {}\n", enabled.join(", ")));
+        } else {
+            out.push_str("Configuration: could not be loaded\n");
+        }
+        out
     }
 
     pub fn open_findings_modal(&mut self) {
@@ -386,6 +1048,7 @@ impl App {
             message: self.review.modal_message(),
             scroll: 0,
             close_button: true,
+            no_scroll: false,
             labels: Vec::new(),
         });
     }
@@ -465,14 +1128,12 @@ mod tests {
 
     impl TempRepo {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "cr-tui-review-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
+            static NEXT_ID: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let path =
+                std::env::temp_dir()
+                    .join(format!("cr-tui-review-{}-{id}", std::process::id()));
             std::fs::create_dir_all(&path).unwrap();
             Self { path }
         }
@@ -580,9 +1241,135 @@ mod tests {
     }
 
     #[test]
+    fn progress_modal_shows_agent_stats_without_scrolling() {
+        let (_temp, repo) = test_repo();
+        let mut app = App::new(&repo, None).unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.review.begin(
+            "WORKING TREE".to_owned(),
+            vec!["correctness".to_owned(), "security".to_owned()],
+            receiver,
+        );
+        app.modal = Some(Modal {
+            title: format!("{} · WORKING TREE", PROGRESS_MODAL_PREFIX),
+            message: app.review.progress_message(),
+            scroll: 0,
+            close_button: true,
+            no_scroll: true,
+            labels: Vec::new(),
+        });
+        sender
+            .send(ReviewEvent::Started { files: 2, hunks: 3 })
+            .unwrap();
+        sender
+            .send(ReviewEvent::AgentStarted { agent: "correctness".to_owned() })
+            .unwrap();
+        sender
+            .send(ReviewEvent::AgentRetrying {
+                agent: "correctness".to_owned(),
+                attempt: 1,
+                error: "provider returned HTTP 504".to_owned(),
+            })
+            .unwrap();
+        app.poll_review();
+
+        // Retry progress is visible on the running line and in the
+        // status line (which is all the user sees after hiding the
+        // modal with Esc), then cleared once a round succeeds.
+        assert!(app
+            .modal
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("retrying after attempt 1: provider returned HTTP 504"));
+        assert!(app
+            .modal
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("waiting for model"));
+        assert!(app
+            .review
+            .status_line()
+            .unwrap()
+            .contains("retrying: correctness retry 1 (provider returned HTTP 504)"));
+
+        sender
+            .send(ReviewEvent::AgentUsage {
+                agent: "correctness".to_owned(),
+                prompt_tokens: Some(500),
+                completion_tokens: Some(100),
+            })
+            .unwrap();
+        app.poll_review();
+
+        // Live usage shows on the running line before the agent finishes,
+        // and the phase flips from waiting on the model to checking
+        // its output.
+        let message = app.modal.as_ref().unwrap().message.clone();
+        assert!(message.contains("running…"));
+        assert!(message.contains("checking output…"));
+        assert!(!message.contains("waiting for model"));
+        assert!(!message.contains("retrying after attempt"));
+        assert!(!app.review.status_line().unwrap().contains("retrying:"));
+        assert!(message.contains("500+100 tok"));
+        assert!(message.contains("tokens so far: 600 (500 prompt · 100 completion)"));
+
+        sender
+            .send(ReviewEvent::AgentFinished {
+                agent: "correctness".to_owned(),
+                findings: 2,
+                questions: 1,
+                prompt_tokens: Some(1_000),
+                completion_tokens: Some(200),
+                latency_ms: Some(12_340),
+                attempts: 2,
+            })
+            .unwrap();
+        sender
+            .send(ReviewEvent::ContextStarted)
+            .unwrap();
+        sender
+            .send(ReviewEvent::ContextFinished {
+                expanded_files: 4,
+                truncated_files: 1,
+            })
+            .unwrap();
+        app.poll_review();
+
+        let modal = app.modal.as_ref().unwrap();
+        assert!(modal.no_scroll);
+        assert!(modal.message.contains("2 file(s) · 3 changed hunk(s)"));
+        assert!(modal.message.contains("correctness"));
+        assert!(modal.message.contains("2 finding(s) · 1 question(s)"));
+        assert!(modal.message.contains("1000+200 tok"));
+        assert!(modal.message.contains("12.34s · 2 tries"));
+        assert!(modal.message.contains("tokens so far: 1200 (1000 prompt · 200 completion)"));
+        assert!(modal.message.contains("4 file(s) expanded · 1 truncated"));
+        // Disabled agents are neither queued nor listed; enabled ones are.
+        assert!(!modal.message.contains("tests"));
+        assert!(!modal.message.contains("api-compat"));
+        assert!(!modal.message.contains("performance"));
+        assert!(!modal.message.contains("maintainability"));
+        assert!(modal.message.contains("security"));
+
+        // Scroll keys and paging are inert while `no_scroll` is set.
+        app.handle_key(crate::KeyCode::Down, &repo).unwrap();
+        app.handle_key(crate::KeyCode::PageDown, &repo).unwrap();
+        assert_eq!(app.modal.as_ref().unwrap().scroll, 0);
+
+        // A failure replaces the progress modal with full diagnostics.
+        sender
+            .send(ReviewEvent::Failed { error: "boom".to_owned() })
+            .unwrap();
+        app.poll_review();
+        assert!(app.failure_modal_open());
+        assert!(app.modal.as_ref().unwrap().message.contains("boom"));
+    }
+
+    #[test]
     fn ctrl_r_on_worktree_matches_standalone_review() {
         let (temp, repo) = test_repo();
-        let mut app = App::new(&repo, None).unwrap();
 
         // The review scope is the whole working tree (staged + unstaged),
         // not the selected entry.
@@ -626,23 +1413,65 @@ mod tests {
         let original_dir = std::env::current_dir().unwrap();
         std::env::set_current_dir(repo.workdir().unwrap()).unwrap();
 
-        // Unconfigured provider: the review fails with a status message,
+        // Unconfigured provider: the review fails with a diagnostic modal,
         // and the TUI stays fully usable.
         app.start_review(&repo);
         std::env::set_current_dir(original_dir).unwrap();
         assert!(!app.review.is_running());
         app.poll_review();
         assert!(matches!(&app.review.status, ReviewStatus::Failed(error) if error.contains("base URL")));
-        assert!(app.review.status_line().unwrap().contains("review failed"));
-        assert!(app.modal.is_none());
+        assert!(app.review.status_line().unwrap().contains("r details"));
+        assert!(app.failure_modal_open());
+        assert!(app.modal.as_ref().unwrap().message.contains("Provider endpoint"));
+        assert!(app.modal.as_ref().unwrap().message.contains("base URL"));
 
         // Cancel path: begin a fake running review, then cancel.
         let (sender, receiver) = std::sync::mpsc::channel();
-        app.review.begin("STAGED".to_owned(), receiver);
+        app.review.begin("STAGED".to_owned(), Vec::new(), receiver);
         assert!(app.review.is_running());
         app.toggle_review(&repo); // running -> cancel
         assert!(matches!(app.review.status, ReviewStatus::Cancelled));
         drop(sender);
+    }
+
+    #[test]
+    fn failure_diagnostics_redact_endpoint_secrets_and_can_be_saved() {
+        let (_temp, repo) = test_repo();
+        let mut app = App::new(&repo, None).unwrap();
+        let mut config = ReviewerConfig::default();
+        config.base_url = Some("https://user:secret@example.test/v1".to_owned());
+        config.api_key_env = Some("ENMAAS_TOKEN".to_owned());
+        config.default_model = Some("gateway/model".to_owned());
+        config.specialist_model = Some("gateway/model".to_owned());
+        let llm_config = reviewer::LlmConfig::new(
+            config.base_url.as_deref().unwrap(),
+            "gateway/model",
+        );
+        let context = app.diagnostic_context(
+            &repo,
+            Some("PULL REQUEST"),
+            3,
+            4,
+            Some(&config),
+            Some((&llm_config, true)),
+        );
+        app.review.diagnostic_context = Some(context);
+        app.record_review_failure("agent security failed: provider returned HTTP 401".to_owned());
+
+        let report = app.review.diagnostic_report.as_ref().unwrap().clone();
+        assert!(report.contains("https://example.test/v1/chat/completions"));
+        assert!(report.contains("ENMAAS_TOKEN"));
+        assert!(report.contains("gateway/model"));
+        assert!(report.contains("HTTP 401"));
+        assert!(!report.contains("secret"));
+        assert!(!sanitized_endpoint("https://user:secret@example.test/v1/chat/completions?token=hidden")
+            .contains("hidden"));
+
+        app.save_review_diagnostics(&repo).unwrap();
+        let path = repo.workdir().unwrap().join(DIAGNOSTICS_FILE_NAME);
+        let saved = std::fs::read_to_string(path).unwrap();
+        assert_eq!(saved, report);
+        assert!(app.modal.as_ref().unwrap().message.contains("Saved to:"));
     }
 
     #[test]
@@ -751,6 +1580,10 @@ mod tests {
             repository: "r".to_owned(),
             head_sha: "h".to_owned(),
             base_sha: "b".to_owned(),
+            title: "T".to_owned(),
+            author: "a".to_owned(),
+            created_at: "2026-01-01".to_owned(),
+            url: "https://github.com/o/r/pull/1".to_owned(),
             commits: Vec::new(),
             files: vec![test_pr_file("src/a.c", "@@ -1,1 +1,1 @@\n-a\n+b\n")],
             labels: Vec::new(),

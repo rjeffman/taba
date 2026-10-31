@@ -107,6 +107,9 @@ struct Modal {
     message: String,
     scroll: u16,
     close_button: bool,
+    /// When true, the modal never scrolls (keyboard or mouse); used by
+    /// the review progress modal.
+    no_scroll: bool,
     labels: Vec<PrLabel>,
 }
 
@@ -157,6 +160,10 @@ struct PrData {
     repository: String,
     head_sha: String,
     base_sha: String,
+    title: String,
+    author: String,
+    created_at: String,
+    url: String,
     commits: Vec<PrCommit>,
     files: Vec<PrFile>,
     labels: Vec<PrLabel>,
@@ -206,6 +213,10 @@ struct GithubPullRequest {
     head: GithubBranch,
     base: GithubBranch,
     labels: Vec<GithubLabel>,
+    title: String,
+    user: Option<GithubUser>,
+    created_at: Option<String>,
+    html_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -523,6 +534,7 @@ impl App {
             message: self.message(),
             scroll: 0,
             close_button: matches!(&self.selected_entry().kind, EntryKind::Commit { .. }),
+            no_scroll: false,
             labels,
         });
     }
@@ -555,6 +567,7 @@ impl App {
             message,
             scroll: 0,
             close_button: false,
+            no_scroll: false,
             labels: Vec::new(),
         });
         true
@@ -909,6 +922,40 @@ impl App {
         self.last_commit_click = None;
         self.last_code_click = None;
         if self.modal.is_some() {
+            if self.failure_modal_open() {
+                match code {
+                    KeyCode::Esc => self.modal = None,
+                    KeyCode::Char('s') => {
+                        if let Err(err) = self.save_review_diagnostics(repo) {
+                            if let Some(modal) = &mut self.modal {
+                                modal.message.push_str(&format!("\n\nCould not save diagnostics: {err:#}"));
+                            }
+                        }
+                    }
+                    KeyCode::Up => {
+                        if let Some(modal) = &mut self.modal {
+                            modal.scroll = modal.scroll.saturating_sub(1);
+                        }
+                    }
+                    KeyCode::Down => {
+                        if let Some(modal) = &mut self.modal {
+                            modal.scroll = modal.scroll.saturating_add(1);
+                        }
+                    }
+                    KeyCode::PageUp => {
+                        if let Some(modal) = &mut self.modal {
+                            modal.scroll = modal.scroll.saturating_sub(10);
+                        }
+                    }
+                    KeyCode::PageDown => {
+                        if let Some(modal) = &mut self.modal {
+                            modal.scroll = modal.scroll.saturating_add(10);
+                        }
+                    }
+                    _ => {}
+                }
+                return Ok(false);
+            }
             if self.review_modal_open() {
                 match code {
                     KeyCode::Esc => self.modal = None,
@@ -936,22 +983,22 @@ impl App {
             }
             match code {
                 KeyCode::Esc => self.modal = None,
-                KeyCode::Up => {
+                KeyCode::Up if !modal_no_scroll(self) => {
                     if let Some(modal) = &mut self.modal {
                         modal.scroll = modal.scroll.saturating_sub(1);
                     }
                 }
-                KeyCode::Down => {
+                KeyCode::Down if !modal_no_scroll(self) => {
                     if let Some(modal) = &mut self.modal {
                         modal.scroll = modal.scroll.saturating_add(1);
                     }
                 }
-                KeyCode::PageUp => {
+                KeyCode::PageUp if !modal_no_scroll(self) => {
                     if let Some(modal) = &mut self.modal {
                         modal.scroll = modal.scroll.saturating_sub(10);
                     }
                 }
-                KeyCode::PageDown => {
+                KeyCode::PageDown if !modal_no_scroll(self) => {
                     if let Some(modal) = &mut self.modal {
                         modal.scroll = modal.scroll.saturating_add(10);
                     }
@@ -962,6 +1009,9 @@ impl App {
         }
 
         match code {
+            KeyCode::Char('r') if self.has_review_failure_diagnostics() => {
+                self.open_review_failure_modal();
+            }
             KeyCode::Char('r') if self.review.has_results() => {
                 self.open_findings_modal();
             }
@@ -1064,7 +1114,8 @@ impl App {
             if matches!(
                 mouse.kind,
                 MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-            ) && point_in(modal_rect(areas.content), x, y)
+            ) && !modal.no_scroll
+            && point_in(modal_rect(areas.content), x, y)
             {
                 modal.scroll = match mouse.kind {
                     MouseEventKind::ScrollUp => modal.scroll.saturating_sub(1),
@@ -1685,6 +1736,24 @@ fn fetch_pr_data(spec: &PrSpec) -> Result<PrData> {
         repository: spec.repository.clone(),
         head_sha: pull.head.sha,
         base_sha: pull.base.sha,
+        title: sanitize_terminal_text(&pull.title),
+        author: sanitize_terminal_text(
+            &pull
+                .user
+                .map_or_else(|| "unknown".to_owned(), |user| user.login),
+        ),
+        created_at: pull
+            .created_at
+            .as_deref()
+            .and_then(|date| date.get(..10))
+            .unwrap_or("unknown")
+            .to_owned(),
+        url: pull.html_url.unwrap_or_else(|| {
+            format!(
+                "https://github.com/{}/{}/pull/{}",
+                spec.owner, spec.repository, spec.number
+            )
+        }),
         commits,
         files,
         labels,
@@ -2221,6 +2290,10 @@ fn allocate_pane_heights(total: u16) -> [u16; 3] {
     }
 
     heights.map(|height| height as u16)
+}
+
+fn modal_no_scroll(app: &App) -> bool {
+    app.modal.as_ref().is_some_and(|modal| modal.no_scroll)
 }
 
 fn modal_rect(area: Rect) -> Rect {
@@ -3017,6 +3090,10 @@ mod tests {
             repository: "repo".to_owned(),
             head_sha: "head".to_owned(),
             base_sha: "base".to_owned(),
+            title: "PR title".to_owned(),
+            author: "author".to_owned(),
+            created_at: "2026-01-01".to_owned(),
+            url: "https://github.com/owner/repo/pull/1".to_owned(),
             commits: Vec::new(),
             files: Vec::new(),
             labels: Vec::new(),
@@ -3303,6 +3380,10 @@ mod tests {
                 repository: "hello-world".to_owned(),
                 head_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
                 base_sha: "fedcba9876543210fedcba9876543210fedcba98".to_owned(),
+                title: "Test PR".to_owned(),
+                author: "octocat".to_owned(),
+                created_at: "2026-10-27".to_owned(),
+                url: "https://github.com/octocat/hello-world/pull/1".to_owned(),
                 commits: vec![PrCommit {
                     sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
                     message: "PR-only commit".to_owned(),
