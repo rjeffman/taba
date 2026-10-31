@@ -40,14 +40,24 @@ struct ResponseFormat {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct StreamOptions {
+    include_usage: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct ChatRequest<'a> {
-    model: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
     messages: &'a [ChatMessage],
     temperature: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_format: Option<ResponseFormat>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<StreamOptions>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -80,13 +90,15 @@ pub struct ChatCompletionResponse {
 /// Serialize the chat-completions request body.
 pub fn build_request_body(config: &LlmConfig, messages: &[ChatMessage]) -> String {
     let body = ChatRequest {
-        model: &config.model,
+        model: config.model.as_deref(),
         messages,
         temperature: config.temperature,
         max_tokens: config.max_tokens,
         response_format: config
             .json_mode
             .then(|| ResponseFormat { kind: "json_object".into() }),
+        stream: None,
+        stream_options: None,
     };
     serde_json::to_string(&body).expect("request serializes")
 }
@@ -119,11 +131,13 @@ mod tests {
         let messages = [ChatMessage::system("s"), ChatMessage::user("u")];
         let config = LlmConfig::new("http://x", "m");
         let body = ChatRequest {
-            model: &config.model,
+            model: config.model.as_deref(),
             messages: &messages,
             temperature: config.temperature,
             max_tokens: None,
             response_format: None,
+            stream: None,
+            stream_options: None,
         };
         let json = serde_json::to_value(&body).unwrap();
         assert!(json.get("max_tokens").is_none());
@@ -137,5 +151,18 @@ mod tests {
         let parsed: ChatCompletionResponse = serde_json::from_str(text).unwrap();
         assert_eq!(parsed.choices[0].message.content.as_deref(), Some("{}"));
         assert_eq!(parsed.usage.unwrap().total_tokens, Some(15));
+    }
+
+    #[test]
+    fn request_omits_unset_model() {
+        let messages = [ChatMessage::user("review")];
+        let config = LlmConfig {
+            model: None,
+            ..LlmConfig::new("http://x", "ignored")
+        };
+        let body: serde_json::Value =
+            serde_json::from_str(&build_request_body(&config, &messages)).unwrap();
+
+        assert!(body.get("model").is_none());
     }
 }

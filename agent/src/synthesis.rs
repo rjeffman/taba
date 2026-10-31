@@ -270,7 +270,11 @@ pub fn run_synthesis(
     }
     let mut stats = AgentStats {
         id: SYNTHESIZER_ID.to_owned(),
-        model: client.config().model.clone(),
+        model: client
+            .config()
+            .model
+            .clone()
+            .unwrap_or_else(|| crate::agents::DEFAULT_MODEL_LABEL.to_owned()),
         ..Default::default()
     };
 

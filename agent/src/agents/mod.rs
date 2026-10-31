@@ -16,6 +16,10 @@ use crate::ReviewEvent;
 
 use validate::{Validated, RawFinding};
 
+/// Label used in manifests and reports when no model is configured and
+/// the provider's default model is used.
+pub const DEFAULT_MODEL_LABEL: &str = "(provider default)";
+
 /// One specialist definition: prompt + limits.
 #[derive(Debug, Clone)]
 pub struct AgentDefinition {
@@ -146,7 +150,15 @@ pub fn run_specialist(
     }
 
     let user = build_user_message(diff_text, context);
-    let mut stats = AgentStats { id: def.id.to_owned(), model: client.config().model.clone(), ..Default::default() };
+    let mut stats = AgentStats {
+        id: def.id.to_owned(),
+        model: client
+            .config()
+            .model
+            .clone()
+            .unwrap_or_else(|| DEFAULT_MODEL_LABEL.to_owned()),
+        ..Default::default()
+    };
 
     let (parsed, first_out) = attempt_round(client, def, &user)?;
     let mut total_attempts = first_out.attempts;

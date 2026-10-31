@@ -12,6 +12,17 @@ pub const CONFIG_FILE_NAME: &str = "reviewer.toml";
 #[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
     pub base_url: Option<String>,
+    /// Default model for every role (specialist, synthesizer, planner)
+    /// that does not name its own model. Multi-model gateways such as
+    /// EnMaaS require a model on every request, so this is the one knob
+    /// that configures them without per-role entries.
+    pub default_model: Option<String>,
+    /// Send `response_format: {"type": "json_object"}` (default true).
+    /// Grammar-constrained ("guided") decoding on some gateways —
+    /// notably vLLM-backed ones such as EnMaaS — is several times
+    /// slower than free-form generation, and the pipeline already
+    /// tolerates non-JSON replies, so set this to false there.
+    pub json_mode: Option<bool>,
     /// Name of the env var holding the API key. The key itself is never
     /// stored in config.
     pub api_key_env: Option<String>,
@@ -95,6 +106,8 @@ pub struct ConfigFile {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub base_url: Option<String>,
+    pub default_model: Option<String>,
+    pub json_mode: bool,
     pub api_key_env: Option<String>,
     pub api_key_keyring: Option<String>,
     pub api_key_keyring_account: Option<String>,
@@ -111,6 +124,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             base_url: None,
+            default_model: None,
+            json_mode: true,
             api_key_env: None,
             api_key_keyring: None,
             api_key_keyring_account: None,
@@ -169,14 +184,17 @@ impl Config {
     fn from_file(file: ConfigFile) -> Self {
         let provider = file.provider.unwrap_or_default();
         let roles = file.roles.unwrap_or_default();
+        let default_model = provider.default_model.clone();
         Self {
             base_url: provider.base_url,
+            default_model: provider.default_model,
+            json_mode: provider.json_mode.unwrap_or(true),
             api_key_env: provider.api_key_env,
             api_key_keyring: provider.api_key_keyring,
             api_key_keyring_account: provider.api_key_keyring_account,
-            specialist_model: roles.specialist.and_then(|r| r.model),
-            synthesizer_model: roles.synthesizer.and_then(|r| r.model),
-            planner_model: roles.planner.and_then(|r| r.model),
+            specialist_model: roles.specialist.and_then(|r| r.model).or(default_model.clone()),
+            synthesizer_model: roles.synthesizer.and_then(|r| r.model).or(default_model.clone()),
+            planner_model: roles.planner.and_then(|r| r.model).or(default_model),
             limits: file.limits.unwrap_or_default(),
             agents: file.agents,
             source: None,
@@ -231,6 +249,40 @@ mod tests {
         assert_eq!(config.limits.max_concurrency, 4);
         assert_eq!(config.limits.max_retries, 3);
         assert!(config.base_url.is_none());
+    }
+
+    #[test]
+    fn json_mode_defaults_true_and_can_be_disabled() {
+        let text = r#"
+[provider]
+base_url = "https://api.enmaas.devshift.net/v1"
+json_mode = false
+"#;
+        let file: ConfigFile = toml::from_str(text).unwrap();
+        let config = Config::from_file(file);
+        assert!(!config.json_mode);
+
+        let config = Config::from_file(ConfigFile::default());
+        assert!(config.json_mode);
+    }
+
+    #[test]
+    fn default_model_applies_to_all_roles() {
+        let text = r#"
+[provider]
+base_url = "https://api.enmaas.devshift.net/v1"
+default_model = "gateway-model"
+
+[roles]
+specialist = { model = "specialist-model" }
+"#;
+        let file: ConfigFile = toml::from_str(text).unwrap();
+        let config = Config::from_file(file);
+        // Per-role model wins over the default.
+        assert_eq!(config.specialist_model.as_deref(), Some("specialist-model"));
+        // Roles without their own model inherit the default.
+        assert_eq!(config.synthesizer_model.as_deref(), Some("gateway-model"));
+        assert_eq!(config.planner_model.as_deref(), Some("gateway-model"));
     }
 
     #[test]

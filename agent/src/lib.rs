@@ -72,12 +72,19 @@ pub struct ReviewOutcome {
 /// Default keyring account (user) name when none is configured.
 const DEFAULT_KEYRING_ACCOUNT: &str = "api_key";
 
+/// In-process cache of the last successful keyring lookup: reading a
+/// keyring entry can prompt the user for authorization (macOS Keychain),
+/// so the key is fetched at most once per process run.
+static KEYRING_CACHE: std::sync::OnceLock<(String, String, String)> =
+    std::sync::OnceLock::new();
+
 /// Resolve the API key: the environment variable named by
 /// `provider.api_key_env` wins when set; otherwise the system keyring
 /// entry named by `provider.api_key_keyring` (service) and
 /// `provider.api_key_keyring_account` (account, default `"api_key"`)
 /// is read. An unset or empty key on every configured source is a
-/// configuration error.
+/// configuration error. Keyring results are cached in-process so the
+/// user is prompted for keychain authorization at most once.
 fn resolve_api_key(config: &Config) -> anyhow::Result<Option<String>> {
     let mut env_missing: Option<&String> = None;
     if let Some(var) = &config.api_key_env {
@@ -92,6 +99,12 @@ fn resolve_api_key(config: &Config) -> anyhow::Result<Option<String>> {
             .api_key_keyring_account
             .as_deref()
             .unwrap_or(DEFAULT_KEYRING_ACCOUNT);
+        if let Some((cached_service, cached_account, key)) = KEYRING_CACHE.get()
+            && cached_service == service
+            && cached_account == account
+        {
+            return Ok(Some(key.clone()));
+        }
         let entry = keyring::Entry::new(service, account).map_err(|e| {
             anyhow::anyhow!("could not open system keyring entry {service}/{account}: {e}")
         })?;
@@ -108,6 +121,7 @@ fn resolve_api_key(config: &Config) -> anyhow::Result<Option<String>> {
         if key.is_empty() {
             anyhow::bail!("API key in system keyring entry {service}/{account} is empty");
         }
+        let _ = KEYRING_CACHE.set((service.clone(), account.to_owned(), key.clone()));
         return Ok(Some(key));
     }
     if let Some(var) = env_missing {
@@ -126,19 +140,16 @@ pub fn resolve_provider(config: &Config) -> anyhow::Result<(LlmConfig, Option<St
              REVIEWER_BASE_URL, or --base-url"
         )
     })?;
-    let model = config.specialist_model.clone().ok_or_else(|| {
-        anyhow::anyhow!(
-            "review model is not configured: set a specialist model in reviewer.toml, \
-             REVIEWER_MODEL, or --model"
-        )
-    })?;
+    // No model configured: the request omits the `model` field and the
+    // provider uses its default.
+    let model = config.specialist_model.clone();
     let api_key = resolve_api_key(config)?;
     let llm_config = LlmConfig {
         base_url: base_url.clone(),
         model,
         temperature: 0.0,
         max_tokens: None,
-        json_mode: true,
+        json_mode: config.json_mode,
         timeout: Duration::from_secs(config.limits.request_timeout_secs),
         max_retries: config.limits.max_retries,
         retry_base_delay: Duration::from_millis(config.limits.retry_base_delay_ms),
@@ -187,7 +198,7 @@ fn run_review_default(
     for def in &selection {
         let mut config = llm_config.clone();
         if let Some(model) = request.config.agents.get(def.id).and_then(|a| a.model.clone()) {
-            config.model = model;
+            config.model = Some(model);
         }
         clients.insert(def.id.to_owned(), LlmClient::new(config, api_key.clone())?);
     }
@@ -196,7 +207,7 @@ fn run_review_default(
         .config
         .synthesizer_model
         .clone()
-        .unwrap_or_else(|| llm_config.model.clone());
+        .or(llm_config.model.clone());
     clients.insert(synthesis::SYNTHESIZER_ID.to_owned(), LlmClient::new(synth_config, api_key.clone())?);
 
     let mut outcome = run_review_with_clients(request, clients, events)?;
@@ -349,7 +360,11 @@ fn run_review_with_clients_inner(
 
     let mut manifest = Manifest::new(ProviderSummary {
         base_url: synth_client.config().base_url.clone(),
-        model: synth_client.config().model.clone(),
+        model: synth_client
+            .config()
+            .model
+            .clone()
+            .unwrap_or_else(|| agents::DEFAULT_MODEL_LABEL.to_owned()),
         api_key_used: false,
     });
     manifest.context = Some(manifest::ContextSummary {
@@ -399,14 +414,15 @@ mod tests {
 
         let mut config = Config::default();
         config.base_url = Some("http://localhost:1/v1".into());
-        let err = resolve_provider(&config).unwrap_err();
-        assert!(err.to_string().contains("model"));
-
-        config.specialist_model = Some("m".into());
+        // No model configured: the provider's default model is used.
         let (llm, key) = resolve_provider(&config).unwrap();
-        assert_eq!(llm.model, "m");
+        assert_eq!(llm.model, None);
         assert!(key.is_none());
         assert_eq!(llm.retry_base_delay, Duration::from_millis(500));
+
+        config.specialist_model = Some("m".into());
+        let (llm, _) = resolve_provider(&config).unwrap();
+        assert_eq!(llm.model.as_deref(), Some("m"));
     }
 
     #[test]

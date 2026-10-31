@@ -16,7 +16,9 @@ use std::time::Duration;
 #[derive(Debug, Clone)]
 pub struct LlmConfig {
     pub base_url: String,
-    pub model: String,
+    /// Model to request; `None` asks the provider to use its default
+    /// model (the `model` field is omitted from the request).
+    pub model: Option<String>,
     pub temperature: f32,
     pub max_tokens: Option<u32>,
     /// Request `response_format: {"type": "json_object"}`.
@@ -30,7 +32,7 @@ impl LlmConfig {
     pub fn new(base_url: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
             base_url: base_url.into(),
-            model: model.into(),
+            model: Some(model.into()),
             temperature: 0.0,
             max_tokens: None,
             json_mode: true,
