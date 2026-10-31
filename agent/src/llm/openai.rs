@@ -87,6 +87,31 @@ pub struct ChatCompletionResponse {
     pub usage: Option<Usage>,
 }
 
+/// One `data:` payload of a streaming chat-completions response.
+#[derive(Debug, Clone, Deserialize)]
+pub struct StreamChunk {
+    pub model: Option<String>,
+    #[serde(default)]
+    pub choices: Vec<StreamChoice>,
+    #[serde(default)]
+    pub usage: Option<Usage>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StreamChoice {
+    pub delta: StreamDelta,
+    pub finish_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct StreamDelta {
+    /// Visible answer text. Reasoning models (e.g. GLM) stream their
+    /// thinking separately; it is counted for progress but is not
+    /// part of the answer.
+    pub content: Option<String>,
+    pub reasoning_content: Option<String>,
+}
+
 /// Serialize the chat-completions request body.
 pub fn build_request_body(config: &LlmConfig, messages: &[ChatMessage]) -> String {
     let body = ChatRequest {
@@ -97,8 +122,10 @@ pub fn build_request_body(config: &LlmConfig, messages: &[ChatMessage]) -> Strin
         response_format: config
             .json_mode
             .then(|| ResponseFormat { kind: "json_object".into() }),
-        stream: None,
-        stream_options: None,
+        stream: config.stream.then_some(true),
+        stream_options: config
+            .stream
+            .then_some(StreamOptions { include_usage: true }),
     };
     serde_json::to_string(&body).expect("request serializes")
 }
@@ -151,6 +178,18 @@ mod tests {
         let parsed: ChatCompletionResponse = serde_json::from_str(text).unwrap();
         assert_eq!(parsed.choices[0].message.content.as_deref(), Some("{}"));
         assert_eq!(parsed.usage.unwrap().total_tokens, Some(15));
+    }
+
+    #[test]
+    fn request_includes_model_and_stream_options() {
+        let messages = [ChatMessage::user("review")];
+        let config = LlmConfig::new("http://x", "gateway/model");
+        let body: serde_json::Value =
+            serde_json::from_str(&build_request_body(&config, &messages)).unwrap();
+
+        assert_eq!(body["model"], "gateway/model");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["stream_options"]["include_usage"], true);
     }
 
     #[test]

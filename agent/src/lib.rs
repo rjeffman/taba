@@ -50,12 +50,44 @@ pub enum ReviewEvent {
     Started { files: usize, hunks: usize },
     /// A specialist agent started.
     AgentStarted { agent: String },
-    /// A specialist agent finished; counts are post-validation.
-    AgentFinished { agent: String, findings: usize, questions: usize },
+    /// Live token usage for one completed LLM round of an agent;
+    /// emitted as soon as the round returns, before the agent itself
+    /// finishes, so monitors can update while the agent is running.
+    AgentUsage {
+        agent: String,
+        prompt_tokens: Option<u64>,
+        completion_tokens: Option<u64>,
+    },
+    /// An agent's LLM round failed and will be retried; emitted before
+    /// the backoff sleep so monitors can show retry progress.
+    AgentRetrying {
+        agent: String,
+        attempt: u32,
+        error: String,
+    },
+    /// A specialist agent finished; counts are post-validation, and
+    /// token usage is the cumulative total across all of its rounds.
+    AgentFinished {
+        agent: String,
+        findings: usize,
+        questions: usize,
+        prompt_tokens: Option<u64>,
+        completion_tokens: Option<u64>,
+        latency_ms: Option<u64>,
+        attempts: u32,
+    },
     /// The synthesizer started.
     SynthesisStarted,
-    /// The synthesizer finished; counts are post-validation.
-    SynthesisFinished { findings: usize, questions: usize },
+    /// The synthesizer finished; counts are post-validation, and token
+    /// usage is the cumulative total across all of its rounds.
+    SynthesisFinished {
+        findings: usize,
+        questions: usize,
+        prompt_tokens: Option<u64>,
+        completion_tokens: Option<u64>,
+        latency_ms: Option<u64>,
+        attempts: u32,
+    },
     /// The final report is ready.
     Finished { report: Report },
     /// The review failed; the error text is included.
@@ -150,6 +182,7 @@ pub fn resolve_provider(config: &Config) -> anyhow::Result<(LlmConfig, Option<St
         temperature: 0.0,
         max_tokens: None,
         json_mode: config.json_mode,
+        stream: true,
         timeout: Duration::from_secs(config.limits.request_timeout_secs),
         max_retries: config.limits.max_retries,
         retry_base_delay: Duration::from_millis(config.limits.retry_base_delay_ms),

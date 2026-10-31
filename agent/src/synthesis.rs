@@ -6,7 +6,7 @@
 use serde::Deserialize;
 use std::sync::mpsc::Sender;
 
-use crate::agents::{validate, AgentStats};
+use crate::agents::{accumulate_usage, emit_usage, validate, AgentStats};
 use crate::context::RepoContext;
 use crate::diff::FileDiff;
 use crate::llm::{ChatMessage, LlmClient, LlmOutput};
@@ -285,12 +285,24 @@ pub fn run_synthesis(
             ChatMessage::system(include_str!("../prompts/synthesizer.md")),
             ChatMessage::user(user_message),
         ];
-        let reply = client.complete(&messages)?;
+        let retry_hook = |attempt: u32, error: &crate::llm::LlmError| {
+            if let Some(tx) = events {
+                let _ = tx.send(ReviewEvent::AgentRetrying {
+                    agent: SYNTHESIZER_ID.to_owned(),
+                    attempt,
+                    error: error.to_string(),
+                });
+            }
+        };
+        let reply = client.complete(&messages, Some(&retry_hook))?;
         Ok((parse_synthesis(&reply.content), reply))
     };
 
     let (parsed, first_out) = run_round(&user)?;
     let mut total_attempts = first_out.attempts;
+    let mut prompt_tokens = first_out.usage.as_ref().and_then(|u| u.prompt_tokens);
+    let mut completion_tokens = first_out.usage.as_ref().and_then(|u| u.completion_tokens);
+    emit_usage(events, SYNTHESIZER_ID, &first_out.usage);
     let mut llm_out = first_out;
     let mut result = parsed;
     let mut errors = synthesis_errors(&result, findings);
@@ -304,6 +316,8 @@ pub fn run_synthesis(
         let (reparsed, repair_out) = run_round(&repair)?;
         stats.repaired = true;
         total_attempts += repair_out.attempts;
+        accumulate_usage(&mut prompt_tokens, &mut completion_tokens, &repair_out.usage);
+        emit_usage(events, SYNTHESIZER_ID, &repair_out.usage);
         llm_out = repair_out;
         result = reparsed;
         errors = synthesis_errors(&result, findings);
@@ -318,10 +332,8 @@ pub fn run_synthesis(
 
     stats.attempts = total_attempts;
     stats.latency_ms = Some(llm_out.latency.as_millis() as u64);
-    if let Some(usage) = llm_out.usage {
-        stats.prompt_tokens = usage.prompt_tokens;
-        stats.completion_tokens = usage.completion_tokens;
-    }
+    stats.prompt_tokens = prompt_tokens;
+    stats.completion_tokens = completion_tokens;
 
     let finalized = finalize_synthesis(&raw, findings, files, context, questions)
         .map_err(anyhow::Error::msg)
@@ -333,6 +345,10 @@ pub fn run_synthesis(
         tx.send(ReviewEvent::SynthesisFinished {
             findings: finalized.len(),
             questions: questions.len(),
+            prompt_tokens: stats.prompt_tokens,
+            completion_tokens: stats.completion_tokens,
+            latency_ms: stats.latency_ms,
+            attempts: stats.attempts,
         })?;
     }
     Ok(SynthesisOutcome { summary: raw.summary, findings: finalized, stats })

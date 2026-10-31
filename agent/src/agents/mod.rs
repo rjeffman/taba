@@ -10,7 +10,7 @@ use std::sync::{Condvar, Mutex};
 
 use crate::context::RepoContext;
 use crate::diff::FileDiff;
-use crate::llm::{ChatMessage, LlmClient, LlmOutput};
+use crate::llm::{ChatMessage, LlmClient, LlmError, LlmOutput};
 use crate::report::{Finding, Question};
 use crate::ReviewEvent;
 
@@ -22,6 +22,7 @@ pub const DEFAULT_MODEL_LABEL: &str = "(provider default)";
 
 /// One specialist definition: prompt + limits.
 #[derive(Debug, Clone)]
+
 pub struct AgentDefinition {
     pub id: &'static str,
     pub system_prompt: &'static str,
@@ -160,16 +161,21 @@ pub fn run_specialist(
         ..Default::default()
     };
 
-    let (parsed, first_out) = attempt_round(client, def, &user)?;
+    let (parsed, first_out) = attempt_round(client, def, &user, events)?;
     let mut total_attempts = first_out.attempts;
+    let mut prompt_tokens = first_out.usage.as_ref().and_then(|u| u.prompt_tokens);
+    let mut completion_tokens = first_out.usage.as_ref().and_then(|u| u.completion_tokens);
+    emit_usage(events, def.id, &first_out.usage);
     let mut result = parsed;
     let mut errors = collect_errors(&result);
     let mut output = AgentRunOutcome::default();
     let mut llm_out = first_out;
     if !errors.is_empty() {
-        let (repaired, repair_out) = attempt_round(client, def, &repair_message(&user, &errors))?;
+        let (repaired, repair_out) = attempt_round(client, def, &repair_message(&user, &errors), events)?;
         stats.repaired = true;
         total_attempts += repair_out.attempts;
+        accumulate_usage(&mut prompt_tokens, &mut completion_tokens, &repair_out.usage);
+        emit_usage(events, def.id, &repair_out.usage);
         llm_out = repair_out;
         result = repaired;
         errors = collect_errors(&result);
@@ -183,10 +189,8 @@ pub fn run_specialist(
     };
     stats.attempts = total_attempts;
     stats.latency_ms = Some(llm_out.latency.as_millis() as u64);
-    if let Some(usage) = llm_out.usage {
-        stats.prompt_tokens = usage.prompt_tokens;
-        stats.completion_tokens = usage.completion_tokens;
-    }
+    stats.prompt_tokens = prompt_tokens;
+    stats.completion_tokens = completion_tokens;
 
     let raw_agent = result.agent.clone().unwrap_or_else(|| def.id.to_owned());
     for raw in &result.findings {
@@ -238,18 +242,66 @@ pub fn run_specialist(
             agent: def.id.to_owned(),
             findings: output.findings.len(),
             questions: output.questions.len(),
+            prompt_tokens: output.stats.prompt_tokens,
+            completion_tokens: output.stats.completion_tokens,
+            latency_ms: output.stats.latency_ms,
+            attempts: output.stats.attempts,
         })?;
     }
     Ok(output)
+}
+
+/// Keep cumulative token usage across an agent's LLM rounds.
+pub(crate) fn accumulate_usage(
+    prompt_tokens: &mut Option<u64>,
+    completion_tokens: &mut Option<u64>,
+    usage: &Option<crate::llm::openai::Usage>,
+) {
+    if let Some(usage) = usage {
+        if let Some(prompt) = usage.prompt_tokens {
+            *prompt_tokens = Some(prompt_tokens.unwrap_or(0) + prompt);
+        }
+        if let Some(completion) = usage.completion_tokens {
+            *completion_tokens = Some(completion_tokens.unwrap_or(0) + completion);
+        }
+    }
+}
+
+/// Report one round's token usage to the event stream as soon as the
+/// round returns, so monitors can update while the agent is running.
+pub(crate) fn emit_usage(
+    events: Option<&Sender<ReviewEvent>>,
+    agent: &str,
+    usage: &Option<crate::llm::openai::Usage>,
+) {
+    if let Some(tx) = events
+        && let Some(usage) = usage
+    {
+        let _ = tx.send(ReviewEvent::AgentUsage {
+            agent: agent.to_owned(),
+            prompt_tokens: usage.prompt_tokens,
+            completion_tokens: usage.completion_tokens,
+        });
+    }
 }
 
 fn attempt_round(
     client: &LlmClient,
     def: &AgentDefinition,
     user_message: &str,
+    events: Option<&Sender<ReviewEvent>>,
 ) -> anyhow::Result<(Result<validate::RawSubAgentResult, String>, LlmOutput)> {
     let messages = [ChatMessage::system(def.system_prompt), ChatMessage::user(user_message)];
-    let reply = client.complete(&messages)?;
+    let retry_hook = |attempt: u32, error: &LlmError| {
+        if let Some(tx) = events {
+            let _ = tx.send(ReviewEvent::AgentRetrying {
+                agent: def.id.to_owned(),
+                attempt,
+                error: error.to_string(),
+            });
+        }
+    };
+    let reply = client.complete(&messages, Some(&retry_hook))?;
     Ok((validate::parse_reply(&reply.content), reply))
 }
 
