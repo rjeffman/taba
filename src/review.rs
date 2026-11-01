@@ -14,7 +14,9 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use git2::Repository;
 use ratatui::style::Color;
-use reviewer::{self, Config as ReviewerConfig, Finding, Question, ReviewEvent, ReviewRequest, Severity};
+use reviewer::{
+    self, Config as ReviewerConfig, Finding, Question, ReviewEvent, ReviewRequest, Severity,
+};
 
 use crate::{App, Modal, Pane, PrData};
 
@@ -52,8 +54,11 @@ pub struct ReviewState {
     pub questions: Vec<Question>,
     pub summary: String,
     pub report_markdown: String,
-    /// Selected finding in the results modal.
+    /// Selected entry (finding or question) in the results modal.
     pub findings_selection: usize,
+    /// Whether the results modal shows the selected entry's detail
+    /// instead of the list.
+    pub detail_open: bool,
     /// Where the last report save wrote, for the status line.
     pub saved_to: Option<String>,
     /// Sanitized request/config context captured for a failed review.
@@ -108,7 +113,12 @@ struct AgentProgress {
 }
 
 impl ReviewState {
-    fn begin(&mut self, scope: String, enabled_agents: Vec<String>, receiver: Receiver<ReviewEvent>) {
+    fn begin(
+        &mut self,
+        scope: String,
+        enabled_agents: Vec<String>,
+        receiver: Receiver<ReviewEvent>,
+    ) {
         self.receiver = Some(receiver);
         self.scope = scope;
         self.status = ReviewStatus::Running;
@@ -116,7 +126,7 @@ impl ReviewState {
         self.questions.clear();
         self.summary.clear();
         self.report_markdown.clear();
-        self.findings_selection = 0;
+        self.detail_open = false;
         self.saved_to = None;
         self.diagnostic_context = None;
         self.diagnostic_report = None;
@@ -185,7 +195,11 @@ impl ReviewState {
                             self.agent_starts.insert(agent.clone(), Instant::now());
                             self.agent_round_done.remove(agent);
                         }
-                        ReviewEvent::AgentRetrying { agent, attempt, error } => {
+                        ReviewEvent::AgentRetrying {
+                            agent,
+                            attempt,
+                            error,
+                        } => {
                             self.agent_retries
                                 .insert(agent.clone(), (*attempt, error.clone()));
                             // A retry means a new request is in flight.
@@ -193,8 +207,13 @@ impl ReviewState {
                             self.agent_streaming.remove(agent);
                             self.agent_stream_started.remove(agent);
                         }
-                        ReviewEvent::AgentStreaming { agent, content_chars, reasoning_chars } => {
-                            self.agent_streaming.insert(agent.clone(), (*content_chars, *reasoning_chars));
+                        ReviewEvent::AgentStreaming {
+                            agent,
+                            content_chars,
+                            reasoning_chars,
+                        } => {
+                            self.agent_streaming
+                                .insert(agent.clone(), (*content_chars, *reasoning_chars));
                             self.agent_stream_started
                                 .entry(agent.clone())
                                 .or_insert_with(Instant::now);
@@ -209,7 +228,9 @@ impl ReviewState {
                             self.agent_round_done.insert(agent.clone(), ());
                             self.agent_streaming.remove(agent);
                             self.agent_stream_started.remove(agent);
-                            if let (Some(prompt), Some(completion)) = (*prompt_tokens, *completion_tokens) {
+                            if let (Some(prompt), Some(completion)) =
+                                (*prompt_tokens, *completion_tokens)
+                            {
                                 let entry = self
                                     .agent_live_tokens
                                     .entry(agent.clone())
@@ -286,7 +307,10 @@ impl ReviewState {
                             self.receiver = None;
                         }
                     }
-                    if matches!(event, ReviewEvent::Finished { .. } | ReviewEvent::Failed { .. }) {
+                    if matches!(
+                        event,
+                        ReviewEvent::Finished { .. } | ReviewEvent::Failed { .. }
+                    ) {
                         terminal = Some(event);
                     }
                 }
@@ -357,7 +381,10 @@ impl ReviewState {
                 format!("  · {}", parts.join(" · "))
             }
         };
-        for def in reviewer::registry().into_iter().filter(|def| self.agent_enabled(def.id)) {
+        for def in reviewer::registry()
+            .into_iter()
+            .filter(|def| self.agent_enabled(def.id))
+        {
             let line = if let Some(progress) = self.agent_counts.get(def.id) {
                 if let (Some(prompt), Some(completion)) =
                     (progress.prompt_tokens, progress.completion_tokens)
@@ -501,7 +528,11 @@ impl ReviewState {
             .agent_retries
             .iter()
             .map(|(agent, (attempt, error))| {
-                let label = if agent == SYNTHESIZER_KEY { "synthesizer" } else { agent.as_str() };
+                let label = if agent == SYNTHESIZER_KEY {
+                    "synthesizer"
+                } else {
+                    agent.as_str()
+                };
                 let mut reason = error.lines().next().unwrap_or("").to_owned();
                 if reason.len() > 48 {
                     truncate_utf8(&mut reason, 48);
@@ -548,7 +579,9 @@ impl ReviewState {
                 if short.len() > 90 {
                     truncate_utf8(&mut short, 90);
                 }
-                Some(format!("review failed · {short} · r details · Ctrl+R retry"))
+                Some(format!(
+                    "review failed · {short} · r details · Ctrl+R retry"
+                ))
             }
             ReviewStatus::Cancelled => Some("review cancelled · Ctrl+R restart".to_owned()),
         }
@@ -568,64 +601,124 @@ impl ReviewState {
             .max_by_key(|severity| severity.rank())
     }
 
-    /// Body of the findings modal, with the selection marked.
+    /// Findings and questions as one navigable list of entries.
+    pub fn entries(&self) -> Vec<Entry<'_>> {
+        let mut entries: Vec<Entry<'_>> = self.findings.iter().map(Entry::Finding).collect();
+        entries.extend(self.questions.iter().map(Entry::Question));
+        entries
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.findings.len() + self.questions.len()
+    }
+
+    /// Body of the findings modal list view.
     pub fn modal_message(&self) -> String {
         let mut out = String::new();
         out.push_str(&self.summary);
         out.push_str("\n\n");
-        if self.findings.is_empty() {
-            out.push_str("No findings.\n");
+        if self.entry_count() == 0 {
+            out.push_str("No findings or questions.\n");
         } else {
-            out.push_str(&format!("Findings ({}):\n", self.findings.len()));
-            for (index, finding) in self.findings.iter().enumerate() {
-                let marker = if index == self.findings_selection { ">" } else { " " };
-                out.push_str(&format!(
-                    "{marker} {}. [{}] {}\n",
-                    index + 1,
-                    finding.severity,
-                    finding.title
-                ));
-                out.push_str(&format!(
-                    "     {}:{} · confidence {} · sources: {}\n",
-                    finding.file,
-                    finding.line,
-                    finding.confidence,
-                    finding.sources.join(", ")
-                ));
-                out.push_str(&format!("     {}\n", finding.problem));
-                out.push_str(&format!("     → {}\n", finding.recommendation));
-                if let Some(patch) = &finding.patch {
-                    out.push_str("     patch:\n");
-                    for line in patch.lines() {
-                        out.push_str(&format!("     {line}\n"));
+            for (index, entry) in self.entries().iter().enumerate() {
+                let marker = if index == self.findings_selection {
+                    ">"
+                } else {
+                    " "
+                };
+                match entry {
+                    Entry::Finding(finding) => {
+                        out.push_str(&format!(
+                            "{marker} {}. [{}] {}\n",
+                            index + 1,
+                            finding.severity,
+                            finding.title
+                        ));
+                        out.push_str(&format!(
+                            "     {}:{} · confidence {} · sources: {}\n",
+                            finding.file,
+                            finding.line,
+                            finding.confidence,
+                            finding.sources.join(", ")
+                        ));
+                    }
+                    Entry::Question(question) => {
+                        out.push_str(&format!(
+                            "{marker} {}. [question] {}\n",
+                            index + 1,
+                            question.title
+                        ));
+                        if let Some(file) = &question.file {
+                            let line = question.line.map(|l| format!(":{l}")).unwrap_or_default();
+                            out.push_str(&format!("     {file}{line}\n"));
+                        }
                     }
                 }
             }
         }
-        if !self.questions.is_empty() {
-            out.push_str(&format!("\nQuestions ({}):\n", self.questions.len()));
-            for (index, question) in self.questions.iter().enumerate() {
-                out.push_str(&format!("  {}. {}\n", index + 1, question.title));
+        out.push_str("\n↑/↓ select · Enter details · s save report · Esc close");
+        out
+    }
+
+    /// Body of the detail view for the selected entry.
+    pub fn detail_message(&self) -> String {
+        let entries = self.entries();
+        let Some(entry) = entries.get(self.findings_selection) else {
+            return String::from("No selection.");
+        };
+        let mut out = String::new();
+        match entry {
+            Entry::Finding(finding) => {
+                out.push_str(&format!("[{}] {}\n", finding.severity, finding.title));
+                out.push_str(&format!(
+                    "\n{}:{} · confidence {} · {}\n",
+                    finding.file,
+                    finding.line,
+                    finding.confidence,
+                    finding.category.as_str()
+                ));
+                out.push_str(&format!("\nProblem\n{}\n", finding.problem));
+                out.push_str(&format!("\nImpact\n{}\n", finding.impact));
+                out.push_str(&format!("\nEvidence\n{}\n", finding.evidence));
+                out.push_str(&format!("\nRecommendation\n{}\n", finding.recommendation));
+                out.push_str(&format!("\nSources: {}\n", finding.sources.join(", ")));
+                if let Some(patch) = &finding.patch {
+                    out.push_str("\nPatch\n");
+                    for line in patch.lines() {
+                        out.push_str(&format!("  {line}\n"));
+                    }
+                }
+            }
+            Entry::Question(question) => {
+                out.push_str(&format!("[question] {}\n", question.title));
                 if let Some(file) = &question.file {
                     let line = question.line.map(|l| format!(":{l}")).unwrap_or_default();
-                    out.push_str(&format!("     {file}{line}\n"));
+                    out.push_str(&format!("\n{file}{line}\n"));
                 }
-                out.push_str(&format!("     {}\n", question.problem));
+                out.push_str(&format!("\nQuestion\n{}\n", question.problem));
             }
         }
-        out.push_str("\n↑/↓ select · Enter jump to line · s save report · Esc close");
+        out.push_str("\n↑/↓ scroll · Enter jump to line · Esc back to list");
         out
     }
 
     fn move_selection(&mut self, offset: isize) {
-        if self.findings.is_empty() {
+        let count = self.entry_count();
+        if count == 0 {
             return;
         }
         let next = (self.findings_selection as isize)
             .saturating_add(offset)
-            .clamp(0, self.findings.len() as isize - 1) as usize;
+            .clamp(0, count as isize - 1) as usize;
         self.findings_selection = next;
     }
+}
+
+/// One selectable row of the results modal: a finding or a question.
+#[derive(Debug, Clone, Copy)]
+pub enum Entry<'a> {
+    Finding(&'a Finding),
+    Question(&'a Question),
 }
 
 pub fn severity_color(severity: Severity) -> Color {
@@ -654,10 +747,7 @@ fn pr_unified_diff(pr: &PrData) -> Result<String> {
     for file in &pr.files {
         let Some(patch) = &file.patch else { continue };
         let old = file.previous_filename.as_deref().unwrap_or(&file.filename);
-        out.push_str(&format!(
-            "diff --git a/{old} b/{}\n",
-            file.filename
-        ));
+        out.push_str(&format!("diff --git a/{old} b/{}\n", file.filename));
         if file.status == "added" {
             out.push_str("new file mode 100644\n");
             out.push_str(&format!("--- /dev/null\n+++ b/{}\n", file.filename));
@@ -684,7 +774,9 @@ fn diff_to_text(diff: &git2::Diff<'_>) -> Result<String> {
     let mut out = String::new();
     for index in 0..diff.deltas().len() {
         let mut patch = git2::Patch::from_diff(diff, index)?;
-        let Some(patch) = patch.as_mut() else { continue };
+        let Some(patch) = patch.as_mut() else {
+            continue;
+        };
         let buffer = patch.to_buf()?;
         out.push_str(&String::from_utf8_lossy(&buffer));
     }
@@ -724,7 +816,8 @@ impl App {
         if self.review.is_running() {
             return;
         }
-        self.review.diagnostic_context = Some(self.diagnostic_context(repo, None, 0, 0, None, None));
+        self.review.diagnostic_context =
+            Some(self.diagnostic_context(repo, None, 0, 0, None, None));
         self.review.diagnostic_report = None;
         self.review.diagnostic_saved_to = None;
         if let Err(err) = self.begin_review(repo) {
@@ -789,7 +882,12 @@ impl App {
             .workdir()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| repo.path().to_path_buf());
-        let request = ReviewRequest { diff_text, repository, config, agents: None };
+        let request = ReviewRequest {
+            diff_text,
+            repository,
+            config,
+            agents: None,
+        };
 
         let (sender, receiver) = std::sync::mpsc::channel();
         self.review.begin(scope.clone(), enabled_agents, receiver);
@@ -928,9 +1026,7 @@ impl App {
                 if let Some(progress) = self.review.agent_counts.get(&id) {
                     report.push_str(&format!(
                         "Agent {id}: finished ({} finding(s), {} question(s), {} attempt(s))\n",
-                        progress.findings,
-                        progress.questions,
-                        progress.attempts
+                        progress.findings, progress.questions, progress.attempts
                     ));
                 } else if self.review.agents_running.contains(&id) {
                     report.push_str(&format!("Agent {id}: running when failure surfaced\n"));
@@ -941,7 +1037,10 @@ impl App {
             report.push_str(&format!(
                 "Synthesizer: {}\n",
                 if self.review.synthesis_progress.attempts > 0 {
-                    format!("finished ({} attempt(s))", self.review.synthesis_progress.attempts)
+                    format!(
+                        "finished ({} attempt(s))",
+                        self.review.synthesis_progress.attempts
+                    )
                 } else if self.review.synthesis_running {
                     "running when failure surfaced".to_owned()
                 } else {
@@ -1001,45 +1100,65 @@ impl App {
         if let Some(config) = config {
             out.push_str(&format!(
                 "\nConfiguration file: {}\n",
-                config
-                    .source
-                    .as_ref()
-                    .map_or_else(|| "<defaults/environment>".to_owned(), |path| path.display().to_string())
+                config.source.as_ref().map_or_else(
+                    || "<defaults/environment>".to_owned(),
+                    |path| path.display().to_string()
+                )
             ));
             let base_url = provider
                 .map(|(llm, _)| llm.base_url.as_str())
                 .or(config.base_url.as_deref());
             if let Some(base_url) = base_url {
                 let endpoint = reviewer::llm::openai::chat_url(base_url);
-                out.push_str(&format!("Provider endpoint: {}\n", sanitized_endpoint(&endpoint)));
+                out.push_str(&format!(
+                    "Provider endpoint: {}\n",
+                    sanitized_endpoint(&endpoint)
+                ));
             } else {
                 out.push_str("Provider endpoint: <not configured>\n");
             }
             out.push_str(&format!(
                 "Default model: {}\nSpecialist model: {}\nSynthesizer model: {}\n",
-                config.default_model.as_deref().unwrap_or("<provider default>"),
+                config
+                    .default_model
+                    .as_deref()
+                    .unwrap_or("<provider default>"),
                 provider
                     .map(|(llm, _)| llm.model.as_deref().unwrap_or("<provider default>"))
                     .or(config.specialist_model.as_deref())
                     .unwrap_or("<provider default>"),
                 config.synthesizer_model.as_deref().unwrap_or_else(|| {
-                    config.default_model.as_deref().unwrap_or("<provider default>")
+                    config
+                        .default_model
+                        .as_deref()
+                        .unwrap_or("<provider default>")
                 })
             ));
             let overrides = config
                 .agents
                 .iter()
-                .filter_map(|(id, agent)| agent.model.as_deref().map(|model| format!("{id}={model}")))
+                .filter_map(|(id, agent)| {
+                    agent.model.as_deref().map(|model| format!("{id}={model}"))
+                })
                 .collect::<Vec<_>>();
             if !overrides.is_empty() {
-                out.push_str(&format!("Agent model overrides: {}\n", overrides.join(", ")));
+                out.push_str(&format!(
+                    "Agent model overrides: {}\n",
+                    overrides.join(", ")
+                ));
             }
             let auth_sources = [
-                config.api_key_env.as_deref().map(|name| format!("environment variable `{name}` (value omitted)")),
+                config
+                    .api_key_env
+                    .as_deref()
+                    .map(|name| format!("environment variable `{name}` (value omitted)")),
                 config.api_key_keyring.as_deref().map(|service| {
                     format!(
                         "keyring service `{service}` / account `{}` (value omitted)",
-                        config.api_key_keyring_account.as_deref().unwrap_or("api_key")
+                        config
+                            .api_key_keyring_account
+                            .as_deref()
+                            .unwrap_or("api_key")
                     )
                 }),
             ]
@@ -1057,7 +1176,11 @@ impl App {
             if let Some((_, resolved)) = provider {
                 out.push_str(&format!(
                     "Credential resolution: {} (value omitted)\n",
-                    if resolved { "available" } else { "not available" }
+                    if resolved {
+                        "available"
+                    } else {
+                        "not available"
+                    }
                 ));
             }
             out.push_str(&format!(
@@ -1069,7 +1192,13 @@ impl App {
             ));
             let enabled = reviewer::registry()
                 .into_iter()
-                .filter(|agent| config.agents.get(agent.id).and_then(|cfg| cfg.enabled).unwrap_or(true))
+                .filter(|agent| {
+                    config
+                        .agents
+                        .get(agent.id)
+                        .and_then(|cfg| cfg.enabled)
+                        .unwrap_or(true)
+                })
                 .map(|agent| agent.id)
                 .collect::<Vec<_>>();
             out.push_str(&format!("Enabled agents: {}\n", enabled.join(", ")));
@@ -1083,6 +1212,7 @@ impl App {
         if !self.review.has_results() {
             return;
         }
+        self.review.detail_open = false;
         self.modal = Some(Modal {
             title: format!("{} · {}", FINDINGS_MODAL_PREFIX, self.review.scope),
             message: self.review.modal_message(),
@@ -1093,9 +1223,19 @@ impl App {
         });
     }
 
-    /// Selection movement inside the findings modal; keeps the selected
-    /// finding visible in the scroll window.
+    /// Selection movement inside the findings modal list; keeps the
+    /// selected entry visible in the scroll window.
     pub fn move_review_selection(&mut self, offset: isize) {
+        if self.review.detail_open {
+            if let Some(modal) = &mut self.modal {
+                modal.scroll = if offset < 0 {
+                    modal.scroll.saturating_sub(1)
+                } else {
+                    modal.scroll.saturating_add(1)
+                };
+            }
+            return;
+        }
         self.review.move_selection(offset);
         if self.review_modal_open() {
             if let Some(modal) = &mut self.modal {
@@ -1106,13 +1246,56 @@ impl App {
         }
     }
 
-    /// Jump the code pane to the selected finding's file and line.
+    /// Open the detail view for the selected entry; returns false when
+    /// the modal is not the findings modal.
+    pub fn open_review_detail(&mut self) {
+        if !self.review_modal_open() {
+            return;
+        }
+        if self.review.detail_open {
+            return;
+        }
+        self.review.detail_open = true;
+        if let Some(modal) = &mut self.modal {
+            modal.message = self.review.detail_message();
+            modal.scroll = 0;
+        }
+    }
+
+    /// Leave the detail view and return to the list; returns false when
+    /// there is no detail to leave.
+    pub fn close_review_detail(&mut self) -> bool {
+        if !self.review_modal_open() || !self.review.detail_open {
+            return false;
+        }
+        self.review.detail_open = false;
+        if let Some(modal) = &mut self.modal {
+            modal.message = self.review.modal_message();
+            modal.scroll = 0;
+        }
+        true
+    }
+
+    /// Jump the code pane to the selected entry's file and line.
     pub fn jump_to_review_finding(&mut self, repo: &Repository) -> Result<()> {
-        let Some(finding) = self.review.findings.get(self.review.findings_selection) else {
-            return Ok(());
+        let entry = self
+            .review
+            .entries()
+            .into_iter()
+            .nth(self.review.findings_selection);
+        let (finding_file, finding_line) = match entry {
+            Some(Entry::Finding(finding)) => (finding.file.clone(), finding.line),
+            Some(Entry::Question(question)) => {
+                let Some(file) = question.file.clone() else {
+                    return Ok(());
+                };
+                let Some(line) = question.line else {
+                    return Ok(());
+                };
+                (file, line)
+            }
+            None => return Ok(()),
         };
-        let finding_file = finding.file.clone();
-        let finding_line = finding.line;
         if let Some(position) = self.files.iter().position(|file| {
             file.path == finding_file
                 || file.path.ends_with(&format!("/{finding_file}"))
@@ -1131,7 +1314,7 @@ impl App {
             .position(|row| row.modified_number == Some(finding_line as usize))
         {
             self.selected_code_row = row;
-            // Keep the finding third from the top, like the code pane.
+            // Keep the entry's line third from the top, like the code pane.
             self.diff_vertical = row.saturating_sub(2) as u16;
         }
         self.active_pane = Pane::Code;
@@ -1168,12 +1351,10 @@ mod tests {
 
     impl TempRepo {
         fn new() -> Self {
-            static NEXT_ID: std::sync::atomic::AtomicU64 =
-                std::sync::atomic::AtomicU64::new(0);
+            static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let path =
-                std::env::temp_dir()
-                    .join(format!("cr-tui-review-{}-{id}", std::process::id()));
+                std::env::temp_dir().join(format!("cr-tui-review-{}-{id}", std::process::id()));
             std::fs::create_dir_all(&path).unwrap();
             Self { path }
         }
@@ -1232,7 +1413,11 @@ mod tests {
     impl Transport for TwoStepTransport {
         fn send(&self, _url: &str, _body: &str) -> Result<String, LlmError> {
             let step = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let content = if step == 0 { &self.specialist } else { &self.synthesizer };
+            let content = if step == 0 {
+                &self.specialist
+            } else {
+                &self.synthesizer
+            };
             Ok(serde_json::json!({
                 "model": "test-model",
                 "choices": [{"index": 0, "message": {"content": content}, "finish_reason": "stop"}]
@@ -1302,7 +1487,9 @@ mod tests {
             .send(ReviewEvent::Started { files: 2, hunks: 3 })
             .unwrap();
         sender
-            .send(ReviewEvent::AgentStarted { agent: "correctness".to_owned() })
+            .send(ReviewEvent::AgentStarted {
+                agent: "correctness".to_owned(),
+            })
             .unwrap();
         sender
             .send(ReviewEvent::AgentStreaming {
@@ -1315,18 +1502,20 @@ mod tests {
 
         // Streaming progress replaces "waiting for model" while deltas
         // are arriving.
-        assert!(app
-            .modal
-            .as_ref()
-            .unwrap()
-            .message
-            .contains("thinking… 40 tok"));
-        assert!(!app
-            .modal
-            .as_ref()
-            .unwrap()
-            .message
-            .contains("waiting for model"));
+        assert!(
+            app.modal
+                .as_ref()
+                .unwrap()
+                .message
+                .contains("thinking… 40 tok")
+        );
+        assert!(
+            !app.modal
+                .as_ref()
+                .unwrap()
+                .message
+                .contains("waiting for model")
+        );
 
         sender
             .send(ReviewEvent::AgentRetrying {
@@ -1340,23 +1529,26 @@ mod tests {
         // Retry progress is visible on the running line and in the
         // status line (which is all the user sees after hiding the
         // modal with Esc), then cleared once a round succeeds.
-        assert!(app
-            .modal
-            .as_ref()
-            .unwrap()
-            .message
-            .contains("retrying after attempt 1: provider returned HTTP 504"));
-        assert!(app
-            .modal
-            .as_ref()
-            .unwrap()
-            .message
-            .contains("waiting for model"));
-        assert!(app
-            .review
-            .status_line()
-            .unwrap()
-            .contains("retrying: correctness retry 1 (provider returned HTTP 504)"));
+        assert!(
+            app.modal
+                .as_ref()
+                .unwrap()
+                .message
+                .contains("retrying after attempt 1: provider returned HTTP 504")
+        );
+        assert!(
+            app.modal
+                .as_ref()
+                .unwrap()
+                .message
+                .contains("waiting for model")
+        );
+        assert!(
+            app.review
+                .status_line()
+                .unwrap()
+                .contains("retrying: correctness retry 1 (provider returned HTTP 504)")
+        );
 
         sender
             .send(ReviewEvent::AgentUsage {
@@ -1391,9 +1583,7 @@ mod tests {
                 attempts: 2,
             })
             .unwrap();
-        sender
-            .send(ReviewEvent::ContextStarted)
-            .unwrap();
+        sender.send(ReviewEvent::ContextStarted).unwrap();
         sender
             .send(ReviewEvent::ContextFinished {
                 expanded_files: 4,
@@ -1409,7 +1599,11 @@ mod tests {
         assert!(modal.message.contains("2 finding(s) · 1 question(s)"));
         assert!(modal.message.contains("1000+200 tok"));
         assert!(modal.message.contains("12.34s · 2 tries"));
-        assert!(modal.message.contains("tokens so far: 1200 (1000 prompt · 200 completion)"));
+        assert!(
+            modal
+                .message
+                .contains("tokens so far: 1200 (1000 prompt · 200 completion)")
+        );
         assert!(modal.message.contains("4 file(s) expanded · 1 truncated"));
         // Disabled agents are neither queued nor listed; enabled ones are.
         assert!(!modal.message.contains("tests"));
@@ -1425,7 +1619,9 @@ mod tests {
 
         // A failure replaces the progress modal with full diagnostics.
         sender
-            .send(ReviewEvent::Failed { error: "boom".to_owned() })
+            .send(ReviewEvent::Failed {
+                error: "boom".to_owned(),
+            })
             .unwrap();
         app.poll_review();
         assert!(app.failure_modal_open());
@@ -1457,12 +1653,19 @@ mod tests {
             reviewer::run_review_with_clients(&request(diff.clone()), scripted_clients(), None)
                 .unwrap();
 
-        let equivalent = "--- a/tracked.txt\n+++ b/tracked.txt\n@@ -1 +1 @@\n-before\n+committed version\n";
-        let file_outcome =
-            reviewer::run_review_with_clients(&request(equivalent.to_owned()), scripted_clients(), None)
-                .unwrap();
+        let equivalent =
+            "--- a/tracked.txt\n+++ b/tracked.txt\n@@ -1 +1 @@\n-before\n+committed version\n";
+        let file_outcome = reviewer::run_review_with_clients(
+            &request(equivalent.to_owned()),
+            scripted_clients(),
+            None,
+        )
+        .unwrap();
 
-        assert_eq!(finding_signature(&tui_outcome), finding_signature(&file_outcome));
+        assert_eq!(
+            finding_signature(&tui_outcome),
+            finding_signature(&file_outcome)
+        );
         assert_eq!(tui_outcome.report.findings.len(), 1);
         assert_eq!(tui_outcome.report.findings[0].file, "tracked.txt");
     }
@@ -1484,10 +1687,18 @@ mod tests {
         std::env::set_current_dir(original_dir).unwrap();
         assert!(!app.review.is_running());
         app.poll_review();
-        assert!(matches!(&app.review.status, ReviewStatus::Failed(error) if error.contains("base URL")));
+        assert!(
+            matches!(&app.review.status, ReviewStatus::Failed(error) if error.contains("base URL"))
+        );
         assert!(app.review.status_line().unwrap().contains("r details"));
         assert!(app.failure_modal_open());
-        assert!(app.modal.as_ref().unwrap().message.contains("Provider endpoint"));
+        assert!(
+            app.modal
+                .as_ref()
+                .unwrap()
+                .message
+                .contains("Provider endpoint")
+        );
         assert!(app.modal.as_ref().unwrap().message.contains("base URL"));
 
         // Cancel path: begin a fake running review, then cancel.
@@ -1508,10 +1719,8 @@ mod tests {
         config.api_key_env = Some("ENMAAS_TOKEN".to_owned());
         config.default_model = Some("gateway/model".to_owned());
         config.specialist_model = Some("gateway/model".to_owned());
-        let llm_config = reviewer::LlmConfig::new(
-            config.base_url.as_deref().unwrap(),
-            "gateway/model",
-        );
+        let llm_config =
+            reviewer::LlmConfig::new(config.base_url.as_deref().unwrap(), "gateway/model");
         let context = app.diagnostic_context(
             &repo,
             Some("PULL REQUEST"),
@@ -1529,8 +1738,12 @@ mod tests {
         assert!(report.contains("gateway/model"));
         assert!(report.contains("HTTP 401"));
         assert!(!report.contains("secret"));
-        assert!(!sanitized_endpoint("https://user:secret@example.test/v1/chat/completions?token=hidden")
-            .contains("hidden"));
+        assert!(
+            !sanitized_endpoint(
+                "https://user:secret@example.test/v1/chat/completions?token=hidden"
+            )
+            .contains("hidden")
+        );
 
         app.save_review_diagnostics(&repo).unwrap();
         let path = repo.workdir().unwrap().join(DIAGNOSTICS_FILE_NAME);
@@ -1569,22 +1782,51 @@ mod tests {
 
         app.open_findings_modal();
         assert!(app.review_modal_open());
-        assert!(app.review.modal_message().contains("> 1. [high] Tracked rewrite"));
         let message = app.review.modal_message();
-        assert!(message.contains("patch:"));
-        assert!(message.contains("@@ -1,2 +1,2 @@"));
-        assert!(message.contains("-old line"));
-        assert!(message.contains("+new line"));
+        // The list shows one line per entry; details live in the detail view.
+        assert!(!message.contains("patch:"));
+        assert!(message.contains("Enter details"));
+
+        // Enter opens the detail view for the selected entry.
+        app.open_review_detail();
+        let detail = app.review.detail_message();
+        assert!(detail.contains("[high] Tracked rewrite"));
+        assert!(detail.contains("Patch\n"));
+        assert!(detail.contains("@@ -1,2 +1,2 @@"));
+        assert!(detail.contains("-old line"));
+        assert!(detail.contains("+new line"));
+        assert_eq!(app.modal.as_ref().unwrap().message, detail);
+
+        // Esc returns to the list; a second Esc closes the modal.
+        assert!(app.close_review_detail());
+        assert!(!app.review.detail_open);
+        assert_eq!(
+            app.modal.as_ref().unwrap().message,
+            app.review.modal_message()
+        );
+        app.open_findings_modal();
 
         let backend = ratatui::backend::TestBackend::new(140, 40);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
-        terminal
-            .draw(|frame| crate::draw(frame, &mut app))
-            .unwrap();
+        terminal.draw(|frame| crate::draw(frame, &mut app)).unwrap();
         let buffer = terminal.backend().buffer().clone();
         let text: String = buffer.content().iter().map(|c| c.symbol()).collect();
         assert!(text.contains("Review findings"));
         assert!(text.contains("[high] Tracked rewrite"));
+
+        // The detail view renders within the modal frame.
+        app.open_review_detail();
+        terminal.draw(|frame| crate::draw(frame, &mut app)).unwrap();
+        let detail_text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(detail_text.contains("Recommendation"));
+        assert!(detail_text.contains("Esc back to list"));
+        app.close_review_detail();
 
         // Marker: the finding's line shows a severity marker in the code pane.
         app.modal = None;
@@ -1596,9 +1838,20 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(marker_text.contains("⚠"), "severity marker must render in the code pane");
-        assert!(app.review.finding_severity("tracked.txt", Some(1)).is_some());
-        assert!(app.review.finding_severity("tracked.txt", Some(9)).is_none());
+        assert!(
+            marker_text.contains("⚠"),
+            "severity marker must render in the code pane"
+        );
+        assert!(
+            app.review
+                .finding_severity("tracked.txt", Some(1))
+                .is_some()
+        );
+        assert!(
+            app.review
+                .finding_severity("tracked.txt", Some(9))
+                .is_none()
+        );
         assert_eq!(severity_color(Severity::High), Color::Red);
     }
 
@@ -1628,7 +1881,112 @@ mod tests {
         assert!(app.modal.is_none());
         assert_eq!(app.active_pane, Pane::Code);
         assert_eq!(
-            app.diff_rows.get(app.selected_code_row).and_then(|row| row.modified_number),
+            app.diff_rows
+                .get(app.selected_code_row)
+                .and_then(|row| row.modified_number),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn questions_are_selectable_and_jump_from_their_detail() {
+        let (_temp, repo) = test_repo();
+        let mut app = App::new(&repo, None).unwrap();
+        app.move_selection(1, &repo).unwrap(); // STAGED: files and rows exist
+        app.review.status = ReviewStatus::Finished;
+        app.review.findings = vec![Finding {
+            title: "F".to_owned(),
+            severity: Severity::Low,
+            confidence: reviewer::Confidence::High,
+            file: "tracked.txt".to_owned(),
+            line: 1,
+            category: reviewer::FindingCategory::CausedByPatch,
+            problem: "p".to_owned(),
+            impact: "i".to_owned(),
+            evidence: "committed version".to_owned(),
+            recommendation: "r".to_owned(),
+            sources: vec!["correctness".to_owned()],
+            patch: None,
+        }];
+        app.review.questions = vec![Question {
+            title: "Why rewrite?".to_owned(),
+            file: Some("tracked.txt".to_owned()),
+            line: Some(1),
+            problem: "Is the rewrite intentional?".to_owned(),
+        }];
+        app.open_findings_modal();
+
+        // The list interleaves findings and questions; Down moves from
+        // the finding to the question.
+        let list = app.review.modal_message();
+        assert!(list.contains("> 1. [low] F\n"));
+        assert!(list.contains("  2. [question] Why rewrite?"));
+        app.move_review_selection(1);
+        assert!(
+            app.review
+                .modal_message()
+                .contains("> 2. [question] Why rewrite?")
+        );
+
+        // The question's detail shows its text; Enter jumps to its line.
+        app.open_review_detail();
+        let detail = app.review.detail_message();
+        assert!(detail.contains("[question] Why rewrite?"));
+        assert!(detail.contains("Is the rewrite intentional?"));
+        assert!(detail.contains("tracked.txt:1"));
+        assert_eq!(app.modal.as_ref().unwrap().message, detail);
+
+        // Detail view scrolling moves the modal scroll, not the selection.
+        let scroll_before = app.modal.as_ref().unwrap().scroll;
+        app.move_review_selection(1);
+        app.move_review_selection(-1);
+        assert_eq!(app.review.findings_selection, 1);
+        assert_eq!(app.modal.as_ref().unwrap().scroll, scroll_before);
+
+        app.jump_to_review_finding(&repo).unwrap();
+        assert!(app.modal.is_none());
+        assert_eq!(app.active_pane, Pane::Code);
+        assert_eq!(
+            app.diff_rows
+                .get(app.selected_code_row)
+                .and_then(|row| row.modified_number),
+            Some(1)
+        );
+
+        // Drive the same flow through real key handling.
+        let (_temp, repo) = test_repo();
+        let mut app = App::new(&repo, None).unwrap();
+        app.move_selection(1, &repo).unwrap(); // STAGED: files and rows exist
+        app.review.status = ReviewStatus::Finished;
+        app.review.findings = Vec::new();
+        app.review.questions = vec![Question {
+            title: "Why rewrite?".to_owned(),
+            file: Some("tracked.txt".to_owned()),
+            line: Some(1),
+            problem: "Is the rewrite intentional?".to_owned(),
+        }];
+        app.open_findings_modal();
+        app.handle_key(crate::KeyCode::Down, &repo).unwrap(); // no-op: one entry
+        app.handle_key(crate::KeyCode::Enter, &repo).unwrap();
+        assert!(app.review.detail_open);
+        let detail_scroll = app.modal.as_ref().unwrap().scroll;
+        app.handle_key(crate::KeyCode::Down, &repo).unwrap();
+        app.handle_key(crate::KeyCode::PageDown, &repo).unwrap();
+        assert!(app.modal.as_ref().unwrap().scroll > detail_scroll);
+        app.handle_key(crate::KeyCode::Esc, &repo).unwrap();
+        assert!(!app.review.detail_open);
+        assert_eq!(
+            app.modal.as_ref().unwrap().message,
+            app.review.modal_message()
+        );
+        app.handle_key(crate::KeyCode::Enter, &repo).unwrap();
+        app.handle_key(crate::KeyCode::Enter, &repo).unwrap();
+        assert!(app.modal.is_none());
+        assert_eq!(app.active_pane, Pane::Code);
+        assert_eq!(
+            app.diff_rows
+                .get(app.selected_code_row)
+                .and_then(|row| row.modified_number),
             Some(1)
         );
     }

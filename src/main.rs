@@ -936,7 +936,9 @@ impl App {
                     KeyCode::Char('s') => {
                         if let Err(err) = self.save_review_diagnostics(repo) {
                             if let Some(modal) = &mut self.modal {
-                                modal.message.push_str(&format!("\n\nCould not save diagnostics: {err:#}"));
+                                modal
+                                    .message
+                                    .push_str(&format!("\n\nCould not save diagnostics: {err:#}"));
                             }
                         }
                     }
@@ -965,26 +967,45 @@ impl App {
                 return Ok(false);
             }
             if self.review_modal_open() {
+                if self.review.detail_open {
+                    match code {
+                        KeyCode::Esc => {
+                            self.close_review_detail();
+                        }
+                        KeyCode::Up => self.move_review_selection(-1),
+                        KeyCode::Down => self.move_review_selection(1),
+                        KeyCode::Enter => self.jump_to_review_finding(repo)?,
+                        KeyCode::Char('s') => {
+                            if let Err(err) = self.save_review_report(repo) {
+                                self.review.fail_public(err.to_string());
+                            }
+                        }
+                        KeyCode::PageUp => {
+                            if let Some(modal) = &mut self.modal {
+                                modal.scroll = modal.scroll.saturating_sub(10);
+                            }
+                        }
+                        KeyCode::PageDown => {
+                            if let Some(modal) = &mut self.modal {
+                                modal.scroll = modal.scroll.saturating_add(10);
+                            }
+                        }
+                        _ => {}
+                    }
+                    return Ok(false);
+                }
                 match code {
                     KeyCode::Esc => self.modal = None,
                     KeyCode::Up => self.move_review_selection(-1),
                     KeyCode::Down => self.move_review_selection(1),
-                    KeyCode::Enter => self.jump_to_review_finding(repo)?,
+                    KeyCode::Enter => self.open_review_detail(),
                     KeyCode::Char('s') => {
                         if let Err(err) = self.save_review_report(repo) {
                             self.review.fail_public(err.to_string());
                         }
                     }
-                    KeyCode::PageUp => {
-                        if let Some(modal) = &mut self.modal {
-                            modal.scroll = modal.scroll.saturating_sub(10);
-                        }
-                    }
-                    KeyCode::PageDown => {
-                        if let Some(modal) = &mut self.modal {
-                            modal.scroll = modal.scroll.saturating_add(10);
-                        }
-                    }
+                    KeyCode::PageUp => self.move_review_selection(-10),
+                    KeyCode::PageDown => self.move_review_selection(10),
                     _ => {}
                 }
                 return Ok(false);
@@ -1136,7 +1157,7 @@ impl App {
                 mouse.kind,
                 MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
             ) && !modal.no_scroll
-            && point_in(modal_rect(areas.content), x, y)
+                && point_in(modal_rect(areas.content), x, y)
             {
                 modal.scroll = match mouse.kind {
                     MouseEventKind::ScrollUp => modal.scroll.saturating_sub(1),
@@ -2421,19 +2442,14 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &mut App) {
 /// Height of the pull-request header pane: a bordered pane with three
 /// content lines; none outside PR mode.
 fn pr_header_height(app: &App) -> u16 {
-    if app.pr.is_some() {
-        5
-    } else {
-        0
-    }
+    if app.pr.is_some() { 5 } else { 0 }
 }
 
 /// Pull-request information pane above the other panes: the same frame
 /// as regular panes, but with a light gray border and title ("AI
 /// Assisted Review") because it is never focusable — there is nothing
 /// to choose in it. Content: PR title, author / creation date / labels,
-/// and the pull-request URL (click to open). Bright text colors, no
-/// background fill.
+/// and the pull-request URL. Bright text colors, no background fill.
 fn draw_pr_header(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
     let Some(pr) = &app.pr else { return };
     let labels = if pr.labels.is_empty() {
@@ -2453,10 +2469,7 @@ fn draw_pr_header(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
     let inner = block.inner(area);
     let lines = vec![
         Line::from(vec![
-            Span::styled(
-                "PR: ",
-                Style::default().fg(Color::Gray),
-            ),
+            Span::styled("PR: ", Style::default().fg(Color::Gray)),
             Span::styled(
                 pr.title.clone(),
                 Style::default()
@@ -2469,7 +2482,7 @@ fn draw_pr_header(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
             Style::default().fg(Color::LightCyan),
         ),
         Line::styled(
-            format!("{}  (click to open)", pr.url),
+            format!("{}", pr.url),
             Style::default()
                 .fg(Color::LightBlue)
                 .add_modifier(Modifier::UNDERLINED),
@@ -2483,9 +2496,14 @@ fn draw_status_line(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
     let navigation: std::borrow::Cow<'static, str> = if app.selector.is_some() {
         "↑/↓ select PR · Enter review · Esc cancel".into()
     } else if !app.mouse_capture {
-        "terminal selection mode · drag to select, copy as usual · m re-enable mouse · Ctrl+C quit".into()
+        "terminal selection mode · drag to select, copy as usual · m re-enable mouse · Ctrl+C quit"
+            .into()
     } else if app.review_modal_open() {
-        "↑/↓ select finding · Enter jump · s save report · Page Up/Down page · Esc dismiss · Ctrl+C quit".into()
+        if app.review.detail_open {
+            "↑/↓ scroll · Enter jump · Page Up/Down page · Esc back to list · Ctrl+C quit".into()
+        } else {
+            "↑/↓ select entry · Enter details · s save report · Page Up/Down page · Esc dismiss · Ctrl+C quit".into()
+        }
     } else if let Some(review_status) = app.review.status_line() {
         std::borrow::Cow::Owned(review_status)
     } else if app.modal.is_some() {
@@ -2645,12 +2663,12 @@ fn draw_code_pane(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect, origina
                 // Review findings cite new-file lines: mark them on the
                 // modified side, colored by severity.
                 if !original {
-                    if let Some(severity) =
-                        app.review.finding_severity(path, row.modified_number)
-                    {
+                    if let Some(severity) = app.review.finding_severity(path, row.modified_number) {
                         spans.push(Span::styled(
                             " ⚠",
-                            Style::default().fg(review::severity_color(severity)).bg(background),
+                            Style::default()
+                                .fg(review::severity_color(severity))
+                                .bg(background),
                         ));
                     }
                 }
@@ -3111,7 +3129,11 @@ fn main() -> Result<()> {
     if auto_review && pr_number.is_none() {
         bail!("--review requires --pr NUM");
     }
-    run(&repo, repo_spec.map(|repo| (repo, pr_number, label)), auto_review)
+    run(
+        &repo,
+        repo_spec.map(|repo| (repo, pr_number, label)),
+        auto_review,
+    )
 }
 
 fn print_help() {
