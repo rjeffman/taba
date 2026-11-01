@@ -2766,8 +2766,8 @@ fn draw_modal(frame: &mut ratatui::Frame<'_>, modal: &Modal, area: Rect) {
     frame.render_widget(Clear, popup);
     let block = Block::default()
         .borders(Borders::ALL)
-        .style(Style::default().fg(Color::White).bg(Color::Rgb(20, 20, 20)))
-        .border_style(Style::default().fg(Color::Cyan))
+        .style(Style::default().fg(Color::White).bg(MODAL_BACKGROUND))
+        .border_style(Style::default().fg(Color::White))
         .title(format!(" {} ", modal.title));
     frame.render_widget(block.clone(), popup);
     let inner = block.inner(popup);
@@ -2781,17 +2781,20 @@ fn draw_modal(frame: &mut ratatui::Frame<'_>, modal: &Modal, area: Rect) {
         (inner, None)
     };
     let message = Paragraph::new(modal_lines(modal))
-        .style(Style::default().fg(Color::White).bg(Color::Rgb(20, 20, 20)))
+        .style(Style::default().fg(Color::White).bg(MODAL_BACKGROUND))
         .wrap(Wrap { trim: false })
         .scroll((modal.scroll, 0));
     frame.render_widget(message, message_area);
     if let Some(close_area) = close_area {
         let close = Paragraph::new("[Close]")
             .alignment(Alignment::Right)
-            .style(Style::default().fg(Color::White).bg(Color::Rgb(20, 20, 20)));
+            .style(Style::default().fg(Color::White).bg(MODAL_BACKGROUND));
         frame.render_widget(close, close_area);
     }
 }
+
+/// Modal background: light blue with bright white, non-bold text.
+const MODAL_BACKGROUND: Color = Color::LightBlue;
 
 fn modal_lines(modal: &Modal) -> Vec<Line<'static>> {
     let mut lines = Vec::new();

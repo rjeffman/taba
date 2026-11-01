@@ -1814,6 +1814,26 @@ mod tests {
         assert!(text.contains("Review findings"));
         assert!(text.contains("[high] Tracked rewrite"));
 
+        // Modal frames: light blue background, bright white non-bold text.
+        let modal_cells: Vec<&ratatui::buffer::Cell> = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .filter(|cell| cell.bg == ratatui::style::Color::LightBlue)
+            .collect();
+        assert!(!modal_cells.is_empty());
+        assert!(
+            modal_cells
+                .iter()
+                .all(|cell| cell.fg == ratatui::style::Color::White
+                    && !cell.modifier.contains(ratatui::style::Modifier::BOLD))
+        );
+        let title_cell = terminal.backend().buffer().content().iter().find(|cell| {
+            cell.bg == ratatui::style::Color::LightBlue && cell.symbol() == "R"
+        });
+        assert!(title_cell.is_some(), "modal title must render on the light blue frame");
+
         // The detail view renders within the modal frame.
         app.open_review_detail();
         terminal.draw(|frame| crate::draw(frame, &mut app)).unwrap();
