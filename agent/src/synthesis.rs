@@ -294,7 +294,24 @@ pub fn run_synthesis(
                 });
             }
         };
-        let reply = client.complete(&messages, Some(&retry_hook))?;
+        let last_emit = std::cell::Cell::new(None::<std::time::Instant>);
+        let progress_hook = |progress: &crate::llm::StreamProgress| {
+            let Some(tx) = events else { return };
+            let now = std::time::Instant::now();
+            let due = last_emit
+                .get()
+                .map_or(true, |last| now.duration_since(last) >= std::time::Duration::from_millis(100));
+            if !due {
+                return;
+            }
+            last_emit.set(Some(now));
+            let _ = tx.send(ReviewEvent::AgentStreaming {
+                agent: SYNTHESIZER_ID.to_owned(),
+                content_chars: progress.content_chars,
+                reasoning_chars: progress.reasoning_chars,
+            });
+        };
+        let reply = client.complete(&messages, Some(&retry_hook), Some(&progress_hook))?;
         Ok((parse_synthesis(&reply.content), reply))
     };
 

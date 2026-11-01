@@ -371,20 +371,24 @@ impl LlmClient {
     /// Run one chat completion, retrying retryable failures. When a
     /// retryable failure occurs, `retry_hook` (if given) is invoked with
     /// the 1-based attempt that failed and the error, before the
-    /// backoff sleep, so callers can surface retry progress.
+    /// backoff sleep, so callers can surface retry progress. While
+    /// streaming deltas arrive, `progress_hook` (if given) is invoked
+    /// with the cumulative characters received so far.
     pub fn complete(
         &self,
         messages: &[ChatMessage],
         retry_hook: Option<&dyn Fn(u32, &LlmError)>,
+        progress_hook: Option<&dyn Fn(&StreamProgress)>,
     ) -> Result<LlmOutput, LlmError> {
         let body = openai::build_request_body(&self.config, messages);
         let started = std::time::Instant::now();
         let mut attempt: u32 = 0;
+        let noop: &dyn Fn(&StreamProgress) = &|_| {};
+        let progress = progress_hook.unwrap_or(noop);
         loop {
             attempt += 1;
             let result = if self.config.stream {
-                self.transport
-                    .send_streaming(&self.url, &body, &|_| {})
+                self.transport.send_streaming(&self.url, &body, progress)
             } else {
                 self.transport.send(&self.url, &body).and_then(|text| {
                     openai::parse_response(&text)
@@ -506,7 +510,7 @@ mod tests {
         let mut config = LlmConfig::new(base_url, "gateway/model");
         config.max_retries = 0;
         let client = LlmClient::new(config, Some("test-key".to_owned())).unwrap();
-        let output = client.complete(&[ChatMessage::user("review")], None).unwrap();
+        let output = client.complete(&[ChatMessage::user("review")], None, None).unwrap();
         let request = String::from_utf8(request_rx.recv().unwrap()).unwrap();
         server.join().unwrap();
 
@@ -540,7 +544,7 @@ mod tests {
             config,
             Box::new(FailingTransport(LlmError::Http(500, "boom".into()))),
         );
-        let err = client.complete(&[ChatMessage::user("u")], None).unwrap_err();
+        let err = client.complete(&[ChatMessage::user("u")], None, None).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("HTTP 500"));
         assert!(msg.contains("specified no model"));
@@ -553,7 +557,7 @@ mod tests {
             LlmConfig::new("http://x", "m"),
             Box::new(FailingTransport(LlmError::Http(500, "boom".into()))),
         );
-        let err = client.complete(&[ChatMessage::user("u")], None).unwrap_err();
+        let err = client.complete(&[ChatMessage::user("u")], None, None).unwrap_err();
         assert!(err.to_string().contains("boom"));
         assert!(!err.to_string().contains("specified no model"));
     }
@@ -564,7 +568,7 @@ mod tests {
             no_model_config(),
             Box::new(FailingTransport(LlmError::Http(400, "bad request".into()))),
         );
-        let err = client.complete(&[ChatMessage::user("u")], None).unwrap_err();
+        let err = client.complete(&[ChatMessage::user("u")], None, None).unwrap_err();
         assert!(err.to_string().contains("bad request"));
         assert!(!err.to_string().contains("specified no model"));
     }
@@ -579,7 +583,7 @@ mod tests {
         let hook = |attempt: u32, err: &LlmError| {
             seen.lock().unwrap().push((attempt, err.to_string()));
         };
-        let _ = client.complete(&[ChatMessage::user("u")], Some(&hook));
+        let _ = client.complete(&[ChatMessage::user("u")], Some(&hook), None);
         let seen = seen.into_inner().unwrap();
         assert!(seen.iter().all(|(_, msg)| msg.contains("specified no model")));
     }

@@ -70,6 +70,10 @@ pub struct ReviewState {
     /// Live cumulative token usage per agent, updated after each LLM
     /// round while the agent is still running.
     agent_live_tokens: BTreeMap<String, (u64, u64)>,
+    /// Latest streaming progress per running agent: (content_chars, reasoning_chars).
+    agent_streaming: BTreeMap<String, (usize, usize)>,
+    /// When streaming deltas first arrived per agent, for tok/s display.
+    agent_stream_started: BTreeMap<String, Instant>,
     /// Last retry of each running agent: (failed attempt, error).
     agent_retries: BTreeMap<String, (u32, String)>,
     /// Agents whose current LLM round has returned and whose output is
@@ -122,7 +126,8 @@ impl ReviewState {
         self.agents_running.clear();
         self.agent_starts.clear();
         self.agent_live_tokens.clear();
-        self.agent_retries.clear();
+        self.agent_streaming.clear();
+        self.agent_stream_started.clear();
         self.agent_round_done.clear();
         self.enabled_agents = enabled_agents;
         self.scope_files = 0;
@@ -185,6 +190,14 @@ impl ReviewState {
                                 .insert(agent.clone(), (*attempt, error.clone()));
                             // A retry means a new request is in flight.
                             self.agent_round_done.remove(agent);
+                            self.agent_streaming.remove(agent);
+                            self.agent_stream_started.remove(agent);
+                        }
+                        ReviewEvent::AgentStreaming { agent, content_chars, reasoning_chars } => {
+                            self.agent_streaming.insert(agent.clone(), (*content_chars, *reasoning_chars));
+                            self.agent_stream_started
+                                .entry(agent.clone())
+                                .or_insert_with(Instant::now);
                         }
                         ReviewEvent::AgentUsage {
                             agent,
@@ -194,6 +207,8 @@ impl ReviewState {
                             // A round succeeded: any retry state is stale.
                             self.agent_retries.remove(agent);
                             self.agent_round_done.insert(agent.clone(), ());
+                            self.agent_streaming.remove(agent);
+                            self.agent_stream_started.remove(agent);
                             if let (Some(prompt), Some(completion)) = (*prompt_tokens, *completion_tokens) {
                                 let entry = self
                                     .agent_live_tokens
@@ -217,6 +232,7 @@ impl ReviewState {
                             self.agent_live_tokens.remove(agent);
                             self.agent_retries.remove(agent);
                             self.agent_round_done.remove(agent);
+                            self.agent_streaming.remove(agent);
                             self.agent_counts.insert(
                                 agent.clone(),
                                 AgentProgress {
@@ -246,6 +262,8 @@ impl ReviewState {
                             self.agent_live_tokens.remove(SYNTHESIZER_KEY);
                             self.agent_retries.remove(SYNTHESIZER_KEY);
                             self.agent_round_done.remove(SYNTHESIZER_KEY);
+                            self.agent_streaming.remove(SYNTHESIZER_KEY);
+                            self.agent_stream_started.remove(SYNTHESIZER_KEY);
                             self.synthesis_progress = AgentProgress {
                                 findings: *findings,
                                 questions: *questions,
@@ -362,11 +380,14 @@ impl ReviewState {
                     .get(def.id)
                     .map_or(0, |started| started.elapsed().as_secs());
                 let mut line = format!("● {:<15} running… {running}s", def.id);
-                line.push_str(if self.agent_round_done.contains_key(def.id) {
-                    "  · checking output…"
+                let label = if self.agent_round_done.contains_key(def.id) {
+                    "  · checking output…".to_owned()
+                } else if let Some(stream) = self.streaming_label(def.id) {
+                    stream
                 } else {
-                    "  · waiting for model"
-                });
+                    "  · waiting for model".to_owned()
+                };
+                line.push_str(&label);
                 if let Some((attempt, error)) = self.agent_retries.get(def.id) {
                     line.push_str(&format!("  · retrying after attempt {attempt}: {error}"));
                 }
@@ -385,11 +406,14 @@ impl ReviewState {
                 .synthesis_started_at
                 .map_or(0, |started| started.elapsed().as_secs());
             let mut line = format!("● synthesizer     running… {running}s");
-            line.push_str(if self.agent_round_done.contains_key(SYNTHESIZER_KEY) {
-                "  · checking output…"
+            let label = if self.agent_round_done.contains_key(SYNTHESIZER_KEY) {
+                "  · checking output…".to_owned()
+            } else if let Some(stream) = self.streaming_label(SYNTHESIZER_KEY) {
+                stream
             } else {
-                "  · waiting for model"
-            });
+                "  · waiting for model".to_owned()
+            };
+            line.push_str(&label);
             if let Some((attempt, error)) = self.agent_retries.get(SYNTHESIZER_KEY) {
                 line.push_str(&format!("  · retrying after attempt {attempt}: {error}"));
             }
@@ -454,6 +478,16 @@ impl ReviewState {
         self.enabled_agents.is_empty() || self.enabled_agents.iter().any(|a| a == id)
     }
 
+    /// Streaming label for a running agent that has received deltas:
+    /// estimated tokens and rate, e.g. `thinking… 213 tok · 24 tok/s`.
+    fn streaming_label(&self, agent: &str) -> Option<String> {
+        let (content, reasoning) = self.agent_streaming.get(agent)?;
+        let tokens = (content + reasoning) / 4;
+        let started = self.agent_stream_started.get(agent)?;
+        let secs = started.elapsed().as_secs_f64().max(1e-6);
+        let rate = (tokens as f64 / secs).round() as u64;
+        Some(format!("  · thinking… {tokens} tok · {rate} tok/s"))
+    }
     /// Status-line text, or None when idle.
     /// Compact retry summary for the status line: one entry per agent
     /// currently retrying, e.g. `security retry 2 (provider returned
@@ -1265,6 +1299,30 @@ mod tests {
             .send(ReviewEvent::AgentStarted { agent: "correctness".to_owned() })
             .unwrap();
         sender
+            .send(ReviewEvent::AgentStreaming {
+                agent: "correctness".to_owned(),
+                content_chars: 120,
+                reasoning_chars: 40,
+            })
+            .unwrap();
+        app.poll_review();
+
+        // Streaming progress replaces "waiting for model" while deltas
+        // are arriving.
+        assert!(app
+            .modal
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("thinking… 40 tok"));
+        assert!(!app
+            .modal
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("waiting for model"));
+
+        sender
             .send(ReviewEvent::AgentRetrying {
                 agent: "correctness".to_owned(),
                 attempt: 1,
@@ -1307,6 +1365,7 @@ mod tests {
         // and the phase flips from waiting on the model to checking
         // its output.
         let message = app.modal.as_ref().unwrap().message.clone();
+        assert!(!message.contains("thinking…"));
         assert!(message.contains("running…"));
         assert!(message.contains("checking output…"));
         assert!(!message.contains("waiting for model"));

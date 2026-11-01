@@ -65,6 +65,14 @@ pub enum ReviewEvent {
         prompt_tokens: Option<u64>,
         completion_tokens: Option<u64>,
     },
+    /// Live streaming progress for an in-flight LLM round: cumulative
+    /// answer and reasoning characters received so far. Emitted (throttled)
+    /// once deltas start arriving, proving the model is answering.
+    AgentStreaming {
+        agent: String,
+        content_chars: usize,
+        reasoning_chars: usize,
+    },
     /// An agent's LLM round failed and will be retried; emitted before
     /// the backoff sleep so monitors can show retry progress.
     AgentRetrying {
