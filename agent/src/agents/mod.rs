@@ -213,6 +213,7 @@ pub fn run_specialist(
                             evidence: raw.evidence.trim().to_owned(),
                             recommendation: raw.recommendation.trim().to_owned(),
                             sources: vec![raw_agent.clone()],
+                            patch: None,
                         });
                     }
                 } else {

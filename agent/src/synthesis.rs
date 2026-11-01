@@ -225,8 +225,11 @@ fn finalize_synthesis(
             evidence: evidence.clone(),
             recommendation: raw_finding.recommendation.trim().to_owned(),
             sources,
+            patch: None,
         };
 
+        let mut finding = finding;
+        finding.attach_patch(files);
         if validate::evidence_found(&evidence, files, context, &finding.file)
             && validate::line_in_diff(line, files, &finding.file).unwrap_or(true)
         {
@@ -413,6 +416,7 @@ mod tests {
             evidence: evidence.to_owned(),
             recommendation: "r".to_owned(),
             sources: vec![source.to_owned()],
+            patch: None,
         }
     }
 

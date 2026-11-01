@@ -594,6 +594,12 @@ impl ReviewState {
                 ));
                 out.push_str(&format!("     {}\n", finding.problem));
                 out.push_str(&format!("     → {}\n", finding.recommendation));
+                if let Some(patch) = &finding.patch {
+                    out.push_str("     patch:\n");
+                    for line in patch.lines() {
+                        out.push_str(&format!("     {line}\n"));
+                    }
+                }
             }
         }
         if !self.questions.is_empty() {
@@ -1544,6 +1550,7 @@ mod tests {
         app.review.scope = "STAGED".to_owned();
         app.review.summary = "One defect.".to_owned();
         app.review.report_markdown = "# Code Review".to_owned();
+        let patch = "@@ -1,2 +1,2 @@\n context\n-old line\n+new line\n".to_owned();
         app.review.findings = vec![Finding {
             title: "Tracked rewrite".to_owned(),
             severity: Severity::High,
@@ -1556,12 +1563,18 @@ mod tests {
             evidence: "committed version".to_owned(),
             recommendation: "r".to_owned(),
             sources: vec!["correctness".to_owned()],
+            patch: Some(patch),
         }];
         app.review.findings_selection = 0;
 
         app.open_findings_modal();
         assert!(app.review_modal_open());
         assert!(app.review.modal_message().contains("> 1. [high] Tracked rewrite"));
+        let message = app.review.modal_message();
+        assert!(message.contains("patch:"));
+        assert!(message.contains("@@ -1,2 +1,2 @@"));
+        assert!(message.contains("-old line"));
+        assert!(message.contains("+new line"));
 
         let backend = ratatui::backend::TestBackend::new(140, 40);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
@@ -1607,6 +1620,7 @@ mod tests {
             evidence: "committed version".to_owned(),
             recommendation: "r".to_owned(),
             sources: vec!["correctness".to_owned()],
+            patch: None,
         }];
         app.review.findings_selection = 0;
         app.open_findings_modal();

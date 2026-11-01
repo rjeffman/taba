@@ -71,6 +71,15 @@ impl FileDiff {
     }
 }
 
+impl Hunk {
+    /// Whether a new-file line number falls inside this hunk's range
+    /// (with a one-line margin so findings on boundary lines match).
+    pub fn covers_new_line(&self, line: u32) -> bool {
+        line >= self.new_start.saturating_sub(1)
+            && line < self.new_start.saturating_add(self.new_count).saturating_add(1)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffError {
     pub line_no: usize,

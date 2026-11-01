@@ -125,6 +125,75 @@ pub struct Finding {
     pub recommendation: String,
     /// Sub-agents that reported this finding (after merging).
     pub sources: Vec<String>,
+    /// Unified-diff snippet of the hunk(s) this finding refers to,
+    /// attached at synthesis time; rendered in the Markdown report
+    /// and the findings modal. Absent for diff-only or hand-built
+    /// findings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub patch: Option<String>,
+}
+
+impl Finding {
+    /// Build the patch snippet for a finding from the parsed diff:
+    /// every hunk of its file whose range covers the finding line.
+    /// Falls back to the first hunk when the line lies outside all
+    /// hunks (e.g. pre-existing issues).
+    pub fn attach_patch(&mut self, files: &[crate::diff::FileDiff]) {
+        let file = files
+            .iter()
+            .find(|f| f.path == self.file)
+            .or_else(|| files.iter().find(|f| f.path.ends_with(&format!("/{}", self.file))))
+            .or_else(|| files.iter().find(|f| self.file.ends_with(&format!("/{}", f.path))));
+        let Some(file) = file else {
+            self.patch = Some("(file not in diff)\n".to_owned());
+            return;
+        };
+        if file.hunks.is_empty() {
+            self.patch = Some("(no hunks)\n".to_owned());
+            return;
+        }
+        let mut out = String::new();
+        let mut matched = false;
+        for hunk in &file.hunks {
+            if !hunk.covers_new_line(self.line) {
+                continue;
+            }
+            matched = true;
+            out.push_str(&format!(
+                "@@ -{},{} +{},{} @@\n",
+                hunk.old_start, hunk.old_count, hunk.new_start, hunk.new_count
+            ));
+            for line in &hunk.lines {
+                let prefix = match line.kind {
+                    crate::diff::DiffLineKind::Context => ' ',
+                    crate::diff::DiffLineKind::Added => '+',
+                    crate::diff::DiffLineKind::Removed => '-',
+                };
+                let marker = if Some(self.line) == line.new_number || Some(self.line) == line.old_number {
+                    ">"
+                } else {
+                    " "
+                };
+                out.push_str(&format!("{marker}{prefix}{}\n", line.text));
+            }
+        }
+        if !matched {
+            let hunk = &file.hunks[0];
+            out.push_str(&format!(
+                "@@ -{},{} +{},{} @@ (line {} outside this hunk)\n",
+                hunk.old_start, hunk.old_count, hunk.new_start, hunk.new_count, self.line
+            ));
+            for line in &hunk.lines {
+                let prefix = match line.kind {
+                    crate::diff::DiffLineKind::Context => ' ',
+                    crate::diff::DiffLineKind::Added => '+',
+                    crate::diff::DiffLineKind::Removed => '-',
+                };
+                out.push_str(&format!(" {prefix}{}\n", line.text));
+            }
+        }
+        self.patch = Some(out);
+    }
 }
 
 /// A question requiring human confirmation.
@@ -216,6 +285,9 @@ impl Report {
                 out.push_str(&format!("- Impact: {}\n", finding.impact));
                 out.push_str(&format!("- Evidence: {}\n", finding.evidence));
                 out.push_str(&format!("- Recommendation: {}\n", finding.recommendation));
+                if let Some(patch) = &finding.patch {
+                    out.push_str(&format!("- Patch:\n\n```diff\n{patch}```\n"));
+                }
                 if !finding.sources.is_empty() {
                     out.push_str(&format!(
                         "- Sources: {}\n",
@@ -301,6 +373,7 @@ mod tests {
                 evidence: "return 1;".into(),
                 recommendation: "r".into(),
                 sources: vec!["correctness".into(), "security".into()],
+                patch: Some("@@ -10,3 +10,3 @@\n context\n-return 1;\n+return 0;\n".into()),
             }],
             questions: vec![Question {
                 title: "Is the flag documented?".into(),
@@ -321,6 +394,10 @@ mod tests {
         assert!(md.contains("- Line: 12"));
         assert!(md.contains("- Category: Caused by the patch"));
         assert!(md.contains("- Sources: correctness, security"));
+        assert!(md.contains("- Patch:"));
+        assert!(md.contains("```diff"));
+        assert!(md.contains("@@ -10,3 +10,3 @@"));
+        assert!(md.contains("-return 1;"));
         assert!(md.contains("- Is the flag documented?"));
         assert!(!md.contains("No findings."));
         assert!(report.has_confirmed_findings());
@@ -349,6 +426,7 @@ mod tests {
                 evidence: "e".into(),
                 recommendation: "r".into(),
                 sources: vec!["correctness".into()],
+                patch: None,
             }],
             questions: vec![],
             checks_not_performed: vec!["c".into()],
