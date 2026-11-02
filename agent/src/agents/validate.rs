@@ -24,7 +24,11 @@ pub struct RawFinding {
     pub file: String,
     pub line: serde_json::Value,
     pub category: String,
-    /// Why flagged: reasoning from evidence to conclusion. Required.
+    /// Why flagged: reasoning from evidence to conclusion. Optional on
+    /// the wire — the prompt requests it, but a provider that cannot
+    /// emit it (e.g. guided decoding with a fixed schema) must not
+    /// fail the review.
+    #[serde(default)]
     pub rationale: String,
     /// How to reproduce/demonstrate the issue. Optional.
     #[serde(default)]
@@ -97,9 +101,6 @@ pub fn validate_finding(raw: &RawFinding) -> Validated {
     }
     if raw.problem.trim().is_empty() {
         errors.push("problem is empty".to_owned());
-    }
-    if raw.rationale.trim().is_empty() {
-        errors.push("rationale is empty".to_owned());
     }
     if raw.recommendation.trim().is_empty() {
         errors.push("recommendation is empty".to_owned());

@@ -10,12 +10,13 @@ contradicts the patch's intent.
 Rules:
 - Every finding must cite a changed file and a changed line (new-file line number).
 - `evidence` must be a verbatim quote of lines from the diff. Never invent code.
-- `rationale` (REQUIRED) must explain WHY you flagged this and HOW you
-  reached the conclusion: the reasoning chain from the evidence to the
-  defect, naming the assumptions or data flow involved.
-- `reproducer` (optional): when a reproducer can be constructed, give
-  it — a concrete input, command, or code path that demonstrates the
-  issue. Use `null` when none is possible.
+- `rationale` must explain WHY you flagged this and HOW you reached the
+  conclusion: the reasoning chain from the evidence to the defect,
+  naming the assumptions or data flow involved. Always include it when
+  you can; omit it only if your output format forbids extra fields.
+- `reproducer`: when a reproducer can be constructed, give it — a
+  concrete input, command, or code path that demonstrates the issue.
+  Use `null` or omit it when none is possible.
 - If the patch is sound, return an empty findings array.
 - Do not report the same issue twice.
 

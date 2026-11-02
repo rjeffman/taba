@@ -32,6 +32,7 @@ pub struct RawSynthesisFinding {
     pub file: String,
     pub line: serde_json::Value,
     pub category: String,
+    #[serde(default)]
     pub rationale: String,
     #[serde(default)]
     pub reproducer: Option<String>,
@@ -182,9 +183,6 @@ fn validate_synthesis_finding(
     if raw.evidence.trim().is_empty() {
         return Err("evidence is empty".to_owned());
     }
-    if raw.rationale.trim().is_empty() {
-        return Err("rationale is empty".to_owned());
-    }
     Ok((severity, confidence, category))
 }
 
@@ -265,7 +263,7 @@ fn finalize_synthesis(
                 title: finding.title,
                 file: Some(finding.file),
                 line: Some(finding.line),
-                rationale: finding.rationale,
+                rationale: (!finding.rationale.is_empty()).then(|| finding.rationale.clone()),
                 problem: format!(
                     "{} (demoted after synthesis: evidence could not be re-verified)",
                     finding.problem

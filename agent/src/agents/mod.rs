@@ -268,7 +268,7 @@ pub fn run_specialist(
                     title: raw.title.trim().to_owned(),
                     file: Some(raw.file.trim().to_owned()),
                     line: raw.line.as_u64().map(|l| l as u32),
-                    rationale: raw.rationale.trim().to_owned(),
+                    rationale: non_empty(raw.rationale.trim()),
                     problem: raw.problem.trim().to_owned(),
                 });
             }
@@ -417,11 +417,17 @@ fn demote(raw: &RawFinding, evidence_ok: &bool, in_diff: &Option<bool>) -> Quest
         title: raw.title.trim().to_owned(),
         file: Some(raw.file.trim().to_owned()),
         line: raw.line.as_u64().map(|l| l as u32),
-        rationale: raw.rationale.trim().to_owned(),
+        rationale: non_empty(raw.rationale.trim()),
         problem: format!(
             "{} (demoted: requires human confirmation — {})",
             raw.problem.trim(),
             reasons.join("; ")
         ),
     }
+}
+
+/// Empty string -> `None`, so optional fields are omitted rather than
+/// serialized as empty.
+fn non_empty(text: &str) -> Option<String> {
+    (!text.is_empty()).then(|| text.to_owned())
 }

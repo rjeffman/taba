@@ -19,8 +19,7 @@
       "type": "object",
       "required": [
         "title", "severity", "confidence", "file", "line", "category",
-        "problem", "impact", "evidence", "rationale", "recommendation",
-        "sources"
+        "problem", "impact", "evidence", "recommendation", "sources"
       ],
       "properties": {
         "title": { "type": "string" },
@@ -40,12 +39,12 @@
     },
     "question": {
       "type": "object",
-      "required": ["title", "problem", "rationale"],
+      "required": ["title", "problem"],
       "properties": {
         "title": { "type": "string" },
         "file": { "type": ["string", "null"] },
         "line": { "type": ["integer", "null"], "minimum": 1 },
-        "rationale": { "type": "string" },
+        "rationale": { "type": ["string", "null"] },
         "problem": { "type": "string" }
       }
     },

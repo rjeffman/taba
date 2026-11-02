@@ -738,7 +738,9 @@ impl ReviewState {
                     out.push_str(&format!("\n{file}{line}\n"));
                 }
                 out.push_str(&format!("\nQuestion\n{}\n", question.problem));
-                out.push_str(&format!("\nRationale\n{}\n", question.rationale));
+                if let Some(rationale) = &question.rationale {
+                    out.push_str(&format!("\nRationale\n{rationale}\n"));
+                }
             }
         }
         out.push_str("\n↑/↓ scroll · Enter jump to line · Esc back to list");
@@ -2004,7 +2006,7 @@ mod tests {
             title: "Why rewrite?".to_owned(),
             file: Some("tracked.txt".to_owned()),
             line: Some(1),
-            rationale: "reasoning".to_owned(),
+            rationale: Some("reasoning".to_owned()),
             problem: "Is the rewrite intentional?".to_owned(),
         }];
         app.open_findings_modal();
@@ -2056,7 +2058,7 @@ mod tests {
             title: "Why rewrite?".to_owned(),
             file: Some("tracked.txt".to_owned()),
             line: Some(1),
-            rationale: "reasoning".to_owned(),
+            rationale: Some("reasoning".to_owned()),
             problem: "Is the rewrite intentional?".to_owned(),
         }];
         app.open_findings_modal();

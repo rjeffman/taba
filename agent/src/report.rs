@@ -218,8 +218,10 @@ pub struct Question {
     pub title: String,
     pub file: Option<String>,
     pub line: Option<u32>,
-    /// Why the review flagged this and what it would need to conclude.
-    pub rationale: String,
+    /// Why the review flagged this and what it would need to conclude;
+    /// absent when the provider did not supply one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
     pub problem: String,
 }
 
@@ -351,7 +353,9 @@ impl Report {
                     out.push_str(&format!("  - File: `{file}` line {line}\n"));
                 }
                 out.push_str(&format!("  - {}\n", question.problem));
-                out.push_str(&format!("  - Rationale: {}\n", question.rationale));
+                if let Some(rationale) = &question.rationale {
+                    out.push_str(&format!("  - Rationale: {rationale}\n"));
+                }
             }
             out.push('\n');
         }
