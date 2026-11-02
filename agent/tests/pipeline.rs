@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use common::{ScriptedTransport, Step};
 use reviewer::llm::{LlmClient, LlmConfig, LlmError};
-use reviewer::{run_review_with_clients, Config, ReviewEvent, ReviewRequest};
+use reviewer::{Config, ReviewEvent, ReviewRequest, run_review_with_clients};
 
 fn fixture(name: &str) -> String {
     let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -23,7 +23,8 @@ fn llm_config() -> LlmConfig {
 fn request() -> ReviewRequest {
     ReviewRequest {
         diff_text: fixture("valid.diff"),
-        repository: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/repo"),
+        repository: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/repo"),
         config: Config::default(),
         agents: None,
     }
@@ -34,16 +35,25 @@ fn request() -> ReviewRequest {
 fn clients_for(
     agent_steps: &[(&str, Vec<Step>)],
     synth_steps: Vec<Step>,
-) -> (BTreeMap<String, LlmClient>, BTreeMap<String, common::RequestLog>) {
+) -> (
+    BTreeMap<String, LlmClient>,
+    BTreeMap<String, common::RequestLog>,
+) {
     let mut clients = BTreeMap::new();
     let mut logs = BTreeMap::new();
     for (id, steps) in agent_steps {
         let (transport, log) = ScriptedTransport::new(steps.clone());
-        clients.insert((*id).to_owned(), LlmClient::with_transport(llm_config(), Box::new(transport)));
+        clients.insert(
+            (*id).to_owned(),
+            LlmClient::with_transport(llm_config(), Box::new(transport)),
+        );
         logs.insert((*id).to_owned(), log);
     }
     let (transport, log) = ScriptedTransport::new(synth_steps);
-    clients.insert("synthesizer".to_owned(), LlmClient::with_transport(llm_config(), Box::new(transport)));
+    clients.insert(
+        "synthesizer".to_owned(),
+        LlmClient::with_transport(llm_config(), Box::new(transport)),
+    );
     logs.insert("synthesizer".to_owned(), log);
     (clients, logs)
 }
@@ -100,7 +110,10 @@ fn synth_final_finding() -> String {
 }
 
 fn synth_ok() -> Step {
-    ok(&synth_body(&synth_final_finding(), "The patch changes addition to subtraction; one confirmed defect."))
+    ok(&synth_body(
+        &synth_final_finding(),
+        "The patch changes addition to subtraction; one confirmed defect.",
+    ))
 }
 
 fn synth_empty() -> Step {
@@ -110,14 +123,25 @@ fn synth_empty() -> Step {
 #[test]
 fn happy_path_produces_confirmed_finding() {
     let (clients, logs) = clients_for(
-        &[("correctness", vec![ok(&finding_json("correctness", "return left - right;", 2, "caused-by-patch"))])],
+        &[(
+            "correctness",
+            vec![ok(&finding_json(
+                "correctness",
+                "return left - right;",
+                2,
+                "caused-by-patch",
+            ))],
+        )],
         vec![synth_ok()],
     );
     let (tx, rx) = std::sync::mpsc::channel();
     let outcome = run_review_with_clients(&request(), clients, Some(&tx)).expect("review runs");
 
     let report = &outcome.report;
-    assert_eq!(outcome.manifest.context.as_ref().unwrap().toolchains, vec!["rust".to_owned()]);
+    assert_eq!(
+        outcome.manifest.context.as_ref().unwrap().toolchains,
+        vec!["rust".to_owned()]
+    );
     assert_eq!(outcome.manifest.context.as_ref().unwrap().expanded_files, 1);
     assert!(report.has_confirmed_findings());
     assert_eq!(report.findings.len(), 1);
@@ -125,7 +149,10 @@ fn happy_path_produces_confirmed_finding() {
     assert_eq!(finding.file, "src/example.c");
     assert_eq!(finding.line, 2);
     assert_eq!(finding.sources, vec!["correctness".to_owned()]);
-    assert_eq!(report.summary, "The patch changes addition to subtraction; one confirmed defect.");
+    assert_eq!(
+        report.summary,
+        "The patch changes addition to subtraction; one confirmed defect."
+    );
     let markdown = report.render_markdown();
     assert!(markdown.contains("### [high] Subtraction replaces addition"));
     assert!(markdown.contains("- Sources: correctness"));
@@ -157,7 +184,9 @@ fn happy_path_produces_confirmed_finding() {
     // The specialist saw repo facts and expanded context alongside the diff.
     let correctness_log = logs.get("correctness").unwrap();
     let specialist_request = correctness_log.request(0);
-    let specialist_content = specialist_request["messages"][1]["content"].as_str().unwrap();
+    let specialist_content = specialist_request["messages"][1]["content"]
+        .as_str()
+        .unwrap();
     assert!(specialist_content.contains("--- BEGIN DIFF ---"));
     assert!(specialist_content.contains("toolchains: rust"));
     assert!(specialist_content.contains("REPOSITORY CONTEXT"));
@@ -171,11 +200,19 @@ fn happy_path_produces_confirmed_finding() {
     assert!(matches!(events[2], ReviewEvent::ContextFinished { .. }));
     assert!(matches!(&events[3], ReviewEvent::AgentStarted { agent } if agent == "correctness"));
     // Live per-round usage arrives while the agent is still running.
-    assert!(matches!(&events[4], ReviewEvent::AgentUsage { agent, prompt_tokens: Some(10), completion_tokens: Some(5) } if agent == "correctness"));
-    assert!(matches!(&events[5], ReviewEvent::AgentFinished { findings: 1, .. }));
+    assert!(
+        matches!(&events[4], ReviewEvent::AgentUsage { agent, prompt_tokens: Some(10), completion_tokens: Some(5) } if agent == "correctness")
+    );
+    assert!(matches!(
+        &events[5],
+        ReviewEvent::AgentFinished { findings: 1, .. }
+    ));
     assert!(matches!(events[6], ReviewEvent::SynthesisStarted));
     assert!(matches!(&events[7], ReviewEvent::AgentUsage { agent, .. } if agent == "synthesizer"));
-    assert!(matches!(&events[8], ReviewEvent::SynthesisFinished { findings: 1, .. }));
+    assert!(matches!(
+        &events[8],
+        ReviewEvent::SynthesisFinished { findings: 1, .. }
+    ));
     assert!(matches!(&events[9], ReviewEvent::Finished { .. }));
 }
 
@@ -183,8 +220,24 @@ fn happy_path_produces_confirmed_finding() {
 fn duplicate_findings_from_two_agents_merge_with_both_sources() {
     let outcome = run(
         &[
-            ("correctness", vec![ok(&finding_json("correctness", "return left - right;", 2, "caused-by-patch"))]),
-            ("security", vec![ok(&finding_json("security", "return left - right;", 3, "caused-by-patch"))]),
+            (
+                "correctness",
+                vec![ok(&finding_json(
+                    "correctness",
+                    "return left - right;",
+                    2,
+                    "caused-by-patch",
+                ))],
+            ),
+            (
+                "security",
+                vec![ok(&finding_json(
+                    "security",
+                    "return left - right;",
+                    3,
+                    "caused-by-patch",
+                ))],
+            ),
         ],
         vec![synth_ok()],
     );
@@ -200,7 +253,15 @@ fn duplicate_findings_from_two_agents_merge_with_both_sources() {
 #[test]
 fn fabricated_evidence_is_demoted_to_question() {
     let outcome = run(
-        &[("correctness", vec![ok(&finding_json("correctness", "totally invented code", 2, "caused-by-patch"))])],
+        &[(
+            "correctness",
+            vec![ok(&finding_json(
+                "correctness",
+                "totally invented code",
+                2,
+                "caused-by-patch",
+            ))],
+        )],
         vec![synth_empty()],
     );
 
@@ -216,7 +277,15 @@ fn fabricated_evidence_is_demoted_to_question() {
 #[test]
 fn question_category_lands_in_questions_not_findings() {
     let outcome = run(
-        &[("correctness", vec![ok(&finding_json("correctness", "return left - right;", 2, "question"))])],
+        &[(
+            "correctness",
+            vec![ok(&finding_json(
+                "correctness",
+                "return left - right;",
+                2,
+                "question",
+            ))],
+        )],
         vec![synth_empty()],
     );
 
@@ -228,7 +297,10 @@ fn question_category_lands_in_questions_not_findings() {
 
 #[test]
 fn clean_patch_reports_no_findings() {
-    let outcome = run(&[("correctness", vec![ok(&empty_json())])], vec![synth_empty()]);
+    let outcome = run(
+        &[("correctness", vec![ok(&empty_json())])],
+        vec![synth_empty()],
+    );
     assert!(!outcome.report.has_confirmed_findings());
     assert!(outcome.report.render_markdown().contains("No findings."));
 }
@@ -236,18 +308,29 @@ fn clean_patch_reports_no_findings() {
 #[test]
 fn invalid_reply_triggers_repair_round_trip() {
     let (clients, logs) = clients_for(
-        &[
-            ("correctness", vec![
+        &[(
+            "correctness",
+            vec![
                 ok("I cannot answer in JSON."),
-                ok(&finding_json("correctness", "return left - right;", 2, "caused-by-patch")),
-            ]),
-        ],
+                ok(&finding_json(
+                    "correctness",
+                    "return left - right;",
+                    2,
+                    "caused-by-patch",
+                )),
+            ],
+        )],
         vec![synth_ok()],
     );
     let outcome = run_review_with_clients(&request(), clients, None).expect("review runs");
 
     assert!(outcome.report.has_confirmed_findings());
-    let stats = outcome.manifest.agents.iter().find(|s| s.id == "correctness").unwrap();
+    let stats = outcome
+        .manifest
+        .agents
+        .iter()
+        .find(|s| s.id == "correctness")
+        .unwrap();
     assert!(stats.repaired);
     assert_eq!(stats.attempts, 2);
 
@@ -265,7 +348,10 @@ fn persistent_invalid_output_fails_the_review() {
         vec![synth_ok()],
     )
     .expect_err("must fail");
-    assert!(err.to_string().contains("invalid output after repair"), "got: {err}");
+    assert!(
+        err.to_string().contains("invalid output after repair"),
+        "got: {err}"
+    );
 }
 
 #[test]
@@ -275,53 +361,89 @@ fn specialist_failure_fails_the_review() {
         vec![synth_empty()],
     )
     .expect_err("must fail");
-    assert!(err.to_string().contains("agent security failed"), "got: {err}");
+    assert!(
+        err.to_string().contains("agent security failed"),
+        "got: {err}"
+    );
 }
 
 #[test]
 fn unselected_agents_do_not_run() {
     let outcome = run(
-        &[("correctness", vec![ok(&finding_json("correctness", "return left - right;", 2, "caused-by-patch"))])],
+        &[(
+            "correctness",
+            vec![ok(&finding_json(
+                "correctness",
+                "return left - right;",
+                2,
+                "caused-by-patch",
+            ))],
+        )],
         vec![synth_ok()],
     );
     // Only correctness ran; the report records the others as not performed.
-    assert!(outcome.manifest.agents.iter().any(|s| s.id == "correctness"));
+    assert!(
+        outcome
+            .manifest
+            .agents
+            .iter()
+            .any(|s| s.id == "correctness")
+    );
     assert!(!outcome.manifest.agents.iter().any(|s| s.id == "security"));
-    assert!(outcome
-        .report
-        .checks_not_performed
-        .iter()
-        .any(|c| c.contains("Agent `security` did not run")));
+    assert!(
+        outcome
+            .report
+            .checks_not_performed
+            .iter()
+            .any(|c| c.contains("Agent `security` did not run"))
+    );
 }
 
 #[test]
 fn retries_on_429_then_succeeds() {
     let outcome = run(
-        &[
-            ("correctness", vec![
+        &[(
+            "correctness",
+            vec![
                 Step::Status(429),
-                ok(&finding_json("correctness", "return left - right;", 2, "caused-by-patch")),
-            ]),
-        ],
+                ok(&finding_json(
+                    "correctness",
+                    "return left - right;",
+                    2,
+                    "caused-by-patch",
+                )),
+            ],
+        )],
         vec![synth_ok()],
     );
 
     assert!(outcome.report.has_confirmed_findings());
-    let stats = outcome.manifest.agents.iter().find(|s| s.id == "correctness").unwrap();
+    let stats = outcome
+        .manifest
+        .agents
+        .iter()
+        .find(|s| s.id == "correctness")
+        .unwrap();
     assert_eq!(stats.attempts, 2);
 }
 
 #[test]
 fn non_retryable_status_fails_fast() {
-    let err = try_run(&[("correctness", vec![Step::Status(401)])], vec![synth_ok()])
-        .expect_err("must fail");
+    let err = try_run(
+        &[("correctness", vec![Step::Status(401)])],
+        vec![synth_ok()],
+    )
+    .expect_err("must fail");
     assert!(err.to_string().contains("HTTP 401"), "got: {err}");
 }
 
 #[test]
 fn timeout_is_surfaced_after_retries() {
     let err = try_run(
-        &[("correctness", vec![Step::Fail(LlmError::Timeout), Step::Fail(LlmError::Timeout)])],
+        &[(
+            "correctness",
+            vec![Step::Fail(LlmError::Timeout), Step::Fail(LlmError::Timeout)],
+        )],
         vec![synth_ok()],
     )
     .expect_err("must time out");
@@ -331,15 +453,34 @@ fn timeout_is_surfaced_after_retries() {
 #[test]
 fn agents_run_with_bounded_concurrency() {
     let slow = || vec![delay_ok(120, &empty_json())];
-    let agents: Vec<(&str, Vec<Step>)> =
-        ["correctness", "security", "tests"].iter().map(|id| (*id, slow())).collect();
+    let agents: Vec<(&str, Vec<Step>)> = ["correctness", "security", "tests"]
+        .iter()
+        .map(|id| (*id, slow()))
+        .collect();
 
     // Concurrency 3: three 120ms agents finish together.
     let started = std::time::Instant::now();
     let outcome = run(&agents, vec![synth_empty()]);
     let concurrent = started.elapsed();
     assert!(!outcome.report.has_confirmed_findings());
-    assert!(concurrent.as_millis() < 340, "expected parallel execution, took {concurrent:?}");
+    assert!(
+        concurrent.as_millis() < 340,
+        "expected parallel execution, took {concurrent:?}"
+    );
+
+    // Wall time spans concurrent agents, not their sum: three 120ms
+    // agents on one model total well under the 360ms a sum would give.
+    let row = outcome
+        .report
+        .usage
+        .iter()
+        .find(|u| u.model == "test-model")
+        .expect("usage row");
+    assert!(
+        row.total_ms < 340,
+        "wall time must not sum concurrent agents, got {}ms",
+        row.total_ms
+    );
 
     // Concurrency 1: the same agents run serially.
     let mut request = request();
@@ -348,7 +489,10 @@ fn agents_run_with_bounded_concurrency() {
     let started = std::time::Instant::now();
     run_review_with_clients(&request, clients, None).expect("review runs");
     let serial = started.elapsed();
-    assert!(serial.as_millis() >= 350, "expected serial execution, took {serial:?}");
+    assert!(
+        serial.as_millis() >= 350,
+        "expected serial execution, took {serial:?}"
+    );
 }
 
 #[test]
@@ -356,7 +500,15 @@ fn synthesizer_output_is_validated() {
     // Invented finding at a location no specialist reported: rejected.
     let invented = r#"[{"title":"Ghost","severity":"high","confidence":"high","file":"src/other.c","line":5,"category":"caused-by-patch","problem":"p","impact":"i","evidence":"x","recommendation":"r"}]"#;
     let err = try_run(
-        &[("correctness", vec![ok(&finding_json("correctness", "return left - right;", 2, "caused-by-patch"))])],
+        &[(
+            "correctness",
+            vec![ok(&finding_json(
+                "correctness",
+                "return left - right;",
+                2,
+                "caused-by-patch",
+            ))],
+        )],
         vec![ok(&synth_body(invented, "s"))],
     )
     .expect_err("must fail");
@@ -365,7 +517,15 @@ fn synthesizer_output_is_validated() {
     // Severity raised above the specialist report: rejected.
     let raised = r#"[{"title":"Subtraction replaces addition","severity":"critical","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","problem":"p","impact":"i","evidence":"return left - right;","recommendation":"r"}]"#;
     let err = try_run(
-        &[("correctness", vec![ok(&finding_json("correctness", "return left - right;", 2, "caused-by-patch"))])],
+        &[(
+            "correctness",
+            vec![ok(&finding_json(
+                "correctness",
+                "return left - right;",
+                2,
+                "caused-by-patch",
+            ))],
+        )],
         vec![ok(&synth_body(raised, "s"))],
     )
     .expect_err("must fail");
@@ -374,11 +534,24 @@ fn synthesizer_output_is_validated() {
     // A question smuggled into findings: rejected, then repaired.
     let question_finding = r#"[{"title":"Subtraction replaces addition","severity":"high","confidence":"high","file":"src/example.c","line":2,"category":"question","problem":"p","impact":"i","evidence":"return left - right;","recommendation":"r"}]"#;
     let outcome = run(
-        &[("correctness", vec![ok(&finding_json("correctness", "return left - right;", 2, "caused-by-patch"))])],
+        &[(
+            "correctness",
+            vec![ok(&finding_json(
+                "correctness",
+                "return left - right;",
+                2,
+                "caused-by-patch",
+            ))],
+        )],
         vec![ok(&synth_body(question_finding, "s")), synth_ok()],
     );
     assert!(outcome.report.has_confirmed_findings());
-    let synthesizer = outcome.manifest.agents.iter().find(|s| s.id == "synthesizer").unwrap();
+    let synthesizer = outcome
+        .manifest
+        .agents
+        .iter()
+        .find(|s| s.id == "synthesizer")
+        .unwrap();
     assert!(synthesizer.repaired);
 }
 
@@ -386,7 +559,15 @@ fn synthesizer_output_is_validated() {
 fn synthesizer_altered_evidence_is_demoted() {
     let altered = r#"[{"title":"Subtraction replaces addition","severity":"high","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","problem":"p","impact":"i","evidence":"made up evidence by synthesizer","recommendation":"r"}]"#;
     let outcome = run(
-        &[("correctness", vec![ok(&finding_json("correctness", "return left - right;", 2, "caused-by-patch"))])],
+        &[(
+            "correctness",
+            vec![ok(&finding_json(
+                "correctness",
+                "return left - right;",
+                2,
+                "caused-by-patch",
+            ))],
+        )],
         vec![ok(&synth_body(altered, "s"))],
     );
 
@@ -398,16 +579,34 @@ fn synthesizer_altered_evidence_is_demoted() {
 #[test]
 fn per_agent_model_override_is_recorded() {
     let (clients, _logs) = clients_for(
-        &[("correctness", vec![ok(&finding_json("correctness", "return left - right;", 2, "caused-by-patch"))])],
+        &[(
+            "correctness",
+            vec![ok(&finding_json(
+                "correctness",
+                "return left - right;",
+                2,
+                "caused-by-patch",
+            ))],
+        )],
         vec![synth_ok()],
     );
     let request = request();
     // Model override is applied when run_review builds clients; here we
     // verify the manifest reflects each agent's actual client model.
     let outcome = run_review_with_clients(&request, clients, None).expect("review runs");
-    let correctness = outcome.manifest.agents.iter().find(|s| s.id == "correctness").unwrap();
+    let correctness = outcome
+        .manifest
+        .agents
+        .iter()
+        .find(|s| s.id == "correctness")
+        .unwrap();
     assert_eq!(correctness.model, "test-model");
-    let synthesizer = outcome.manifest.agents.iter().find(|s| s.id == "synthesizer").unwrap();
+    let synthesizer = outcome
+        .manifest
+        .agents
+        .iter()
+        .find(|s| s.id == "synthesizer")
+        .unwrap();
     assert_eq!(synthesizer.model, "test-model");
     assert_eq!(outcome.report.metadata.model, "test-model");
 }
@@ -416,7 +615,15 @@ fn per_agent_model_override_is_recorded() {
 fn selection_via_request_filters_agents() {
     let (mut clients, _logs) = clients_for(
         &[
-            ("correctness", vec![ok(&finding_json("correctness", "return left - right;", 2, "caused-by-patch"))]),
+            (
+                "correctness",
+                vec![ok(&finding_json(
+                    "correctness",
+                    "return left - right;",
+                    2,
+                    "caused-by-patch",
+                ))],
+            ),
             ("security", vec![]), // would fail with "script exhausted" if it ran
         ],
         vec![synth_ok()],
@@ -437,11 +644,11 @@ fn evidence_from_expanded_context_validates() {
         r#"[{"title":"Subtraction replaces addition","severity":"high","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","problem":"p","impact":"i","evidence":"return left * right;","recommendation":"r"}]"#,
         "s",
     );
-    let outcome = run(
-        &[("correctness", vec![ok(&finding)])],
-        vec![ok(&synth)],
+    let outcome = run(&[("correctness", vec![ok(&finding)])], vec![ok(&synth)]);
+    assert!(
+        outcome.report.has_confirmed_findings(),
+        "context evidence must validate"
     );
-    assert!(outcome.report.has_confirmed_findings(), "context evidence must validate");
     assert_eq!(outcome.report.findings[0].line, 2);
 }
 
@@ -455,13 +662,25 @@ fn context_evidence_demoted_without_expansion() {
     let outcome = run_review_with_clients(&request, clients, None).expect("review runs");
     assert!(outcome.report.findings.is_empty());
     assert_eq!(outcome.report.questions.len(), 1);
-    assert!(outcome.report.questions[0].problem.contains("evidence not found"));
+    assert!(
+        outcome.report.questions[0]
+            .problem
+            .contains("evidence not found")
+    );
 }
 
 #[test]
 fn over_budget_diff_degrades_gracefully() {
     let (clients, _logs) = clients_for(
-        &[("correctness", vec![ok(&finding_json("correctness", "return left - right;", 2, "caused-by-patch"))])],
+        &[(
+            "correctness",
+            vec![ok(&finding_json(
+                "correctness",
+                "return left - right;",
+                2,
+                "caused-by-patch",
+            ))],
+        )],
         vec![synth_ok()],
     );
     let mut request = request();
@@ -471,11 +690,13 @@ fn over_budget_diff_degrades_gracefully() {
     // The review still completes with diff-backed findings...
     assert!(outcome.report.has_confirmed_findings());
     // ...and the skipped expansion is recorded honestly.
-    assert!(outcome
-        .report
-        .checks_not_performed
-        .iter()
-        .any(|c| c.contains("exceeds the token budget")));
+    assert!(
+        outcome
+            .report
+            .checks_not_performed
+            .iter()
+            .any(|c| c.contains("exceeds the token budget"))
+    );
     assert_eq!(outcome.manifest.context.as_ref().unwrap().expanded_files, 0);
     assert!(outcome.manifest.context.as_ref().unwrap().truncated_files >= 1);
 }
@@ -487,19 +708,202 @@ fn repeated_runs_produce_identical_findings() {
             .report
             .findings
             .iter()
-            .map(|f| (f.title.clone(), f.file.clone(), f.line, f.severity, f.sources.clone()))
+            .map(|f| {
+                (
+                    f.title.clone(),
+                    f.file.clone(),
+                    f.line,
+                    f.severity,
+                    f.sources.clone(),
+                )
+            })
             .collect::<Vec<_>>()
     };
     let first = run(
-        &[("correctness", vec![ok(&finding_json("correctness", "return left - right;", 2, "caused-by-patch"))])],
+        &[(
+            "correctness",
+            vec![ok(&finding_json(
+                "correctness",
+                "return left - right;",
+                2,
+                "caused-by-patch",
+            ))],
+        )],
         vec![synth_ok()],
     );
     let baseline = signature(&first);
     for _ in 0..2 {
         let repeat = run(
-            &[("correctness", vec![ok(&finding_json("correctness", "return left - right;", 2, "caused-by-patch"))])],
+            &[(
+                "correctness",
+                vec![ok(&finding_json(
+                    "correctness",
+                    "return left - right;",
+                    2,
+                    "caused-by-patch",
+                ))],
+            )],
             vec![synth_ok()],
         );
         assert_eq!(signature(&repeat), baseline);
     }
+}
+
+#[test]
+fn usage_statistics_aggregate_per_model_with_cost() {
+    let (clients, _logs) = clients_for(
+        &[(
+            "correctness",
+            vec![ok(&finding_json(
+                "correctness",
+                "return left - right;",
+                2,
+                "caused-by-patch",
+            ))],
+        )],
+        vec![synth_ok()],
+    );
+    let mut request = request();
+    request.config.pricing.insert(
+        "test-model".to_owned(),
+        reviewer::PricingConfig {
+            input: Some(1.0),
+            output: Some(2.0),
+        },
+    );
+    let outcome = run_review_with_clients(&request, clients, None).expect("review runs");
+
+    // One row per model: correctness + synthesizer both ran test-model.
+    let usage = &outcome.report.usage;
+    assert_eq!(usage.len(), 1);
+    let row = &usage[0];
+    assert_eq!(row.model, "test-model");
+    assert!(row.agents.contains(&"correctness".to_owned()));
+    assert!(row.agents.contains(&"synthesizer".to_owned()));
+    assert_eq!(row.rounds, 2); // one specialist round + one synthesizer round
+    // Each scripted round reports 10 prompt / 5 completion tokens.
+    assert_eq!(row.prompt_tokens, 20);
+    assert_eq!(row.completion_tokens, 10);
+    // Scripted transports complete instantly, so total_ms may be 0;
+    // tokens_per_second is only computed when time was measured.
+    if row.total_ms > 0 {
+        let tps = row.tokens_per_second.expect("speed computed");
+        assert!(tps > 0.0);
+    }
+    // 20 prompt tok at $1/M + 10 completion tok at $2/M = $0.00004.
+    let cost = row.cost_usd.expect("cost computed");
+    assert!((cost - 0.00004).abs() < 1e-9, "cost was {cost}");
+
+    let md = outcome.report.render_markdown();
+    assert!(md.contains("## Usage Statistics"));
+    assert!(md.contains("### test-model"));
+    assert!(md.contains("- Input tokens: 20"));
+    assert!(md.contains("- Output tokens: 10"));
+    if row.total_ms > 0 {
+        assert!(md.contains("- Mean speed:"));
+    }
+    assert!(md.contains("- Cost: $0.0000"));
+    assert!(md.contains("Total cost: $0.0000"));
+}
+
+#[test]
+fn usage_statistics_omit_cost_without_pricing() {
+    let outcome = run(
+        &[(
+            "correctness",
+            vec![ok(&finding_json(
+                "correctness",
+                "return left - right;",
+                2,
+                "caused-by-patch",
+            ))],
+        )],
+        vec![synth_ok()],
+    );
+    let row = &outcome.report.usage[0];
+    assert_eq!(row.model, "test-model");
+    assert!(row.cost_usd.is_none());
+    assert_eq!(row.total_ms > 0, row.tokens_per_second.is_some());
+    let md = outcome.report.render_markdown();
+    assert!(md.contains("## Usage Statistics"));
+    assert!(!md.contains("Total cost"));
+}
+
+#[test]
+fn output_cap_is_sent_on_the_wire() {
+    // The resolved LlmConfig cap (global limits and per-agent override
+    // are unit-tested in lib.rs) serializes as max_completion_tokens;
+    // clients without a cap omit the field.
+    let (mut clients, mut logs) =
+        clients_for(&[("security", vec![ok(&empty_json())])], vec![synth_ok()]);
+    let mut capped = llm_config();
+    capped.max_output_tokens = Some(999);
+    let (transport, log) = ScriptedTransport::new(vec![ok(&finding_json(
+        "correctness",
+        "return left - right;",
+        2,
+        "caused-by-patch",
+    ))]);
+    clients.insert(
+        "correctness".to_owned(),
+        LlmClient::with_transport(capped, Box::new(transport)),
+    );
+    logs.insert("correctness".to_owned(), log);
+
+    let outcome = run_review_with_clients(&request(), clients, None).expect("review runs");
+    assert_eq!(outcome.report.findings.len(), 1);
+
+    let correctness = logs.get("correctness").unwrap().request(0);
+    assert_eq!(correctness["max_completion_tokens"], 999);
+    let security = logs.get("security").unwrap().request(0);
+    assert!(security.get("max_completion_tokens").is_none());
+    let synthesizer = logs.get("synthesizer").unwrap().request(0);
+    assert!(synthesizer.get("max_completion_tokens").is_none());
+}
+
+#[test]
+fn length_finish_reason_fails_with_actionable_error() {
+    // A provider-capped reply (finish_reason=length) must fail the
+    // review with the knob named in the error, without a repair round.
+    let truncated = Step::Ok(
+        serde_json::json!({
+            "model": "test-model",
+            "choices": [{
+                "index": 0,
+                "message": {"content": "{\"agent\":\"correctness\",\"findings\":[]"},
+                "finish_reason": "length"
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        })
+        .to_string(),
+    );
+    let (clients, logs) = clients_for(&[("correctness", vec![truncated])], vec![synth_ok()]);
+    let err = run_review_with_clients(&request(), clients, None).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("agent correctness failed"), "{msg}");
+    assert!(msg.contains("output token limit reached"), "{msg}");
+    assert!(msg.contains("limits.max_output_tokens"), "{msg}");
+    // No repair round: exactly one request to the capped agent.
+    assert_eq!(logs.get("correctness").unwrap().request_count(), 1);
+    // The synthesizer never ran.
+    assert_eq!(logs.get("synthesizer").unwrap().request_count(), 0);
+}
+
+#[test]
+fn zero_output_cap_omits_wire_field() {
+    // limits.max_output_tokens = 0 disables the cap: the request omits
+    // max_completion_tokens entirely.
+    let mut config = Config::default();
+    config.limits.max_output_tokens = Some(0);
+    let mut request = request();
+    request.config = config;
+
+    let (clients, logs) = clients_for(
+        &[("correctness", vec![ok(&empty_json())])],
+        vec![synth_empty()],
+    );
+    run_review_with_clients(&request, clients, None).expect("review runs");
+    let correctness = logs.get("correctness").unwrap().request(0);
+    assert!(correctness.get("max_completion_tokens").is_none());
+    assert!(correctness.get("max_tokens").is_none());
 }

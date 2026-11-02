@@ -20,7 +20,11 @@ pub struct LlmConfig {
     /// model (the `model` field is omitted from the request).
     pub model: Option<String>,
     pub temperature: f32,
-    pub max_tokens: Option<u32>,
+    /// Cap on completion tokens per round; `None` omits the field from
+    /// the request. Sized above any legitimate (bounded-JSON) answer so
+    /// it only ever stops runaway generation; hitting it surfaces as
+    /// [`LlmError::Truncated`] rather than a silently cut-off reply.
+    pub max_output_tokens: Option<u32>,
     /// Request `response_format: {"type": "json_object"}`.
     pub json_mode: bool,
     /// Stream the response over SSE (`"stream": true`). Streaming gives
@@ -38,7 +42,7 @@ impl LlmConfig {
             base_url: base_url.into(),
             model: Some(model.into()),
             temperature: 0.0,
-            max_tokens: None,
+            max_output_tokens: None,
             json_mode: true,
             stream: true,
             timeout: Duration::from_secs(120),
@@ -54,6 +58,10 @@ pub enum LlmError {
     Http(u16, String),
     Network(String),
     Timeout,
+    /// The provider stopped the completion at the output token cap
+    /// (`finish_reason=length`). Not retryable: the reply is truncated
+    /// and would parse as invalid output.
+    Truncated,
 }
 
 impl std::fmt::Display for LlmError {
@@ -62,6 +70,11 @@ impl std::fmt::Display for LlmError {
             LlmError::Http(code, body) => write!(f, "provider returned HTTP {code}: {body}"),
             LlmError::Network(msg) => write!(f, "network error: {msg}"),
             LlmError::Timeout => write!(f, "request timed out"),
+            LlmError::Truncated => write!(
+                f,
+                "output token limit reached (finish_reason=length); raise \
+                 limits.max_output_tokens or disable it"
+            ),
         }
     }
 }
@@ -73,6 +86,7 @@ impl LlmError {
         match self {
             LlmError::Network(_) | LlmError::Timeout => true,
             LlmError::Http(code, _) => *code == 429 || *code >= 500,
+            LlmError::Truncated => false,
         }
     }
 }
@@ -152,9 +166,12 @@ fn http_error(response: reqwest::blocking::Response) -> LlmError {
         .find_map(|name| response.headers().get(*name))
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let mut body = response
-        .text()
-        .unwrap_or_else(|err| format!("<could not read error response body: {}>", err.without_url()));
+    let mut body = response.text().unwrap_or_else(|err| {
+        format!(
+            "<could not read error response body: {}>",
+            err.without_url()
+        )
+    });
     const MAX_ERROR_BODY_BYTES: usize = 2048;
     if body.len() > MAX_ERROR_BODY_BYTES {
         let mut boundary = MAX_ERROR_BODY_BYTES;
@@ -172,7 +189,9 @@ fn http_error(response: reqwest::blocking::Response) -> LlmError {
 
 impl HttpTransport {
     pub fn new(timeout: Duration, api_key: Option<String>) -> anyhow::Result<Self> {
-        let http = reqwest::blocking::Client::builder().timeout(timeout).build()?;
+        let http = reqwest::blocking::Client::builder()
+            .timeout(timeout)
+            .build()?;
         Ok(Self { http, api_key })
     }
 }
@@ -247,7 +266,8 @@ impl Transport for HttpTransport {
                 if !event_data.is_empty() {
                     let payload = event_data.join("\n");
                     event_data.clear();
-                    if consume_stream_event(&payload, &mut completion, &mut progress, on_progress)? {
+                    if consume_stream_event(&payload, &mut completion, &mut progress, on_progress)?
+                    {
                         break;
                     }
                 }
@@ -342,7 +362,11 @@ impl LlmClient {
     /// Build a client over a custom transport (tests, embedders).
     pub fn with_transport(config: LlmConfig, transport: Box<dyn Transport>) -> Self {
         let url = openai::chat_url(&config.base_url);
-        Self { transport, config, url }
+        Self {
+            transport,
+            config,
+            url,
+        }
     }
 
     pub fn config(&self) -> &LlmConfig {
@@ -398,6 +422,12 @@ impl LlmClient {
             };
             match result {
                 Ok(response) => {
+                    // A capped round produces truncated text; fail fast
+                    // with an actionable error instead of feeding it to
+                    // the repair loop.
+                    if response.finish_reason.as_deref() == Some("length") {
+                        return Err(LlmError::Truncated);
+                    }
                     return Ok(LlmOutput {
                         content: response.content,
                         model: response
@@ -442,6 +472,7 @@ mod tests {
         assert!(LlmError::Http(503, String::new()).is_retryable());
         assert!(!LlmError::Http(400, String::new()).is_retryable());
         assert!(!LlmError::Http(401, String::new()).is_retryable());
+        assert!(!LlmError::Truncated.is_retryable());
     }
 
     /// Transport that always fails with the given error.
@@ -472,7 +503,8 @@ mod tests {
                     break;
                 }
                 request.extend_from_slice(&buffer[..count]);
-                if let Some(headers_end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                if let Some(headers_end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n")
+                {
                     let headers = String::from_utf8_lossy(&request[..headers_end]);
                     let content_length = headers
                         .lines()
@@ -510,7 +542,9 @@ mod tests {
         let mut config = LlmConfig::new(base_url, "gateway/model");
         config.max_retries = 0;
         let client = LlmClient::new(config, Some("test-key".to_owned())).unwrap();
-        let output = client.complete(&[ChatMessage::user("review")], None, None).unwrap();
+        let output = client
+            .complete(&[ChatMessage::user("review")], None, None)
+            .unwrap();
         let request = String::from_utf8(request_rx.recv().unwrap()).unwrap();
         server.join().unwrap();
 
@@ -544,7 +578,9 @@ mod tests {
             config,
             Box::new(FailingTransport(LlmError::Http(500, "boom".into()))),
         );
-        let err = client.complete(&[ChatMessage::user("u")], None, None).unwrap_err();
+        let err = client
+            .complete(&[ChatMessage::user("u")], None, None)
+            .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("HTTP 500"));
         assert!(msg.contains("specified no model"));
@@ -557,7 +593,9 @@ mod tests {
             LlmConfig::new("http://x", "m"),
             Box::new(FailingTransport(LlmError::Http(500, "boom".into()))),
         );
-        let err = client.complete(&[ChatMessage::user("u")], None, None).unwrap_err();
+        let err = client
+            .complete(&[ChatMessage::user("u")], None, None)
+            .unwrap_err();
         assert!(err.to_string().contains("boom"));
         assert!(!err.to_string().contains("specified no model"));
     }
@@ -568,7 +606,9 @@ mod tests {
             no_model_config(),
             Box::new(FailingTransport(LlmError::Http(400, "bad request".into()))),
         );
-        let err = client.complete(&[ChatMessage::user("u")], None, None).unwrap_err();
+        let err = client
+            .complete(&[ChatMessage::user("u")], None, None)
+            .unwrap_err();
         assert!(err.to_string().contains("bad request"));
         assert!(!err.to_string().contains("specified no model"));
     }
@@ -585,6 +625,27 @@ mod tests {
         };
         let _ = client.complete(&[ChatMessage::user("u")], Some(&hook), None);
         let seen = seen.into_inner().unwrap();
-        assert!(seen.iter().all(|(_, msg)| msg.contains("specified no model")));
+        assert!(
+            seen.iter()
+                .all(|(_, msg)| msg.contains("specified no model"))
+        );
+    }
+
+    #[test]
+    fn length_finish_reason_fails_fast_with_actionable_error() {
+        // A reply capped by the provider carries finish_reason=length;
+        // the client must fail before returning truncated content.
+        let transport = crate::tests_support::scripted_transport(vec![Ok(
+            r#"{"model":"m","choices":[{"index":0,"message":{"content":"{\"agent\":\"correctness\",\"findings\":[]}"},"finish_reason":"length"}],"usage":null}"#.to_owned(),
+        )]);
+        let client =
+            LlmClient::with_transport(LlmConfig::new("http://x", "m"), Box::new(transport));
+        let err = client
+            .complete(&[ChatMessage::user("u")], None, None)
+            .unwrap_err();
+        assert!(matches!(err, LlmError::Truncated));
+        let msg = err.to_string();
+        assert!(msg.contains("output token limit reached"));
+        assert!(msg.contains("limits.max_output_tokens"));
     }
 }

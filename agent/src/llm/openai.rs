@@ -21,15 +21,24 @@ pub struct ChatMessage {
 
 impl ChatMessage {
     pub fn system(content: impl Into<String>) -> Self {
-        Self { role: Role::System, content: content.into() }
+        Self {
+            role: Role::System,
+            content: content.into(),
+        }
     }
 
     pub fn user(content: impl Into<String>) -> Self {
-        Self { role: Role::User, content: content.into() }
+        Self {
+            role: Role::User,
+            content: content.into(),
+        }
     }
 
     pub fn assistant(content: impl Into<String>) -> Self {
-        Self { role: Role::Assistant, content: content.into() }
+        Self {
+            role: Role::Assistant,
+            content: content.into(),
+        }
     }
 }
 
@@ -51,7 +60,7 @@ struct ChatRequest<'a> {
     messages: &'a [ChatMessage],
     temperature: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
-    max_tokens: Option<u32>,
+    max_completion_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_format: Option<ResponseFormat>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -118,14 +127,14 @@ pub fn build_request_body(config: &LlmConfig, messages: &[ChatMessage]) -> Strin
         model: config.model.as_deref(),
         messages,
         temperature: config.temperature,
-        max_tokens: config.max_tokens,
-        response_format: config
-            .json_mode
-            .then(|| ResponseFormat { kind: "json_object".into() }),
+        max_completion_tokens: config.max_output_tokens,
+        response_format: config.json_mode.then(|| ResponseFormat {
+            kind: "json_object".into(),
+        }),
         stream: config.stream.then_some(true),
-        stream_options: config
-            .stream
-            .then_some(StreamOptions { include_usage: true }),
+        stream_options: config.stream.then_some(StreamOptions {
+            include_usage: true,
+        }),
     };
     serde_json::to_string(&body).expect("request serializes")
 }
@@ -148,9 +157,18 @@ mod tests {
 
     #[test]
     fn chat_url_appends_path() {
-        assert_eq!(chat_url("https://api.openai.com/v1"), "https://api.openai.com/v1/chat/completions");
-        assert_eq!(chat_url("http://localhost:18082/v1/"), "http://localhost:18082/v1/chat/completions");
-        assert_eq!(chat_url("http://localhost:8080"), "http://localhost:8080/chat/completions");
+        assert_eq!(
+            chat_url("https://api.openai.com/v1"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_url("http://localhost:18082/v1/"),
+            "http://localhost:18082/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_url("http://localhost:8080"),
+            "http://localhost:8080/chat/completions"
+        );
     }
 
     #[test]
@@ -161,13 +179,13 @@ mod tests {
             model: config.model.as_deref(),
             messages: &messages,
             temperature: config.temperature,
-            max_tokens: None,
+            max_completion_tokens: None,
             response_format: None,
             stream: None,
             stream_options: None,
         };
         let json = serde_json::to_value(&body).unwrap();
-        assert!(json.get("max_tokens").is_none());
+        assert!(json.get("max_completion_tokens").is_none());
         assert!(json.get("response_format").is_none());
         assert_eq!(json["messages"][0]["role"], "system");
     }

@@ -14,14 +14,16 @@ pub mod manifest;
 pub mod report;
 pub mod synthesis;
 
-pub use agents::{registry, AgentDefinition, AgentRunOutcome, AgentStats};
-pub use config::{Config, LimitsConfig};
+pub use agents::{AgentDefinition, AgentRunOutcome, AgentStats, registry};
+pub use config::{Config, LimitsConfig, Pricing, PricingConfig};
 pub use context::{RepoContext, Toolchain};
-pub use diff::{parse_unified_diff, FileDiff, Hunk};
+pub use diff::{FileDiff, Hunk, parse_unified_diff};
 pub use llm::{LlmClient, LlmConfig, LlmError, LlmOutput};
 pub use manifest::{Manifest, ProviderSummary};
-pub use report::{Confidence, Finding, FindingCategory, Question, Report, ReviewMetadata, Severity};
-pub use synthesis::{run_synthesis, pre_merge, SynthesisOutcome};
+pub use report::{
+    Confidence, Finding, FindingCategory, ModelUsage, Question, Report, ReviewMetadata, Severity,
+};
+pub use synthesis::{SynthesisOutcome, pre_merge, run_synthesis};
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -122,8 +124,7 @@ const DEFAULT_KEYRING_ACCOUNT: &str = "api_key";
 /// In-process cache of the last successful keyring lookup: reading a
 /// keyring entry can prompt the user for authorization (macOS Keychain),
 /// so the key is fetched at most once per process run.
-static KEYRING_CACHE: std::sync::OnceLock<(String, String, String)> =
-    std::sync::OnceLock::new();
+static KEYRING_CACHE: std::sync::OnceLock<(String, String, String)> = std::sync::OnceLock::new();
 
 /// Resolve the API key: the environment variable named by
 /// `provider.api_key_env` wins when set; otherwise the system keyring
@@ -162,7 +163,9 @@ fn resolve_api_key(config: &Config) -> anyhow::Result<Option<String>> {
                      entry {service}/{account} could not be read: {e}"
                 )
             } else {
-                anyhow::anyhow!("could not read API key from system keyring entry {service}/{account}: {e}")
+                anyhow::anyhow!(
+                    "could not read API key from system keyring entry {service}/{account}: {e}"
+                )
             }
         })?;
         if key.is_empty() {
@@ -195,7 +198,10 @@ pub fn resolve_provider(config: &Config) -> anyhow::Result<(LlmConfig, Option<St
         base_url: base_url.clone(),
         model,
         temperature: 0.0,
-        max_tokens: None,
+        max_output_tokens: config
+            .limits
+            .max_output_tokens
+            .and_then(normalize_output_cap),
         json_mode: config.json_mode,
         stream: true,
         timeout: Duration::from_secs(config.limits.request_timeout_secs),
@@ -203,6 +209,33 @@ pub fn resolve_provider(config: &Config) -> anyhow::Result<(LlmConfig, Option<St
         retry_base_delay: Duration::from_millis(config.limits.retry_base_delay_ms),
     };
     Ok((llm_config, api_key))
+}
+
+/// Map a configured output-token cap to the wire value: `0` disables
+/// the cap (TOML has no null), any other value is passed through.
+fn normalize_output_cap(cap: u32) -> Option<u32> {
+    match cap {
+        0 => None,
+        cap => Some(cap),
+    }
+}
+
+/// Per-agent LLM config: the resolved provider config with the agent's
+/// `[agents.<id>]` model and output-cap overrides applied. Agents
+/// without overrides keep the global values.
+fn specialist_config(config: &Config, base: &LlmConfig, agent_id: &str) -> LlmConfig {
+    let mut llm_config = base.clone();
+    if let Some(model) = config.agents.get(agent_id).and_then(|a| a.model.clone()) {
+        llm_config.model = Some(model);
+    }
+    if let Some(cap) = config
+        .agents
+        .get(agent_id)
+        .and_then(|a| a.max_output_tokens)
+    {
+        llm_config.max_output_tokens = normalize_output_cap(cap);
+    }
+    llm_config
 }
 
 /// Run a full review over the default HTTP transport, selecting agents
@@ -244,10 +277,7 @@ fn run_review_default(
 
     let mut clients: BTreeMap<String, LlmClient> = BTreeMap::new();
     for def in &selection {
-        let mut config = llm_config.clone();
-        if let Some(model) = request.config.agents.get(def.id).and_then(|a| a.model.clone()) {
-            config.model = Some(model);
-        }
+        let config = specialist_config(&request.config, &llm_config, def.id);
         clients.insert(def.id.to_owned(), LlmClient::new(config, api_key.clone())?);
     }
     let mut synth_config = llm_config.clone();
@@ -256,7 +286,10 @@ fn run_review_default(
         .synthesizer_model
         .clone()
         .or(llm_config.model.clone());
-    clients.insert(synthesis::SYNTHESIZER_ID.to_owned(), LlmClient::new(synth_config, api_key.clone())?);
+    clients.insert(
+        synthesis::SYNTHESIZER_ID.to_owned(),
+        LlmClient::new(synth_config, api_key.clone())?,
+    );
 
     let mut outcome = run_review_with_clients(request, clients, events)?;
     outcome.manifest.provider.api_key_used = api_key.is_some();
@@ -273,7 +306,10 @@ pub fn run_review_with_clients(
     clients: BTreeMap<String, LlmClient>,
     events: Option<&Sender<ReviewEvent>>,
 ) -> anyhow::Result<ReviewOutcome> {
-    emit_failure(events, run_review_with_clients_inner(request, clients, events))
+    emit_failure(
+        events,
+        run_review_with_clients_inner(request, clients, events),
+    )
 }
 
 fn emit_failure(
@@ -300,7 +336,10 @@ fn run_review_with_clients_inner(
     let changed: usize = files.iter().map(FileDiff::changed_line_count).sum();
 
     if let Some(tx) = events {
-        tx.send(ReviewEvent::Started { files: files.len(), hunks })?;
+        tx.send(ReviewEvent::Started {
+            files: files.len(),
+            hunks,
+        })?;
     }
 
     // Repository context: toolchain detection, triage notes, and hunk
@@ -336,7 +375,8 @@ fn run_review_with_clients_inner(
 
     // Fan out with bounded concurrency; aggregate in registry order.
     let semaphore = agents::Semaphore::new(request.config.limits.max_concurrency);
-    let (result_tx, result_rx) = std::sync::mpsc::channel::<(String, anyhow::Result<AgentRunOutcome>)>();
+    let (result_tx, result_rx) =
+        std::sync::mpsc::channel::<(String, anyhow::Result<AgentRunOutcome>)>();
     std::thread::scope(|scope| {
         for def in &defs {
             let client = clients
@@ -380,8 +420,14 @@ fn run_review_with_clients_inner(
     }
 
     let mut merged = synthesis::pre_merge(findings);
-    let synthesis_outcome =
-        synthesis::run_synthesis(synth_client, &merged, &files, &context, &mut questions, events)?;
+    let synthesis_outcome = synthesis::run_synthesis(
+        synth_client,
+        &merged,
+        &files,
+        &context,
+        &mut questions,
+        events,
+    )?;
     merged.clear();
     agent_stats.push(synthesis_outcome.stats.clone());
 
@@ -399,14 +445,17 @@ fn run_review_with_clients_inner(
         synthesis_outcome.summary
     };
     report.checks_not_performed.clear();
-    report.checks_not_performed
+    report
+        .checks_not_performed
         .push("Repository contents were not inspected (diff-only review).".to_owned());
     for check in context.checks_not_performed() {
         report.checks_not_performed.push(check);
     }
     for def in registry() {
         if !defs.iter().any(|d| d.id == def.id) {
-            report.checks_not_performed.push(format!("Agent `{}` did not run in this review.", def.id));
+            report
+                .checks_not_performed
+                .push(format!("Agent `{}` did not run in this review.", def.id));
         }
     }
     let mut models: Vec<String> = agent_stats.iter().map(|s| s.model.clone()).collect();
@@ -416,6 +465,7 @@ fn run_review_with_clients_inner(
     if let Some(source) = &request.config.source {
         report.metadata.config_source = Some(source.display().to_string());
     }
+    report.usage = aggregate_usage(&agent_stats, &request.config.pricing);
 
     let mut manifest = Manifest::new(ProviderSummary {
         base_url: synth_client.config().base_url.clone(),
@@ -427,7 +477,11 @@ fn run_review_with_clients_inner(
         api_key_used: false,
     });
     manifest.context = Some(manifest::ContextSummary {
-        toolchains: context.toolchains.iter().map(|t| t.as_str().to_owned()).collect(),
+        toolchains: context
+            .toolchains
+            .iter()
+            .map(|t| t.as_str().to_owned())
+            .collect(),
         expanded_files: context.expansion.len(),
         truncated_files: context.truncated.len() + usize::from(context.budget_exceeded),
     });
@@ -436,9 +490,83 @@ fn run_review_with_clients_inner(
     }
 
     if let Some(tx) = events {
-        tx.send(ReviewEvent::Finished { report: report.clone() })?;
+        tx.send(ReviewEvent::Finished {
+            report: report.clone(),
+        })?;
     }
     Ok(ReviewOutcome { report, manifest })
+}
+
+/// Aggregate per-agent stats into per-model usage rows, sorted by model
+/// name. `total_ms` is the total wall time: the span from the earliest
+/// round start to the latest round end across all agents on the model,
+/// so concurrently running agents are not double-counted. The mean
+/// tok/s divides total completion tokens by that wall time. Cost is
+/// estimated when the configuration prices the model.
+fn aggregate_usage(stats: &[AgentStats], pricing: &config::Pricing) -> Vec<ModelUsage> {
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct Totals {
+        agents: Vec<String>,
+        rounds: u32,
+        attempts: u32,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        wall_started_ms: Option<u64>,
+        wall_ended_ms: Option<u64>,
+    }
+
+    let mut by_model: BTreeMap<String, Totals> = BTreeMap::new();
+    for stat in stats {
+        let entry = by_model.entry(stat.model.clone()).or_default();
+        if !entry.agents.contains(&stat.id) {
+            entry.agents.push(stat.id.clone());
+        }
+        entry.rounds += stat.rounds;
+        entry.attempts += stat.attempts;
+        entry.prompt_tokens += stat.prompt_tokens.unwrap_or(0);
+        entry.completion_tokens += stat.completion_tokens.unwrap_or(0);
+        entry.wall_started_ms = Some(
+            entry
+                .wall_started_ms
+                .unwrap_or(u64::MAX)
+                .min(stat.wall_started_ms.unwrap_or(u64::MAX)),
+        );
+        entry.wall_ended_ms = Some(
+            entry
+                .wall_ended_ms
+                .unwrap_or(0)
+                .max(stat.wall_ended_ms.unwrap_or(0)),
+        );
+    }
+
+    by_model
+        .into_iter()
+        .map(|(model, totals)| {
+            let total_ms = match (totals.wall_started_ms, totals.wall_ended_ms) {
+                (Some(start), Some(end)) if end >= start && start != u64::MAX => end - start,
+                _ => 0,
+            };
+            let seconds = total_ms as f64 / 1000.0;
+            ModelUsage {
+                cost_usd: pricing.get(&model).map(|price| {
+                    totals.prompt_tokens as f64 / 1_000_000.0 * price.input.unwrap_or(0.0)
+                        + totals.completion_tokens as f64 / 1_000_000.0
+                            * price.output.unwrap_or(0.0)
+                }),
+                tokens_per_second: (total_ms > 0)
+                    .then(|| totals.completion_tokens as f64 / seconds),
+                model,
+                agents: totals.agents,
+                rounds: totals.rounds,
+                attempts: totals.attempts,
+                prompt_tokens: totals.prompt_tokens,
+                completion_tokens: totals.completion_tokens,
+                total_ms,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -485,6 +613,62 @@ mod tests {
     }
 
     #[test]
+    fn provider_resolution_applies_output_cap_with_zero_unlimited() {
+        let mut config = Config {
+            base_url: Some("http://localhost:1/v1".into()),
+            ..Config::default()
+        };
+        // Default: 16,384 from LimitsConfig::default.
+        let (llm, _) = resolve_provider(&config).unwrap();
+        assert_eq!(llm.max_output_tokens, Some(16_384));
+
+        // Explicit override passes through.
+        config.limits.max_output_tokens = Some(1234);
+        let (llm, _) = resolve_provider(&config).unwrap();
+        assert_eq!(llm.max_output_tokens, Some(1234));
+
+        // 0 disables the cap.
+        config.limits.max_output_tokens = Some(0);
+        let (llm, _) = resolve_provider(&config).unwrap();
+        assert_eq!(llm.max_output_tokens, None);
+    }
+
+    #[test]
+    fn specialist_config_applies_per_agent_overrides() {
+        let mut config = Config {
+            base_url: Some("http://localhost:1/v1".into()),
+            ..Config::default()
+        };
+        config.limits.max_output_tokens = Some(1234);
+        config.agents.insert(
+            "correctness".to_owned(),
+            config::AgentConfig {
+                model: Some("agent-model".into()),
+                max_output_tokens: Some(999),
+                ..Default::default()
+            },
+        );
+        config.agents.insert(
+            "performance".to_owned(),
+            config::AgentConfig {
+                max_output_tokens: Some(0), // disables the cap
+                ..Default::default()
+            },
+        );
+
+        let (base, _) = resolve_provider(&config).unwrap();
+        let correctness = specialist_config(&config, &base, "correctness");
+        assert_eq!(correctness.model.as_deref(), Some("agent-model"));
+        assert_eq!(correctness.max_output_tokens, Some(999));
+
+        let performance = specialist_config(&config, &base, "performance");
+        assert_eq!(performance.max_output_tokens, None);
+
+        let security = specialist_config(&config, &base, "security");
+        assert_eq!(security.max_output_tokens, Some(1234));
+    }
+
+    #[test]
     fn provider_resolution_enforces_api_key_env() {
         let mut config = Config::default();
         config.base_url = Some("http://localhost:1/v1".into());
@@ -525,7 +709,14 @@ mod tests {
         let ids: Vec<&str> = registry().iter().map(|d| d.id).collect();
         assert_eq!(
             ids,
-            vec!["correctness", "security", "tests", "api-compat", "performance", "maintainability"]
+            vec![
+                "correctness",
+                "security",
+                "tests",
+                "api-compat",
+                "performance",
+                "maintainability"
+            ]
         );
     }
 
@@ -565,5 +756,8 @@ pub mod tests_support {
     pub fn scripted_transport(steps: Vec<Result<String, LlmError>>) -> UnitTransport {
         let mut steps = steps;
         steps.reverse();
-        UnitTransport { steps: std::sync::Mutex::new(steps) }
-    }}
+        UnitTransport {
+            steps: std::sync::Mutex::new(steps),
+        }
+    }
+}

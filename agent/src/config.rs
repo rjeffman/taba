@@ -3,8 +3,8 @@
 //! Precedence: CLI flags > env (`REVIEWER_*`) > config file > defaults.
 //! A missing config file is not an error; a malformed one is.
 
-use std::path::{Path, PathBuf};
 use serde::Deserialize;
+use std::path::{Path, PathBuf};
 
 pub const CONFIG_FILE_NAME: &str = "reviewer.toml";
 
@@ -57,6 +57,9 @@ pub struct LimitsConfig {
     pub max_retries: u32,
     pub retry_base_delay_ms: u64,
     pub max_diff_tokens: usize,
+    /// Output token cap per LLM round; `Some(0)` disables the cap.
+    #[serde(default)]
+    pub max_output_tokens: Option<u32>,
     pub context_expansion_lines: usize,
 }
 
@@ -68,6 +71,10 @@ impl Default for LimitsConfig {
             max_retries: 3,
             retry_base_delay_ms: 500,
             max_diff_tokens: 60_000,
+            // ~4x the largest legitimate specialist answer (bounded
+            // JSON: max_findings findings + one repair round); only
+            // runaway generation ever hits it.
+            max_output_tokens: Some(16_384),
             context_expansion_lines: 5,
         }
     }
@@ -79,6 +86,9 @@ pub struct AgentConfig {
     pub enabled: Option<bool>,
     pub model: Option<String>,
     pub max_findings: Option<usize>,
+    /// Per-agent output token cap overriding `limits.max_output_tokens`
+    /// for this angle; `Some(0)` disables the cap.
+    pub max_output_tokens: Option<u32>,
 }
 
 /// A named provider/roles profile selected with `--profile NAME`.
@@ -100,7 +110,23 @@ pub struct ConfigFile {
     pub agents: std::collections::BTreeMap<String, AgentConfig>,
     #[serde(default)]
     pub profiles: std::collections::BTreeMap<String, ProfileConfig>,
+    /// Per-model token prices (USD per million tokens), keyed by model.
+    #[serde(default)]
+    pub pricing: Pricing,
 }
+
+/// Per-model token prices in USD per million tokens; used to estimate
+/// review cost. `input` matches prompt tokens, `output` matches
+/// completion tokens.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct PricingConfig {
+    pub input: Option<f64>,
+    pub output: Option<f64>,
+}
+
+/// Model pricing keyed by model name, e.g. `[pricing."rits/zai-org/glm-5-3"]`.
+pub type Pricing = std::collections::BTreeMap<String, PricingConfig>;
 
 /// Fully resolved, read-only configuration for a review run.
 #[derive(Debug, Clone)]
@@ -116,6 +142,8 @@ pub struct Config {
     pub planner_model: Option<String>,
     pub limits: LimitsConfig,
     pub agents: std::collections::BTreeMap<String, AgentConfig>,
+    /// Per-model token prices (USD per million tokens), keyed by model.
+    pub pricing: Pricing,
     /// Path the configuration was loaded from, for metadata.
     pub source: Option<PathBuf>,
 }
@@ -134,6 +162,7 @@ impl Default for Config {
             planner_model: None,
             limits: LimitsConfig::default(),
             agents: std::collections::BTreeMap::new(),
+            pricing: Pricing::new(),
             source: None,
         }
     }
@@ -192,11 +221,18 @@ impl Config {
             api_key_env: provider.api_key_env,
             api_key_keyring: provider.api_key_keyring,
             api_key_keyring_account: provider.api_key_keyring_account,
-            specialist_model: roles.specialist.and_then(|r| r.model).or(default_model.clone()),
-            synthesizer_model: roles.synthesizer.and_then(|r| r.model).or(default_model.clone()),
+            specialist_model: roles
+                .specialist
+                .and_then(|r| r.model)
+                .or(default_model.clone()),
+            synthesizer_model: roles
+                .synthesizer
+                .and_then(|r| r.model)
+                .or(default_model.clone()),
             planner_model: roles.planner.and_then(|r| r.model).or(default_model),
             limits: file.limits.unwrap_or_default(),
             agents: file.agents,
+            pricing: file.pricing,
             source: None,
         }
     }
@@ -231,7 +267,9 @@ fn discover_config_file() -> Option<PathBuf> {
         return Some(PathBuf::from(CONFIG_FILE_NAME));
     }
     if let Ok(dir) = std::env::var("HOME") {
-        let path = PathBuf::from(dir).join(".config/reviewer").join(CONFIG_FILE_NAME);
+        let path = PathBuf::from(dir)
+            .join(".config/reviewer")
+            .join(CONFIG_FILE_NAME);
         if path.is_file() {
             return Some(path);
         }
@@ -264,6 +302,30 @@ json_mode = false
 
         let config = Config::from_file(ConfigFile::default());
         assert!(config.json_mode);
+    }
+
+    #[test]
+    fn pricing_is_parsed_per_model() {
+        let text = r#"
+[provider]
+base_url = "https://api.example.test/v1"
+
+[pricing."rits/zai-org/glm-5-3"]
+input = 0.5
+output = 1.25
+
+[pricing.cheap-model]
+input = 0.1
+"#;
+        let file: ConfigFile = toml::from_str(text).unwrap();
+        let config = Config::from_file(file);
+        let glm = config.pricing.get("rits/zai-org/glm-5-3").unwrap();
+        assert_eq!(glm.input, Some(0.5));
+        assert_eq!(glm.output, Some(1.25));
+        let cheap = config.pricing.get("cheap-model").unwrap();
+        assert_eq!(cheap.input, Some(0.1));
+        assert_eq!(cheap.output, None);
+        assert!(config.pricing.get("unknown").is_none());
     }
 
     #[test]
@@ -303,7 +365,10 @@ max_findings = 5
 "#;
         let file: ConfigFile = toml::from_str(text).unwrap();
         let config = Config::from_file(file);
-        assert_eq!(config.base_url.as_deref(), Some("http://localhost:18082/v1"));
+        assert_eq!(
+            config.base_url.as_deref(),
+            Some("http://localhost:18082/v1")
+        );
         assert_eq!(config.limits.max_concurrency, 2);
         assert_eq!(config.limits.request_timeout_secs, 120);
         let security = config.agents.get("security").unwrap();
