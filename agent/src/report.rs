@@ -354,7 +354,7 @@ impl Report {
     pub fn render_markdown(&self) -> String {
         let mut out = String::new();
         out.push_str("# Code Review\n\n");
-        out.push_str(&format!("**{}**\n\n", self.verdict.label()));
+        out.push_str(&format!("**Result: {}**\n\n", self.verdict.label()));
         out.push_str("## Summary\n\n");
         out.push_str(&self.summary);
         out.push_str("\n\n");

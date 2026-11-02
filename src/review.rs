@@ -623,7 +623,7 @@ impl ReviewState {
     pub fn modal_message(&self) -> String {
         let mut out = String::new();
         if let Some(verdict) = self.verdict {
-            out.push_str(verdict.label());
+            out.push_str(&format!("Result: {}", verdict.label()));
             out.push_str("\n\n");
         }
         out.push_str(&self.summary);
@@ -1869,7 +1869,7 @@ mod tests {
         let message = app.review.modal_message();
         // The verdict leads the result and is colored red (request
         // changes) in the badge line.
-        assert!(message.starts_with("REQUEST CHANGES\n"));
+        assert!(message.starts_with("Result: REQUEST CHANGES\n"));
         let label = app.review.verdict_label().unwrap();
         assert_eq!(label.name, "Request Changes");
         assert_eq!(label.background, Color::Red);

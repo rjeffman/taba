@@ -963,7 +963,7 @@ fn verdict_reflects_findings_and_questions() {
     );
     assert_eq!(outcome.report.verdict, ReviewVerdict::RequestChanges);
     let md = outcome.report.render_markdown();
-    assert!(md.starts_with("# Code Review\n\n**REQUEST CHANGES**"));
+    assert!(md.starts_with("# Code Review\n\n**Result: REQUEST CHANGES**"));
     let json = outcome.report.render_json();
     assert!(json.contains("\"verdict\": \"request-changes\""));
 
@@ -982,7 +982,7 @@ fn verdict_reflects_findings_and_questions() {
         outcome
             .report
             .render_markdown()
-            .starts_with("# Code Review\n\n**CLARIFYING QUESTIONS**")
+            .starts_with("# Code Review\n\n**Result: CLARIFYING QUESTIONS**")
     );
 
     // Clean patch => APPROVE MERGE.
@@ -995,6 +995,6 @@ fn verdict_reflects_findings_and_questions() {
         outcome
             .report
             .render_markdown()
-            .starts_with("# Code Review\n\n**APPROVE MERGE**")
+            .starts_with("# Code Review\n\n**Result: APPROVE MERGE**")
     );
 }
