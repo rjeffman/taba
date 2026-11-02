@@ -359,7 +359,7 @@ fn run_review_with_clients_inner(
         &request.repository,
         &files,
         request.config.limits.context_expansion_lines,
-        request.config.limits.max_diff_tokens,
+        request.config.limits.max_diff_tokens.unwrap_or(60_000) as usize,
         request.diff_text.len(),
     );
     if let Some(tx) = events {

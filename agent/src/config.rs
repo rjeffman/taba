@@ -3,7 +3,53 @@
 //! Precedence: CLI flags > env (`REVIEWER_*`) > config file > defaults.
 //! A missing config file is not an error; a malformed one is.
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
+
+/// Parse a token count that may carry a binary unit suffix: `10K` =
+/// 10 * 1024, `2M` = 2 * 1024 * 1024. Plain integers (and underscores)
+/// pass through unchanged. Case-insensitive; `B` is not a suffix.
+pub(crate) fn parse_token_count(text: &str) -> Result<u64, String> {
+    let trimmed = text.trim();
+    let (digits, multiplier) = match trimmed.chars().last() {
+        Some('k' | 'K') => (&trimmed[..trimmed.len() - 1], 1024u64),
+        Some('m' | 'M') => (&trimmed[..trimmed.len() - 1], 1024 * 1024),
+        _ => (trimmed, 1),
+    };
+    let base: u64 = digits
+        .replace('_', "")
+        .parse()
+        .map_err(|_| format!("invalid token count: {text:?}"))?;
+    base.checked_mul(multiplier)
+        .ok_or_else(|| format!("token count overflow: {text:?}"))
+}
+
+/// Deserialize a token count from a TOML integer or a string with an
+/// optional `K`/`M` binary unit suffix (`"10K"`, `"2M"`). Returns
+/// `None` when the key is absent.
+pub(crate) fn de_token_count<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum IntOrString {
+        Int(u64),
+        Str(String),
+    }
+    match Option::<IntOrString>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(IntOrString::Int(v)) => u32::try_from(v)
+            .map(Some)
+            .map_err(|_| serde::de::Error::custom(format!("token count out of range: {v}"))),
+        Some(IntOrString::Str(s)) => {
+            let parsed = parse_token_count(&s).and_then(|v| {
+                u32::try_from(v).map_err(|_| format!("token count out of range: {s:?}"))
+            });
+            parsed.map(Some).map_err(serde::de::Error::custom)
+        }
+    }
+}
+
 use std::path::{Path, PathBuf};
 
 pub const CONFIG_FILE_NAME: &str = "reviewer.toml";
@@ -56,9 +102,13 @@ pub struct LimitsConfig {
     pub request_timeout_secs: u64,
     pub max_retries: u32,
     pub retry_base_delay_ms: u64,
-    pub max_diff_tokens: usize,
-    /// Output token cap per LLM round; `Some(0)` disables the cap.
-    #[serde(default)]
+    /// Maximum tokens of diff context; plain integer or `K`/`M` string
+    /// ("60K").
+    #[serde(deserialize_with = "de_token_count")]
+    pub max_diff_tokens: Option<u32>,
+    /// Output token cap per LLM round; plain integer or `K`/`M` string;
+    /// `Some(0)` disables the cap.
+    #[serde(deserialize_with = "de_token_count")]
     pub max_output_tokens: Option<u32>,
     pub context_expansion_lines: usize,
 }
@@ -70,7 +120,7 @@ impl Default for LimitsConfig {
             request_timeout_secs: 120,
             max_retries: 3,
             retry_base_delay_ms: 500,
-            max_diff_tokens: 60_000,
+            max_diff_tokens: Some(60_000),
             // ~4x the largest legitimate specialist answer (bounded
             // JSON: max_findings findings + one repair round); only
             // runaway generation ever hits it.
@@ -88,6 +138,7 @@ pub struct AgentConfig {
     pub max_findings: Option<usize>,
     /// Per-agent output token cap overriding `limits.max_output_tokens`
     /// for this angle; `Some(0)` disables the cap.
+    #[serde(default, deserialize_with = "de_token_count")]
     pub max_output_tokens: Option<u32>,
     /// Thinking depth for this angle's model ("minimal"|"low"|"medium"|
     /// "high"); forwarded as the `reasoning_effort` request field.
@@ -290,6 +341,58 @@ mod tests {
         assert_eq!(config.limits.max_concurrency, 4);
         assert_eq!(config.limits.max_retries, 3);
         assert!(config.base_url.is_none());
+    }
+
+    #[test]
+    fn token_counts_accept_k_and_m_suffixes() {
+        assert_eq!(parse_token_count("10240"), Ok(10240));
+        assert_eq!(parse_token_count("10K"), Ok(10 * 1024));
+        assert_eq!(parse_token_count("10k"), Ok(10 * 1024));
+        assert_eq!(parse_token_count("2M"), Ok(2 * 1024 * 1024));
+        assert_eq!(parse_token_count(" 1_000 "), Ok(1000));
+        assert!(parse_token_count("10X").is_err());
+        assert!(parse_token_count("").is_err());
+        assert!(parse_token_count("K").is_err());
+    }
+
+    #[test]
+    fn token_limits_parse_from_integers_and_suffixed_strings() {
+        let text = r#"
+[limits]
+max_output_tokens = "10K"
+max_diff_tokens = "2M"
+
+[agents.correctness]
+max_output_tokens = "1K"
+"#;
+        let file: ConfigFile = toml::from_str(text).unwrap();
+        let config = Config::from_file(file);
+        assert_eq!(config.limits.max_output_tokens, Some(10_240));
+        assert_eq!(config.limits.max_diff_tokens, Some(2 * 1024 * 1024));
+        assert_eq!(config.agents["correctness"].max_output_tokens, Some(1024));
+
+        // Plain integers still work.
+        let text = "[limits]\nmax_output_tokens = 1234\n";
+        let file: ConfigFile = toml::from_str(text).unwrap();
+        let config = Config::from_file(file);
+        assert_eq!(config.limits.max_output_tokens, Some(1234));
+    }
+
+    #[test]
+    fn partial_limits_section_keeps_defaults_for_unset_fields() {
+        let text = "[limits]\nmax_concurrency = 2\n";
+        let file: ConfigFile = toml::from_str(text).unwrap();
+        let config = Config::from_file(file);
+        assert_eq!(config.limits.max_concurrency, 2);
+        assert_eq!(config.limits.max_output_tokens, Some(16_384));
+        assert_eq!(config.limits.max_diff_tokens, Some(60_000));
+    }
+
+    #[test]
+    fn invalid_token_suffix_is_rejected() {
+        let text = "[limits]\nmax_output_tokens = \"10X\"\n";
+        let err = toml::from_str::<ConfigFile>(text).unwrap_err();
+        assert!(err.to_string().contains("invalid token count"));
     }
 
     #[test]

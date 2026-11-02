@@ -684,7 +684,7 @@ fn over_budget_diff_degrades_gracefully() {
         vec![synth_ok()],
     );
     let mut request = request();
-    request.config.limits.max_diff_tokens = 5; // far below the diff itself
+    request.config.limits.max_diff_tokens = Some(5); // far below the diff itself
     let outcome = run_review_with_clients(&request, clients, None).expect("review runs");
 
     // The review still completes with diff-backed findings...
