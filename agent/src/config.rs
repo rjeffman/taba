@@ -63,9 +63,10 @@ pub struct ProviderConfig {
     /// EnMaaS require a model on every request, so this is the one knob
     /// that configures them without per-role entries.
     pub default_model: Option<String>,
-    /// Default thinking depth for every role ("minimal"|"low"|"medium"|
-    /// "high"), forwarded as `reasoning_effort`; per-agent
-    /// `[agents.<id>] reasoning_effort` overrides it for that angle.
+    /// Default thinking depth for every role
+    /// ("minimal"|"low"|"medium"|"high"|"xhigh"), forwarded as
+    /// `reasoning_effort`; per-agent `[agents.<id>] reasoning_effort`
+    /// overrides it for that angle.
     pub reasoning_effort: Option<String>,
     /// Send `response_format: {"type": "json_object"}` (default true).
     /// Grammar-constrained ("guided") decoding on some gateways —
@@ -144,8 +145,9 @@ pub struct AgentConfig {
     /// for this angle; `Some(0)` disables the cap.
     #[serde(default, deserialize_with = "de_token_count")]
     pub max_output_tokens: Option<u32>,
-    /// Thinking depth for this angle's model ("minimal"|"low"|"medium"|
-    /// "high"); forwarded as the `reasoning_effort` request field.
+    /// Thinking depth for this angle's model
+    /// ("minimal"|"low"|"medium"|"high"|"xhigh"); forwarded as the
+    /// `reasoning_effort` request field.
     pub reasoning_effort: Option<String>,
 }
 

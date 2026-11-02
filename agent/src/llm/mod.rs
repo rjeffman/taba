@@ -26,9 +26,10 @@ pub struct LlmConfig {
     /// [`LlmError::Truncated`] rather than a silently cut-off reply.
     pub max_output_tokens: Option<u32>,
     /// Thinking depth to request from reasoning models
-    /// (`reasoning_effort`: "minimal"|"low"|"medium"|"high"). `None`
-    /// omits the field so the provider default applies. Not validated
-    /// locally: providers that don't support it ignore or reject it.
+    /// (`reasoning_effort`: "minimal"|"low"|"medium"|"high"|"xhigh").
+    /// `None` omits the field so the provider default applies. Not
+    /// validated locally: providers that don't support it ignore or
+    /// reject it.
     pub reasoning_effort: Option<String>,
     /// Request `response_format: {"type": "json_object"}`.
     pub json_mode: bool,
