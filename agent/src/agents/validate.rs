@@ -50,8 +50,15 @@ pub fn extract_json_object(text: &str) -> Option<&str> {
 /// Field-level validation result for one raw finding.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Validated {
-    Confirmed { severity: Severity, confidence: Confidence, category: FindingCategory },
-    Question { severity: Severity, confidence: Confidence },
+    Confirmed {
+        severity: Severity,
+        confidence: Confidence,
+        category: FindingCategory,
+    },
+    Question {
+        severity: Severity,
+        confidence: Confidence,
+    },
     Invalid(String),
 }
 
@@ -73,7 +80,10 @@ pub fn validate_finding(raw: &RawFinding) -> Validated {
     if raw.file.trim().is_empty() {
         errors.push("file is empty".to_owned());
     }
-    let line = raw.line.as_u64().filter(|l| *l > 0 && *l <= u32::MAX as u64);
+    let line = raw
+        .line
+        .as_u64()
+        .filter(|l| *l > 0 && *l <= u32::MAX as u64);
     if line.is_none() {
         errors.push(format!("line is not a positive integer: {:?}", raw.line));
     }
@@ -91,9 +101,20 @@ pub fn validate_finding(raw: &RawFinding) -> Validated {
     }
     let (severity, confidence) = (severity.unwrap(), confidence.unwrap());
     match raw.category.trim().to_ascii_lowercase().as_str() {
-        "caused-by-patch" => Validated::Confirmed { severity, confidence, category: FindingCategory::CausedByPatch },
-        "exposed-by-patch" => Validated::Confirmed { severity, confidence, category: FindingCategory::ExposedByPatch },
-        "question" => Validated::Question { severity, confidence },
+        "caused-by-patch" => Validated::Confirmed {
+            severity,
+            confidence,
+            category: FindingCategory::CausedByPatch,
+        },
+        "exposed-by-patch" => Validated::Confirmed {
+            severity,
+            confidence,
+            category: FindingCategory::ExposedByPatch,
+        },
+        "question" => Validated::Question {
+            severity,
+            confidence,
+        },
         other => Validated::Invalid(format!("invalid category: {other:?}")),
     }
 }
@@ -137,7 +158,10 @@ pub fn evidence_found(
     files.iter().filter(|f| matches_file(&f.path)).any(in_file)
         || files.iter().any(in_file)
         || context.lines_for(cited_file).any(in_context)
-        || context.expansion.iter().any(|f| f.lines.iter().any(in_context))
+        || context
+            .expansion
+            .iter()
+            .any(|f| f.lines.iter().any(in_context))
 }
 
 /// Line check: the cited new-file line must fall inside a hunk of the
@@ -164,10 +188,19 @@ mod tests {
 
     #[test]
     fn extracts_fenced_and_bare_json() {
-        assert_eq!(extract_json_object(r#"```json {"a":1} ```"#), Some(r#"{"a":1}"#));
-        assert_eq!(extract_json_object("Here you go:\n{\"a\": 1}\nDone."), Some("{\"a\": 1}"));
+        assert_eq!(
+            extract_json_object(r#"```json {"a":1} ```"#),
+            Some(r#"{"a":1}"#)
+        );
+        assert_eq!(
+            extract_json_object("Here you go:\n{\"a\": 1}\nDone."),
+            Some("{\"a\": 1}")
+        );
         assert_eq!(extract_json_object("no json here"), None);
-        assert_eq!(extract_json_object("```json\n{\"a\":1}\n```\ntrailing"), Some("{\"a\":1}"));
+        assert_eq!(
+            extract_json_object("```json\n{\"a\":1}\n```\ntrailing"),
+            Some("{\"a\":1}")
+        );
     }
 
     #[test]
@@ -231,14 +264,39 @@ mod tests {
     fn evidence_matches_diff_lines() {
         let files = parse_unified_diff(&fixture("valid.diff")).unwrap();
         let context = crate::context::RepoContext::default();
-        assert!(evidence_found("return left - right;", &files, &context, "src/example.c"));
-        assert!(evidence_found("int add(int left, int right) {", &files, &context, "src/example.c"));
+        assert!(evidence_found(
+            "return left - right;",
+            &files,
+            &context,
+            "src/example.c"
+        ));
+        assert!(evidence_found(
+            "int add(int left, int right) {",
+            &files,
+            &context,
+            "src/example.c"
+        ));
         // Whitespace-insensitive.
-        assert!(evidence_found("return   left -   right;", &files, &context, "src/example.c"));
+        assert!(evidence_found(
+            "return   left -   right;",
+            &files,
+            &context,
+            "src/example.c"
+        ));
         // Fabricated evidence fails.
-        assert!(!evidence_found("totally made up code", &files, &context, "src/example.c"));
+        assert!(!evidence_found(
+            "totally made up code",
+            &files,
+            &context,
+            "src/example.c"
+        ));
         // Evidence quoting the removed side still validates (it is in the diff).
-        assert!(evidence_found("return left + right;", &files, &context, "src/example.c"));
+        assert!(evidence_found(
+            "return left + right;",
+            &files,
+            &context,
+            "src/example.c"
+        ));
     }
 
     #[test]
@@ -248,13 +306,31 @@ mod tests {
         let mut context = crate::context::RepoContext::default();
         context.expansion.push(FileContext {
             path: "src/example.c".to_owned(),
-            lines: vec![ContextLine { line: 5, text: "int multiply(int left, int right) {".to_owned() }],
+            lines: vec![ContextLine {
+                line: 5,
+                text: "int multiply(int left, int right) {".to_owned(),
+            }],
         });
         // In the expanded context but not in the diff.
-        assert!(evidence_found("int multiply(int left, int right) {", &files, &context, "src/example.c"));
+        assert!(evidence_found(
+            "int multiply(int left, int right) {",
+            &files,
+            &context,
+            "src/example.c"
+        ));
         // A cited file that only exists in the context.
-        assert!(evidence_found("multiply", &files, &context, "src/example.c"));
-        assert!(!evidence_found("totally made up", &files, &context, "src/example.c"));
+        assert!(evidence_found(
+            "multiply",
+            &files,
+            &context,
+            "src/example.c"
+        ));
+        assert!(!evidence_found(
+            "totally made up",
+            &files,
+            &context,
+            "src/example.c"
+        ));
     }
 
     #[test]

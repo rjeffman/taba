@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use reviewer::{diff, resolve_provider, run_review, ReviewRequest};
+use reviewer::{ReviewRequest, diff, resolve_provider, run_review};
 
 /// Exit codes per `docs/review-format.md`.
 pub const EXIT_OK: i32 = 0;
@@ -80,11 +80,12 @@ pub fn parse_args(argv: &[String]) -> Result<Args, CliError> {
 
     let mut it = rest.iter();
     while let Some(arg) = it.next() {
-        let value = |it: &mut std::slice::Iter<'_, String>, flag: &str| -> Result<String, CliError> {
-            it.next()
-                .cloned()
-                .ok_or_else(|| CliError::InvalidInput(format!("{flag} requires a value")))
-        };
+        let value =
+            |it: &mut std::slice::Iter<'_, String>, flag: &str| -> Result<String, CliError> {
+                it.next()
+                    .cloned()
+                    .ok_or_else(|| CliError::InvalidInput(format!("{flag} requires a value")))
+            };
         match arg.as_str() {
             "--help" | "-h" => return invalid(usage()),
             "--repository" | "-r" => repository = PathBuf::from(value(&mut it, arg)?),
@@ -93,7 +94,9 @@ pub fn parse_args(argv: &[String]) -> Result<Args, CliError> {
             "--format" | "-f" => {
                 format = value(&mut it, arg)?;
                 if format != "md" && format != "json" {
-                    return invalid(format!("unsupported format: {format} (supported: md, json)"));
+                    return invalid(format!(
+                        "unsupported format: {format} (supported: md, json)"
+                    ));
                 }
             }
             "--base-url" => base_url = Some(value(&mut it, arg)?),
@@ -131,17 +134,30 @@ pub fn parse_args(argv: &[String]) -> Result<Args, CliError> {
     };
 
     if !repository.is_dir() {
-        return invalid(format!("Repository is not a directory: {}", repository.display()));
+        return invalid(format!(
+            "Repository is not a directory: {}",
+            repository.display()
+        ));
     }
-    let repository = repository
-        .canonicalize()
-        .map_err(|_| CliError::InvalidInput(format!("Unable to resolve repository directory: {}", repository.display())))?;
+    let repository = repository.canonicalize().map_err(|_| {
+        CliError::InvalidInput(format!(
+            "Unable to resolve repository directory: {}",
+            repository.display()
+        ))
+    })?;
 
     if !diff_file.is_file() {
-        return invalid(format!("Diff file is not a regular file: {}", diff_file.display()));
+        return invalid(format!(
+            "Diff file is not a regular file: {}",
+            diff_file.display()
+        ));
     }
-    let diff_text = std::fs::read_to_string(&diff_file)
-        .map_err(|_| CliError::InvalidInput(format!("Diff file is not readable: {}", diff_file.display())))?;
+    let diff_text = std::fs::read_to_string(&diff_file).map_err(|_| {
+        CliError::InvalidInput(format!(
+            "Diff file is not readable: {}",
+            diff_file.display()
+        ))
+    })?;
     if diff_text.trim().is_empty() {
         return invalid(format!("Diff file is empty: {}", diff_file.display()));
     }
@@ -155,12 +171,27 @@ pub fn parse_args(argv: &[String]) -> Result<Args, CliError> {
     if let Some(out) = &output {
         if let Some(parent) = out.parent() {
             if !parent.as_os_str().is_empty() && !parent.is_dir() {
-                return invalid(format!("Output directory does not exist: {}", parent.display()));
+                return invalid(format!(
+                    "Output directory does not exist: {}",
+                    parent.display()
+                ));
             }
         }
     }
 
-    Ok(Args { diff_file, repository, output, config, format, verbose, base_url, model, manifest, agents, profile })
+    Ok(Args {
+        diff_file,
+        repository,
+        output,
+        config,
+        format,
+        verbose,
+        base_url,
+        model,
+        manifest,
+        agents,
+        profile,
+    })
 }
 
 /// Execute a validated run. Returns the process exit code.
@@ -180,7 +211,9 @@ pub fn run(args: &Args) -> i32 {
 
 fn run_inner(args: &Args) -> Result<i32, CliError> {
     let profile = args.profile.clone().or_else(|| {
-        std::env::var("REVIEWER_PROFILE").ok().filter(|value| !value.is_empty())
+        std::env::var("REVIEWER_PROFILE")
+            .ok()
+            .filter(|value| !value.is_empty())
     });
     let mut config = reviewer::Config::load(args.config.as_deref(), profile.as_deref())
         .map_err(|e| CliError::InvalidInput(format!("Invalid configuration: {e}")))?;
@@ -191,10 +224,15 @@ fn run_inner(args: &Args) -> Result<i32, CliError> {
         config.specialist_model = Some(model.clone());
     }
     // Configuration problems are exit 2, before any agent runs.
-    resolve_provider(&config).map_err(|e| CliError::InvalidInput(format!("Invalid configuration: {e}")))?;
+    resolve_provider(&config)
+        .map_err(|e| CliError::InvalidInput(format!("Invalid configuration: {e}")))?;
 
-    let diff_text = std::fs::read_to_string(&args.diff_file)
-        .map_err(|_| CliError::Runtime(format!("Unable to read diff file: {}", args.diff_file.display())))?;
+    let diff_text = std::fs::read_to_string(&args.diff_file).map_err(|_| {
+        CliError::Runtime(format!(
+            "Unable to read diff file: {}",
+            args.diff_file.display()
+        ))
+    })?;
 
     let request = ReviewRequest {
         diff_text,
@@ -202,8 +240,8 @@ fn run_inner(args: &Args) -> Result<i32, CliError> {
         config,
         agents: args.agents.clone(),
     };
-    let outcome = run_review(&request, None)
-        .map_err(|e| CliError::Runtime(format!("Review failed: {e}")))?;
+    let outcome =
+        run_review(&request, None).map_err(|e| CliError::Runtime(format!("Review failed: {e}")))?;
     let content = if args.format == "json" {
         outcome.report.render_json()
     } else {
@@ -227,7 +265,11 @@ fn run_inner(args: &Args) -> Result<i32, CliError> {
             outcome.report.questions.len()
         );
     }
-    Ok(if outcome.report.has_confirmed_findings() { EXIT_FINDINGS } else { EXIT_OK })
+    Ok(if outcome.report.has_confirmed_findings() {
+        EXIT_FINDINGS
+    } else {
+        EXIT_OK
+    })
 }
 
 #[cfg(test)]
@@ -292,8 +334,11 @@ mod tests {
     fn valid_diff_with_repository_parses() {
         let dir = tmp();
         let diff = write_fixture(dir.path(), "valid.diff");
-        let parsed = parse_args(&args(&diff, &["--repository", dir.path().to_str().unwrap()]))
-            .expect("valid");
+        let parsed = parse_args(&args(
+            &diff,
+            &["--repository", dir.path().to_str().unwrap()],
+        ))
+        .expect("valid");
         assert_eq!(parsed.repository, dir.path().canonicalize().unwrap());
         assert_eq!(parsed.format, "md");
     }
@@ -349,7 +394,10 @@ mod tests {
         let dir = tmp();
         let diff = write_fixture(dir.path(), "valid.diff");
         let parsed = parse_args(&args(&diff, &["--agents", "correctness, security"])).unwrap();
-        assert_eq!(parsed.agents, Some(vec!["correctness".to_owned(), "security".to_owned()]));
+        assert_eq!(
+            parsed.agents,
+            Some(vec!["correctness".to_owned(), "security".to_owned()])
+        );
         let err = parse_args(&args(&diff, &["--agents", " "])).unwrap_err();
         assert!(err.to_string().contains("at least one agent"));
     }
@@ -361,13 +409,21 @@ mod tests {
         let out = dir.path().join("review.md");
         let parsed = parse_args(&args(
             &diff,
-            &["--output", out.to_str().unwrap(), "-r", dir.path().to_str().unwrap()],
+            &[
+                "--output",
+                out.to_str().unwrap(),
+                "-r",
+                dir.path().to_str().unwrap(),
+            ],
         ))
         .unwrap();
         // No provider configured in an empty temp config: exit 2, no report.
         let empty_config = dir.path().join("empty.toml");
         std::fs::write(&empty_config, "").unwrap();
-        let parsed = Args { config: Some(empty_config), ..parsed };
+        let parsed = Args {
+            config: Some(empty_config),
+            ..parsed
+        };
         assert_eq!(run(&parsed), EXIT_INVALID_INPUT);
         assert!(!out.exists());
     }

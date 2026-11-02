@@ -142,8 +142,16 @@ impl Finding {
         let file = files
             .iter()
             .find(|f| f.path == self.file)
-            .or_else(|| files.iter().find(|f| f.path.ends_with(&format!("/{}", self.file))))
-            .or_else(|| files.iter().find(|f| self.file.ends_with(&format!("/{}", f.path))));
+            .or_else(|| {
+                files
+                    .iter()
+                    .find(|f| f.path.ends_with(&format!("/{}", self.file)))
+            })
+            .or_else(|| {
+                files
+                    .iter()
+                    .find(|f| self.file.ends_with(&format!("/{}", f.path)))
+            });
         let Some(file) = file else {
             self.patch = Some("(file not in diff)\n".to_owned());
             return;
@@ -169,11 +177,12 @@ impl Finding {
                     crate::diff::DiffLineKind::Added => '+',
                     crate::diff::DiffLineKind::Removed => '-',
                 };
-                let marker = if Some(self.line) == line.new_number || Some(self.line) == line.old_number {
-                    ">"
-                } else {
-                    " "
-                };
+                let marker =
+                    if Some(self.line) == line.new_number || Some(self.line) == line.old_number {
+                        ">"
+                    } else {
+                        " "
+                    };
                 out.push_str(&format!("{marker}{prefix}{}\n", line.text));
             }
         }
@@ -205,6 +214,28 @@ pub struct Question {
     pub problem: String,
 }
 
+/// Aggregate LLM usage for one model across all agents that used it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ModelUsage {
+    pub model: String,
+    /// Agents that ran on this model.
+    pub agents: Vec<String>,
+    pub rounds: u32,
+    pub attempts: u32,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    /// Total wall time: earliest round start to latest round end across
+    /// all agents on this model (concurrent agents are not summed).
+    pub total_ms: u64,
+    /// Mean output tokens per second over the wall-time window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens_per_second: Option<f64>,
+    /// Estimated cost from configured per-million token prices, when
+    /// pricing is configured for this model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReviewMetadata {
     pub agent: String,
@@ -214,13 +245,15 @@ pub struct ReviewMetadata {
 }
 
 /// The final review report.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Report {
     pub summary: String,
     pub findings: Vec<Finding>,
     pub questions: Vec<Question>,
     pub checks_not_performed: Vec<String>,
     pub metadata: ReviewMetadata,
+    /// LLM usage per model, aggregated across agents; sorted by name.
+    pub usage: Vec<ModelUsage>,
 }
 
 impl Report {
@@ -249,6 +282,7 @@ impl Report {
                 model: "none".to_owned(),
                 config_source: None,
             },
+            usage: Vec::new(),
         }
     }
 
@@ -289,10 +323,7 @@ impl Report {
                     out.push_str(&format!("- Patch:\n\n```diff\n{patch}```\n"));
                 }
                 if !finding.sources.is_empty() {
-                    out.push_str(&format!(
-                        "- Sources: {}\n",
-                        finding.sources.join(", ")
-                    ));
+                    out.push_str(&format!("- Sources: {}\n", finding.sources.join(", ")));
                 }
                 out.push('\n');
             }
@@ -327,6 +358,38 @@ impl Report {
         out.push_str(&format!("- Model: `{}`\n", self.metadata.model));
         if let Some(source) = &self.metadata.config_source {
             out.push_str(&format!("- Config: `{source}`\n"));
+        }
+
+        if !self.usage.is_empty() {
+            out.push_str("\n## Usage Statistics\n\n");
+            let mut has_cost = false;
+            let mut total_cost = 0.0;
+            for usage in &self.usage {
+                out.push_str(&format!("### {}\n\n", usage.model));
+                out.push_str(&format!("- Agents: {}\n", usage.agents.join(", ")));
+                out.push_str(&format!(
+                    "- Rounds: {} ({} attempt(s))\n",
+                    usage.rounds, usage.attempts
+                ));
+                out.push_str(&format!("- Input tokens: {}\n", usage.prompt_tokens));
+                out.push_str(&format!("- Output tokens: {}\n", usage.completion_tokens));
+                out.push_str(&format!(
+                    "- Total wall time: {:.1}s\n",
+                    usage.total_ms as f64 / 1000.0
+                ));
+                if let Some(tps) = usage.tokens_per_second {
+                    out.push_str(&format!("- Mean speed: {tps:.1} tok/s\n"));
+                }
+                if let Some(cost) = usage.cost_usd {
+                    has_cost = true;
+                    total_cost += cost;
+                    out.push_str(&format!("- Cost: ${cost:.4}\n"));
+                }
+                out.push('\n');
+            }
+            if has_cost {
+                out.push_str(&format!("- **Total cost: ${total_cost:.4}**\n\n"));
+            }
         }
         out
     }
@@ -387,6 +450,7 @@ mod tests {
                 model: "none".into(),
                 config_source: None,
             },
+            usage: Vec::new(),
         };
         let md = report.render_markdown();
         assert!(md.contains("### [high] Off-by-one"));
@@ -435,15 +499,31 @@ mod tests {
                 model: "m".into(),
                 config_source: None,
             },
+            usage: Vec::new(),
         };
         let json: serde_json::Value = serde_json::from_str(&report.render_json()).unwrap();
-        for key in ["summary", "findings", "questions", "checks_not_performed", "metadata"] {
+        for key in [
+            "summary",
+            "findings",
+            "questions",
+            "checks_not_performed",
+            "metadata",
+        ] {
             assert!(json.get(key).is_some(), "missing {key}");
         }
         let finding = &json["findings"][0];
         for key in [
-            "title", "severity", "confidence", "file", "line", "category", "problem",
-            "impact", "evidence", "recommendation", "sources",
+            "title",
+            "severity",
+            "confidence",
+            "file",
+            "line",
+            "category",
+            "problem",
+            "impact",
+            "evidence",
+            "recommendation",
+            "sources",
         ] {
             assert!(finding.get(key).is_some(), "missing finding.{key}");
         }

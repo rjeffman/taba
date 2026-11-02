@@ -44,7 +44,13 @@ impl ScriptedTransport {
         let mut steps = steps;
         steps.reverse(); // pop() serves in scripted order
         let requests = Arc::new(Mutex::new(Vec::new()));
-        (Self { steps: Mutex::new(steps), requests: requests.clone() }, RequestLog { requests })
+        (
+            Self {
+                steps: Mutex::new(steps),
+                requests: requests.clone(),
+            },
+            RequestLog { requests },
+        )
     }
 }
 

@@ -78,7 +78,9 @@ const GENERATED_PREFIXES: &[&str] = &["dist/", "vendor/", "build/", "node_module
 
 fn is_generated(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    GENERATED_PREFIXES.iter().any(|prefix| lower.starts_with(prefix))
+    GENERATED_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
         || lower.ends_with(".min.js")
         || lower.ends_with("_pb2.py")
         || lower.ends_with(".pb.go")
@@ -142,7 +144,8 @@ impl RepoContext {
 
         let diff_tokens = approx_tokens(diff_chars);
         let mut remaining_budget = budget_tokens.saturating_sub(diff_tokens);
-        let budget_exceeded = remaining_budget == 0 && diff_tokens >= budget_tokens && budget_tokens > 0;
+        let budget_exceeded =
+            remaining_budget == 0 && diff_tokens >= budget_tokens && budget_tokens > 0;
 
         let mut expansion: Vec<FileContext> = Vec::new();
         let mut truncated: Vec<String> = Vec::new();
@@ -167,10 +170,17 @@ impl RepoContext {
                 }
                 // Fair share of the remaining budget for the files left.
                 let fair_share = (remaining_budget / files_left).max(0);
-                match read_expansion(repository, &file.path, &file.hunks, context_lines, fair_share) {
+                match read_expansion(
+                    repository,
+                    &file.path,
+                    &file.hunks,
+                    context_lines,
+                    fair_share,
+                ) {
                     Some(file_context) => {
-                        remaining_budget = remaining_budget
-                            .saturating_sub(approx_tokens(file_context.lines.iter().map(|l| l.text.len() + 8).sum()));
+                        remaining_budget = remaining_budget.saturating_sub(approx_tokens(
+                            file_context.lines.iter().map(|l| l.text.len() + 8).sum(),
+                        ));
                         expansion.push(file_context);
                     }
                     None if remaining_budget < fair_share || fair_share == 0 => {
@@ -202,7 +212,10 @@ impl RepoContext {
         if toolchains.is_empty() {
             out.push_str("Repository facts: no known toolchain markers found.\n");
         } else {
-            out.push_str(&format!("Repository facts: toolchains: {}.\n", toolchains.join(", ")));
+            out.push_str(&format!(
+                "Repository facts: toolchains: {}.\n",
+                toolchains.join(", ")
+            ));
         }
         for note in &self.notes {
             out.push_str(&format!("Note: {note}\n"));
@@ -239,9 +252,7 @@ impl RepoContext {
             ));
         }
         if self.budget_exceeded {
-            checks.push(
-                "Context expansion skipped: the diff exceeds the token budget.".to_owned(),
-            );
+            checks.push("Context expansion skipped: the diff exceeds the token budget.".to_owned());
         }
         checks
     }
@@ -275,9 +286,9 @@ pub fn detect_toolchains(repository: &Path) -> Vec<Toolchain> {
 fn triage_notes(files: &[crate::diff::FileDiff]) -> Vec<String> {
     let mut notes = Vec::new();
     let is_test_path = |path: &str| {
-        path.split('/')
-            .any(|segment| segment == "test" || segment == "tests" || segment == "spec" || segment == "__tests__")
-            || path.contains("test_")
+        path.split('/').any(|segment| {
+            segment == "test" || segment == "tests" || segment == "spec" || segment == "__tests__"
+        }) || path.contains("test_")
             || path.ends_with("_test.go")
             || path.ends_with(".test.js")
             || path.ends_with(".spec.ts")
@@ -297,7 +308,12 @@ fn triage_notes(files: &[crate::diff::FileDiff]) -> Vec<String> {
     let manifest_changed = files.iter().any(|f| {
         matches!(
             f.path.rsplit('/').next().unwrap_or(&f.path),
-            "Cargo.toml" | "package.json" | "pyproject.toml" | "go.mod" | "pom.xml" | "build.gradle"
+            "Cargo.toml"
+                | "package.json"
+                | "pyproject.toml"
+                | "go.mod"
+                | "pom.xml"
+                | "build.gradle"
         )
     });
     if manifest_changed {
@@ -331,7 +347,10 @@ fn read_expansion(
     }
     let mut lines: Vec<ContextLine> = selected
         .into_iter()
-        .map(|(line, text)| ContextLine { line, text: text.to_owned() })
+        .map(|(line, text)| ContextLine {
+            line,
+            text: text.to_owned(),
+        })
         .collect();
     // Enforce the per-file budget: keep the earliest lines around hunks.
     let mut used = 0;
@@ -347,7 +366,10 @@ fn read_expansion(
     if lines.is_empty() {
         return None;
     }
-    Some(FileContext { path: path.to_owned(), lines })
+    Some(FileContext {
+        path: path.to_owned(),
+        lines,
+    })
 }
 
 #[cfg(test)]
@@ -375,8 +397,7 @@ mod tests {
         )
         .unwrap();
         let files = parse(&diff);
-        let context =
-            RepoContext::build(&fixture_repo(), &files, 5, 60_000, diff.len());
+        let context = RepoContext::build(&fixture_repo(), &files, 5, 60_000, diff.len());
         assert!(context.toolchains.contains(&Toolchain::Rust));
         assert_eq!(context.expansion.len(), 1);
         let expansion = &context.expansion[0];
@@ -397,10 +418,12 @@ mod tests {
         let context = RepoContext::build(&fixture_repo(), &files, 5, 10, diff.len());
         assert!(context.budget_exceeded);
         assert!(context.expansion.is_empty());
-        assert!(context
-            .checks_not_performed()
-            .iter()
-            .any(|c| c.contains("exceeds the token budget")));
+        assert!(
+            context
+                .checks_not_performed()
+                .iter()
+                .any(|c| c.contains("exceeds the token budget"))
+        );
     }
 
     #[test]
@@ -422,10 +445,12 @@ mod tests {
         assert!(context.expansion.is_empty());
         assert!(context.skipped.contains(&"Cargo.lock".to_owned()));
         assert!(context.skipped.contains(&"dist/out.js".to_owned()));
-        assert!(context
-            .checks_not_performed()
-            .iter()
-            .any(|c| c.contains("lock/generated")));
+        assert!(
+            context
+                .checks_not_performed()
+                .iter()
+                .any(|c| c.contains("lock/generated"))
+        );
     }
 
     #[test]

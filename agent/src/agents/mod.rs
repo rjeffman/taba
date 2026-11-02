@@ -8,13 +8,13 @@ use std::sync::mpsc::Sender;
 use serde::Serialize;
 use std::sync::{Condvar, Mutex};
 
+use crate::ReviewEvent;
 use crate::context::RepoContext;
 use crate::diff::FileDiff;
 use crate::llm::{ChatMessage, LlmClient, LlmError, LlmOutput};
 use crate::report::{Finding, Question};
-use crate::ReviewEvent;
 
-use validate::{Validated, RawFinding};
+use validate::{RawFinding, Validated};
 
 /// Label used in manifests and reports when no model is configured and
 /// the provider's default model is used.
@@ -70,7 +70,10 @@ pub(crate) struct Semaphore {
 
 impl Semaphore {
     pub(crate) fn new(permits: usize) -> Self {
-        Self { permits: Mutex::new(permits.max(1)), condvar: Condvar::new() }
+        Self {
+            permits: Mutex::new(permits.max(1)),
+            condvar: Condvar::new(),
+        }
     }
 
     pub(crate) fn acquire(&self) {
@@ -94,8 +97,16 @@ impl Semaphore {
 pub struct AgentStats {
     pub id: String,
     pub model: String,
+    /// Number of LLM rounds (initial + repair rounds).
+    pub rounds: u32,
     pub attempts: u32,
+    /// Sum of LLM round durations for this agent (repair rounds included).
     pub latency_ms: Option<u64>,
+    /// Epoch milliseconds when this agent's first LLM round started and
+    /// its last round returned; the per-model total wall time is the
+    /// span from the earliest start to the latest end across agents.
+    pub wall_started_ms: Option<u64>,
+    pub wall_ended_ms: Option<u64>,
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
     pub findings_accepted: usize,
@@ -147,7 +158,9 @@ pub fn run_specialist(
     events: Option<&Sender<ReviewEvent>>,
 ) -> anyhow::Result<AgentRunOutcome> {
     if let Some(tx) = events {
-        tx.send(ReviewEvent::AgentStarted { agent: def.id.to_owned() })?;
+        tx.send(ReviewEvent::AgentStarted {
+            agent: def.id.to_owned(),
+        })?;
     }
 
     let user = build_user_message(diff_text, context);
@@ -161,44 +174,67 @@ pub fn run_specialist(
         ..Default::default()
     };
 
+    let wall_started_ms = epoch_ms();
     let (parsed, first_out) = attempt_round(client, def, &user, events)?;
     let mut total_attempts = first_out.attempts;
+    let mut rounds = 1u32;
+    let mut latency_ms = first_out.latency.as_millis() as u64;
     let mut prompt_tokens = first_out.usage.as_ref().and_then(|u| u.prompt_tokens);
     let mut completion_tokens = first_out.usage.as_ref().and_then(|u| u.completion_tokens);
     emit_usage(events, def.id, &first_out.usage);
     let mut result = parsed;
     let mut errors = collect_errors(&result);
     let mut output = AgentRunOutcome::default();
-    let mut llm_out = first_out;
     if !errors.is_empty() {
-        let (repaired, repair_out) = attempt_round(client, def, &repair_message(&user, &errors), events)?;
+        let (repaired, repair_out) =
+            attempt_round(client, def, &repair_message(&user, &errors), events)?;
         stats.repaired = true;
         total_attempts += repair_out.attempts;
-        accumulate_usage(&mut prompt_tokens, &mut completion_tokens, &repair_out.usage);
+        rounds += 1;
+        latency_ms += repair_out.latency.as_millis() as u64;
+        accumulate_usage(
+            &mut prompt_tokens,
+            &mut completion_tokens,
+            &repair_out.usage,
+        );
         emit_usage(events, def.id, &repair_out.usage);
-        llm_out = repair_out;
         result = repaired;
         errors = collect_errors(&result);
         if !errors.is_empty() {
-            anyhow::bail!("agent {} produced invalid output after repair: {}", def.id, errors.join("; "));
+            anyhow::bail!(
+                "agent {} produced invalid output after repair: {}",
+                def.id,
+                errors.join("; ")
+            );
         }
     }
     let result = match result {
         Ok(result) => result,
-        Err(err) => anyhow::bail!("agent {} produced invalid output after repair: {err}", def.id),
+        Err(err) => anyhow::bail!(
+            "agent {} produced invalid output after repair: {err}",
+            def.id
+        ),
     };
     stats.attempts = total_attempts;
-    stats.latency_ms = Some(llm_out.latency.as_millis() as u64);
+    stats.rounds = rounds;
+    stats.latency_ms = Some(latency_ms);
+    stats.wall_started_ms = Some(wall_started_ms);
+    stats.wall_ended_ms = Some(epoch_ms());
     stats.prompt_tokens = prompt_tokens;
     stats.completion_tokens = completion_tokens;
 
     let raw_agent = result.agent.clone().unwrap_or_else(|| def.id.to_owned());
     for raw in &result.findings {
         match validate::validate_finding(raw) {
-            Validated::Confirmed { severity, confidence, category } => {
+            Validated::Confirmed {
+                severity,
+                confidence,
+                category,
+            } => {
                 let line = raw.line.as_u64().unwrap_or_default() as u32;
                 let in_diff = validate::line_in_diff(line, files, &raw.file);
-                let evidence_ok = validate::evidence_found(&raw.evidence, files, context, &raw.file);
+                let evidence_ok =
+                    validate::evidence_found(&raw.evidence, files, context, &raw.file);
                 if evidence_ok && in_diff.unwrap_or(true) {
                     if output.findings.len() < def.max_findings {
                         output.findings.push(Finding {
@@ -252,6 +288,15 @@ pub fn run_specialist(
     Ok(output)
 }
 
+/// Current UNIX time in milliseconds; anchors agents' wall-clock
+/// windows so per-model totals span concurrent runs.
+pub(crate) fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// Keep cumulative token usage across an agent's LLM rounds.
 pub(crate) fn accumulate_usage(
     prompt_tokens: &mut Option<u64>,
@@ -292,7 +337,10 @@ fn attempt_round(
     user_message: &str,
     events: Option<&Sender<ReviewEvent>>,
 ) -> anyhow::Result<(Result<validate::RawSubAgentResult, String>, LlmOutput)> {
-    let messages = [ChatMessage::system(def.system_prompt), ChatMessage::user(user_message)];
+    let messages = [
+        ChatMessage::system(def.system_prompt),
+        ChatMessage::user(user_message),
+    ];
     let retry_hook = |attempt: u32, error: &LlmError| {
         if let Some(tx) = events {
             let _ = tx.send(ReviewEvent::AgentRetrying {
@@ -306,9 +354,9 @@ fn attempt_round(
     let progress_hook = |progress: &crate::llm::StreamProgress| {
         let Some(tx) = events else { return };
         let now = std::time::Instant::now();
-        let due = last_emit
-            .get()
-            .map_or(true, |last| now.duration_since(last) >= std::time::Duration::from_millis(100));
+        let due = last_emit.get().map_or(true, |last| {
+            now.duration_since(last) >= std::time::Duration::from_millis(100)
+        });
         if !due {
             return;
         }

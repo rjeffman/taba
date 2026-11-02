@@ -53,6 +53,8 @@ pub struct ReviewState {
     pub findings: Vec<Finding>,
     pub questions: Vec<Question>,
     pub summary: String,
+    /// LLM usage per model, from the final report.
+    pub usage: Vec<reviewer::ModelUsage>,
     pub report_markdown: String,
     /// Selected entry (finding or question) in the results modal.
     pub findings_selection: usize,
@@ -125,6 +127,7 @@ impl ReviewState {
         self.findings.clear();
         self.questions.clear();
         self.summary.clear();
+        self.usage.clear();
         self.report_markdown.clear();
         self.detail_open = false;
         self.saved_to = None;
@@ -298,6 +301,7 @@ impl ReviewState {
                             self.findings = report.findings.clone();
                             self.questions = report.questions.clone();
                             self.summary = report.summary.clone();
+                            self.usage = report.usage.clone();
                             self.report_markdown = report.render_markdown();
                             self.status = ReviewStatus::Finished;
                             self.receiver = None;
@@ -617,6 +621,7 @@ impl ReviewState {
         let mut out = String::new();
         out.push_str(&self.summary);
         out.push_str("\n\n");
+        self.push_usage(&mut out);
         if self.entry_count() == 0 {
             out.push_str("No findings or questions.\n");
         } else {
@@ -658,6 +663,39 @@ impl ReviewState {
         }
         out.push_str("\n↑/↓ select · Enter details · s save report · Esc close");
         out
+    }
+
+    /// Append per-model usage statistics to the findings modal.
+    fn push_usage(&self, out: &mut String) {
+        if self.usage.is_empty() {
+            return;
+        }
+        out.push_str("Usage\n");
+        let mut total_cost = 0.0;
+        let mut has_cost = false;
+        for usage in &self.usage {
+            out.push_str(&format!(
+                "  {}: {} round(s) · {} in / {} out tok · {:.1}s wall",
+                usage.model,
+                usage.rounds,
+                usage.prompt_tokens,
+                usage.completion_tokens,
+                usage.total_ms as f64 / 1000.0
+            ));
+            if let Some(tps) = usage.tokens_per_second {
+                out.push_str(&format!(" · {tps:.1} tok/s"));
+            }
+            if let Some(cost) = usage.cost_usd {
+                has_cost = true;
+                total_cost += cost;
+                out.push_str(&format!(" · ${cost:.4}"));
+            }
+            out.push('\n');
+        }
+        if has_cost {
+            out.push_str(&format!("  total cost: ${total_cost:.4}\n"));
+        }
+        out.push('\n');
     }
 
     /// Body of the detail view for the selected entry.
@@ -1762,7 +1800,17 @@ mod tests {
         app.review.status = ReviewStatus::Finished;
         app.review.scope = "STAGED".to_owned();
         app.review.summary = "One defect.".to_owned();
-        app.review.report_markdown = "# Code Review".to_owned();
+        app.review.usage = vec![reviewer::ModelUsage {
+            model: "test-model".to_owned(),
+            agents: vec!["correctness".to_owned(), "synthesizer".to_owned()],
+            rounds: 2,
+            attempts: 2,
+            prompt_tokens: 20,
+            completion_tokens: 10,
+            total_ms: 5_000,
+            tokens_per_second: Some(2.0),
+            cost_usd: Some(0.00004),
+        }];
         let patch = "@@ -1,2 +1,2 @@\n context\n-old line\n+new line\n".to_owned();
         app.review.findings = vec![Finding {
             title: "Tracked rewrite".to_owned(),
@@ -1786,6 +1834,11 @@ mod tests {
         // The list shows one line per entry; details live in the detail view.
         assert!(!message.contains("patch:"));
         assert!(message.contains("Enter details"));
+        assert!(message.contains("Usage\n"));
+        assert!(message.contains("test-model: 2 round(s) · 20 in / 10 out tok · 5.0s wall"));
+        assert!(message.contains("2.0 tok/s"));
+        assert!(message.contains("$0.0000"));
+        assert!(message.contains("total cost: $0.0000"));
 
         // Enter opens the detail view for the selected entry.
         app.open_review_detail();
@@ -1829,10 +1882,16 @@ mod tests {
                 .all(|cell| cell.fg == ratatui::style::Color::White
                     && !cell.modifier.contains(ratatui::style::Modifier::BOLD))
         );
-        let title_cell = terminal.backend().buffer().content().iter().find(|cell| {
-            cell.bg == ratatui::style::Color::LightBlue && cell.symbol() == "R"
-        });
-        assert!(title_cell.is_some(), "modal title must render on the light blue frame");
+        let title_cell = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .find(|cell| cell.bg == ratatui::style::Color::LightBlue && cell.symbol() == "R");
+        assert!(
+            title_cell.is_some(),
+            "modal title must render on the light blue frame"
+        );
 
         // The detail view renders within the modal frame.
         app.open_review_detail();

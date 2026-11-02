@@ -25,7 +25,12 @@ pub struct DiffLine {
 
 impl DiffLine {
     fn new(kind: DiffLineKind, old: Option<u32>, new: Option<u32>, text: String) -> Self {
-        Self { kind, old_number: old, new_number: new, text }
+        Self {
+            kind,
+            old_number: old,
+            new_number: new,
+            text,
+        }
     }
 }
 
@@ -76,7 +81,11 @@ impl Hunk {
     /// (with a one-line margin so findings on boundary lines match).
     pub fn covers_new_line(&self, line: u32) -> bool {
         line >= self.new_start.saturating_sub(1)
-            && line < self.new_start.saturating_add(self.new_count).saturating_add(1)
+            && line
+                < self
+                    .new_start
+                    .saturating_add(self.new_count)
+                    .saturating_add(1)
     }
 }
 
@@ -109,7 +118,10 @@ pub fn has_diff_structure(input: &str) -> bool {
 fn git_path(raw: &str) -> &str {
     let raw = raw.trim_end();
     let trimmed = raw.trim_matches('"');
-    trimmed.strip_prefix("a/").or_else(|| trimmed.strip_prefix("b/")).unwrap_or(trimmed)
+    trimmed
+        .strip_prefix("a/")
+        .or_else(|| trimmed.strip_prefix("b/"))
+        .unwrap_or(trimmed)
 }
 
 struct HunkCounts {
@@ -120,7 +132,10 @@ struct HunkCounts {
 }
 
 fn parse_hunk_header(line: &str, line_no: usize) -> Result<HunkCounts, DiffError> {
-    let err = |msg: &str| DiffError { line_no, message: msg.to_owned() };
+    let err = |msg: &str| DiffError {
+        line_no,
+        message: msg.to_owned(),
+    };
     let body = line
         .strip_prefix("@@ ")
         .and_then(|rest| rest.split("@@").next())
@@ -129,7 +144,9 @@ fn parse_hunk_header(line: &str, line_no: usize) -> Result<HunkCounts, DiffError
     let old = parts.next().ok_or_else(|| err("missing old range"))?;
     let new = parts.next().ok_or_else(|| err("missing new range"))?;
     let range = |spec: &str, side: &str| -> Result<(u32, u32), DiffError> {
-        let spec = spec.strip_prefix(side).ok_or_else(|| err("malformed range"))?;
+        let spec = spec
+            .strip_prefix(side)
+            .ok_or_else(|| err("malformed range"))?;
         match spec.split_once(',') {
             Some((start, count)) => {
                 let start: u32 = start.parse().map_err(|_| err("non-numeric range"))?;
@@ -144,7 +161,12 @@ fn parse_hunk_header(line: &str, line_no: usize) -> Result<HunkCounts, DiffError
     };
     let (old_start, old_count) = range(old, "-")?;
     let (new_start, new_count) = range(new, "+")?;
-    Ok(HunkCounts { old_start, old_count, new_start, new_count })
+    Ok(HunkCounts {
+        old_start,
+        old_count,
+        new_start,
+        new_count,
+    })
 }
 
 type OpenHunk = Option<(HunkCounts, Vec<DiffLine>, u32, u32)>; // counts, lines, old_seen, new_seen
@@ -231,9 +253,10 @@ pub fn parse_unified_diff(input: &str) -> Result<Vec<FileDiff>, DiffError> {
                     _ => raw[1..].to_owned(),
                 };
                 let (old_no, new_no) = match kind {
-                    DiffLineKind::Context => {
-                        (Some(*old_seen + counts.old_start), Some(*new_seen + counts.new_start))
-                    }
+                    DiffLineKind::Context => (
+                        Some(*old_seen + counts.old_start),
+                        Some(*new_seen + counts.new_start),
+                    ),
                     DiffLineKind::Removed => (Some(*old_seen + counts.old_start), None),
                     DiffLineKind::Added => (None, Some(*new_seen + counts.new_start)),
                 };
@@ -264,7 +287,10 @@ pub fn parse_unified_diff(input: &str) -> Result<Vec<FileDiff>, DiffError> {
             if let Some(file) = current.take() {
                 files.push(file);
             }
-            let b_path = raw["diff --git ".len()..].split_whitespace().nth(1).unwrap_or("");
+            let b_path = raw["diff --git ".len()..]
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("");
             current = Some(FileDiff {
                 path: git_path(b_path).to_owned(),
                 old_path: None,
@@ -337,7 +363,10 @@ pub fn parse_unified_diff(input: &str) -> Result<Vec<FileDiff>, DiffError> {
         files.push(file);
     }
     if files.is_empty() {
-        return Err(DiffError { line_no, message: "no file headers found".to_owned() });
+        return Err(DiffError {
+            line_no,
+            message: "no file headers found".to_owned(),
+        });
     }
     Ok(files)
 }
@@ -361,10 +390,17 @@ mod tests {
         assert!(!f.is_new && !f.is_deleted && !f.is_binary);
         assert_eq!(f.hunks.len(), 1);
         let h = &f.hunks[0];
-        assert_eq!((h.old_start, h.old_count, h.new_start, h.new_count), (1, 3, 1, 3));
+        assert_eq!(
+            (h.old_start, h.old_count, h.new_start, h.new_count),
+            (1, 3, 1, 3)
+        );
         assert_eq!(h.changed_new_lines(), vec![2]);
         assert_eq!(f.changed_line_count(), 2);
-        let added = h.lines.iter().find(|l| l.kind == DiffLineKind::Added).unwrap();
+        let added = h
+            .lines
+            .iter()
+            .find(|l| l.kind == DiffLineKind::Added)
+            .unwrap();
         assert_eq!(added.new_number, Some(2));
         assert_eq!(added.text, "    return left - right;");
     }
@@ -431,7 +467,11 @@ diff --git a/gone.txt b/gone.txt
 -only
 ";
         let err = parse_unified_diff(diff).unwrap_err();
-        assert!(err.message.contains("truncated hunk"), "got: {}", err.message);
+        assert!(
+            err.message.contains("truncated hunk"),
+            "got: {}",
+            err.message
+        );
     }
 
     #[test]

@@ -6,12 +6,12 @@
 use serde::Deserialize;
 use std::sync::mpsc::Sender;
 
-use crate::agents::{accumulate_usage, emit_usage, validate, AgentStats};
+use crate::ReviewEvent;
+use crate::agents::{AgentStats, accumulate_usage, emit_usage, validate};
 use crate::context::RepoContext;
 use crate::diff::FileDiff;
 use crate::llm::{ChatMessage, LlmClient, LlmOutput};
 use crate::report::{Confidence, Finding, FindingCategory, Question, Severity};
-use crate::ReviewEvent;
 
 pub const SYNTHESIZER_ID: &str = "synthesizer";
 
@@ -44,13 +44,16 @@ pub struct RawSynthesisFinding {
 pub fn pre_merge(mut findings: Vec<Finding>) -> Vec<Finding> {
     // Stable order: severity, then file, then line.
     findings.sort_by(|a, b| {
-        a.severity.cmp(&b.severity).then_with(|| a.file.cmp(&b.file)).then(a.line.cmp(&b.line))
+        a.severity
+            .cmp(&b.severity)
+            .then_with(|| a.file.cmp(&b.file))
+            .then(a.line.cmp(&b.line))
     });
     let mut merged: Vec<Finding> = Vec::new();
     for finding in findings {
-        let duplicate = merged.iter_mut().find(|existing| {
-            same_defect(existing, &finding)
-        });
+        let duplicate = merged
+            .iter_mut()
+            .find(|existing| same_defect(existing, &finding));
         match duplicate {
             Some(existing) => {
                 if finding.severity.rank() > existing.severity.rank() {
@@ -146,9 +149,13 @@ fn parse_synthesis(text: &str) -> Result<RawSynthesisResult, String> {
     Ok(parsed)
 }
 
-fn validate_synthesis_finding(raw: &RawSynthesisFinding) -> Result<(Severity, Confidence, FindingCategory), String> {
-    let severity = Severity::parse(&raw.severity).ok_or_else(|| format!("invalid severity: {:?}", raw.severity))?;
-    let confidence = Confidence::parse(&raw.confidence).ok_or_else(|| format!("invalid confidence: {:?}", raw.confidence))?;
+fn validate_synthesis_finding(
+    raw: &RawSynthesisFinding,
+) -> Result<(Severity, Confidence, FindingCategory), String> {
+    let severity = Severity::parse(&raw.severity)
+        .ok_or_else(|| format!("invalid severity: {:?}", raw.severity))?;
+    let confidence = Confidence::parse(&raw.confidence)
+        .ok_or_else(|| format!("invalid confidence: {:?}", raw.confidence))?;
     let category = match raw.category.trim().to_ascii_lowercase().as_str() {
         "caused-by-patch" => FindingCategory::CausedByPatch,
         "exposed-by-patch" => FindingCategory::ExposedByPatch,
@@ -200,7 +207,11 @@ fn finalize_synthesis(
                 file, line, raw_finding.title
             ));
         }
-        let max_input_severity = matched.iter().max_by_key(|f| f.severity.rank()).map(|f| f.severity).unwrap_or(Severity::Info);
+        let max_input_severity = matched
+            .iter()
+            .max_by_key(|f| f.severity.rank())
+            .map(|f| f.severity)
+            .unwrap_or(Severity::Info);
         if severity.rank() > max_input_severity.rank() {
             return Err(format!(
                 "severity raised above specialist report for {}: {} > {}",
@@ -283,47 +294,50 @@ pub fn run_synthesis(
 
     let user = build_user_message(findings);
 
-    let run_round = |user_message: &str| -> anyhow::Result<(Result<RawSynthesisResult, String>, LlmOutput)> {
-        let messages = [
-            ChatMessage::system(include_str!("../prompts/synthesizer.md")),
-            ChatMessage::user(user_message),
-        ];
-        let retry_hook = |attempt: u32, error: &crate::llm::LlmError| {
-            if let Some(tx) = events {
-                let _ = tx.send(ReviewEvent::AgentRetrying {
-                    agent: SYNTHESIZER_ID.to_owned(),
-                    attempt,
-                    error: error.to_string(),
+    let run_round =
+        |user_message: &str| -> anyhow::Result<(Result<RawSynthesisResult, String>, LlmOutput)> {
+            let messages = [
+                ChatMessage::system(include_str!("../prompts/synthesizer.md")),
+                ChatMessage::user(user_message),
+            ];
+            let retry_hook = |attempt: u32, error: &crate::llm::LlmError| {
+                if let Some(tx) = events {
+                    let _ = tx.send(ReviewEvent::AgentRetrying {
+                        agent: SYNTHESIZER_ID.to_owned(),
+                        attempt,
+                        error: error.to_string(),
+                    });
+                }
+            };
+            let last_emit = std::cell::Cell::new(None::<std::time::Instant>);
+            let progress_hook = |progress: &crate::llm::StreamProgress| {
+                let Some(tx) = events else { return };
+                let now = std::time::Instant::now();
+                let due = last_emit.get().map_or(true, |last| {
+                    now.duration_since(last) >= std::time::Duration::from_millis(100)
                 });
-            }
+                if !due {
+                    return;
+                }
+                last_emit.set(Some(now));
+                let _ = tx.send(ReviewEvent::AgentStreaming {
+                    agent: SYNTHESIZER_ID.to_owned(),
+                    content_chars: progress.content_chars,
+                    reasoning_chars: progress.reasoning_chars,
+                });
+            };
+            let reply = client.complete(&messages, Some(&retry_hook), Some(&progress_hook))?;
+            Ok((parse_synthesis(&reply.content), reply))
         };
-        let last_emit = std::cell::Cell::new(None::<std::time::Instant>);
-        let progress_hook = |progress: &crate::llm::StreamProgress| {
-            let Some(tx) = events else { return };
-            let now = std::time::Instant::now();
-            let due = last_emit
-                .get()
-                .map_or(true, |last| now.duration_since(last) >= std::time::Duration::from_millis(100));
-            if !due {
-                return;
-            }
-            last_emit.set(Some(now));
-            let _ = tx.send(ReviewEvent::AgentStreaming {
-                agent: SYNTHESIZER_ID.to_owned(),
-                content_chars: progress.content_chars,
-                reasoning_chars: progress.reasoning_chars,
-            });
-        };
-        let reply = client.complete(&messages, Some(&retry_hook), Some(&progress_hook))?;
-        Ok((parse_synthesis(&reply.content), reply))
-    };
 
+    let wall_started_ms = crate::agents::epoch_ms();
     let (parsed, first_out) = run_round(&user)?;
     let mut total_attempts = first_out.attempts;
+    let mut rounds = 1u32;
+    let mut latency_ms = first_out.latency.as_millis() as u64;
     let mut prompt_tokens = first_out.usage.as_ref().and_then(|u| u.prompt_tokens);
     let mut completion_tokens = first_out.usage.as_ref().and_then(|u| u.completion_tokens);
     emit_usage(events, SYNTHESIZER_ID, &first_out.usage);
-    let mut llm_out = first_out;
     let mut result = parsed;
     let mut errors = synthesis_errors(&result, findings);
     if !errors.is_empty() {
@@ -336,13 +350,21 @@ pub fn run_synthesis(
         let (reparsed, repair_out) = run_round(&repair)?;
         stats.repaired = true;
         total_attempts += repair_out.attempts;
-        accumulate_usage(&mut prompt_tokens, &mut completion_tokens, &repair_out.usage);
+        rounds += 1;
+        latency_ms += repair_out.latency.as_millis() as u64;
+        accumulate_usage(
+            &mut prompt_tokens,
+            &mut completion_tokens,
+            &repair_out.usage,
+        );
         emit_usage(events, SYNTHESIZER_ID, &repair_out.usage);
-        llm_out = repair_out;
         result = reparsed;
         errors = synthesis_errors(&result, findings);
         if !errors.is_empty() {
-            anyhow::bail!("synthesizer produced invalid output after repair: {}", errors.join("; "));
+            anyhow::bail!(
+                "synthesizer produced invalid output after repair: {}",
+                errors.join("; ")
+            );
         }
     }
     let raw = match result {
@@ -351,7 +373,10 @@ pub fn run_synthesis(
     };
 
     stats.attempts = total_attempts;
-    stats.latency_ms = Some(llm_out.latency.as_millis() as u64);
+    stats.rounds = rounds;
+    stats.latency_ms = Some(latency_ms);
+    stats.wall_started_ms = Some(wall_started_ms);
+    stats.wall_ended_ms = Some(crate::agents::epoch_ms());
     stats.prompt_tokens = prompt_tokens;
     stats.completion_tokens = completion_tokens;
 
@@ -371,10 +396,17 @@ pub fn run_synthesis(
             attempts: stats.attempts,
         })?;
     }
-    Ok(SynthesisOutcome { summary: raw.summary, findings: finalized, stats })
+    Ok(SynthesisOutcome {
+        summary: raw.summary,
+        findings: finalized,
+        stats,
+    })
 }
 
-fn synthesis_errors(result: &Result<RawSynthesisResult, String>, inputs: &[Finding]) -> Vec<String> {
+fn synthesis_errors(
+    result: &Result<RawSynthesisResult, String>,
+    inputs: &[Finding],
+) -> Vec<String> {
     match result {
         Err(err) => vec![err.clone()],
         Ok(raw) => {
@@ -403,7 +435,14 @@ fn synthesis_errors(result: &Result<RawSynthesisResult, String>, inputs: &[Findi
 mod tests {
     use super::*;
 
-    fn finding(title: &str, file: &str, line: u32, severity: Severity, source: &str, evidence: &str) -> Finding {
+    fn finding(
+        title: &str,
+        file: &str,
+        line: u32,
+        severity: Severity,
+        source: &str,
+        evidence: &str,
+    ) -> Finding {
         Finding {
             title: title.to_owned(),
             severity,
@@ -423,8 +462,22 @@ mod tests {
     #[test]
     fn pre_merge_unions_sources_and_keeps_max_severity() {
         let findings = vec![
-            finding("Subtraction bug", "src/a.c", 2, Severity::Medium, "correctness", "return left - right;"),
-            finding("Wrong operator in add", "src/a.c", 3, Severity::High, "security", "return left - right;"),
+            finding(
+                "Subtraction bug",
+                "src/a.c",
+                2,
+                Severity::Medium,
+                "correctness",
+                "return left - right;",
+            ),
+            finding(
+                "Wrong operator in add",
+                "src/a.c",
+                3,
+                Severity::High,
+                "security",
+                "return left - right;",
+            ),
             finding("Unrelated", "src/b.c", 9, Severity::Low, "tests", "other"),
         ];
         let merged = pre_merge(findings);
@@ -438,8 +491,22 @@ mod tests {
     #[test]
     fn title_similarity_merges_reworded_duplicates() {
         let findings = vec![
-            finding("Off by one error in loop", "f.c", 5, Severity::Low, "correctness", "i < n"),
-            finding("Loop off by one", "f.c", 6, Severity::Low, "maintainability", "different evidence"),
+            finding(
+                "Off by one error in loop",
+                "f.c",
+                5,
+                Severity::Low,
+                "correctness",
+                "i < n",
+            ),
+            finding(
+                "Loop off by one",
+                "f.c",
+                6,
+                Severity::Low,
+                "maintainability",
+                "different evidence",
+            ),
         ];
         assert_eq!(pre_merge(findings).len(), 1);
     }
@@ -467,6 +534,10 @@ mod tests {
             evidence: "e".into(),
             recommendation: "r".into(),
         };
-        assert!(validate_synthesis_finding(&raw).unwrap_err().contains("questions must not appear"));
+        assert!(
+            validate_synthesis_finding(&raw)
+                .unwrap_err()
+                .contains("questions must not appear")
+        );
     }
 }
