@@ -25,6 +25,11 @@ pub struct LlmConfig {
     /// it only ever stops runaway generation; hitting it surfaces as
     /// [`LlmError::Truncated`] rather than a silently cut-off reply.
     pub max_output_tokens: Option<u32>,
+    /// Thinking depth to request from reasoning models
+    /// (`reasoning_effort`: "minimal"|"low"|"medium"|"high"). `None`
+    /// omits the field so the provider default applies. Not validated
+    /// locally: providers that don't support it ignore or reject it.
+    pub reasoning_effort: Option<String>,
     /// Request `response_format: {"type": "json_object"}`.
     pub json_mode: bool,
     /// Stream the response over SSE (`"stream": true`). Streaming gives
@@ -43,6 +48,7 @@ impl LlmConfig {
             model: Some(model.into()),
             temperature: 0.0,
             max_output_tokens: None,
+            reasoning_effort: None,
             json_mode: true,
             stream: true,
             timeout: Duration::from_secs(120),

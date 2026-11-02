@@ -62,6 +62,8 @@ struct ChatRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     max_completion_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     response_format: Option<ResponseFormat>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream: Option<bool>,
@@ -128,6 +130,7 @@ pub fn build_request_body(config: &LlmConfig, messages: &[ChatMessage]) -> Strin
         messages,
         temperature: config.temperature,
         max_completion_tokens: config.max_output_tokens,
+        reasoning_effort: config.reasoning_effort.as_deref(),
         response_format: config.json_mode.then(|| ResponseFormat {
             kind: "json_object".into(),
         }),
@@ -180,6 +183,7 @@ mod tests {
             messages: &messages,
             temperature: config.temperature,
             max_completion_tokens: None,
+            reasoning_effort: None,
             response_format: None,
             stream: None,
             stream_options: None,
@@ -221,5 +225,22 @@ mod tests {
             serde_json::from_str(&build_request_body(&config, &messages)).unwrap();
 
         assert!(body.get("model").is_none());
+    }
+
+    #[test]
+    fn request_serializes_reasoning_effort_when_set() {
+        let messages = [ChatMessage::user("review")];
+        let config = LlmConfig {
+            reasoning_effort: Some("high".into()),
+            ..LlmConfig::new("http://x", "m")
+        };
+        let body: serde_json::Value =
+            serde_json::from_str(&build_request_body(&config, &messages)).unwrap();
+        assert_eq!(body["reasoning_effort"], "high");
+
+        let config = LlmConfig::new("http://x", "m");
+        let body: serde_json::Value =
+            serde_json::from_str(&build_request_body(&config, &messages)).unwrap();
+        assert!(body.get("reasoning_effort").is_none());
     }
 }

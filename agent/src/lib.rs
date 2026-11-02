@@ -202,6 +202,7 @@ pub fn resolve_provider(config: &Config) -> anyhow::Result<(LlmConfig, Option<St
             .limits
             .max_output_tokens
             .and_then(normalize_output_cap),
+        reasoning_effort: None,
         json_mode: config.json_mode,
         stream: true,
         timeout: Duration::from_secs(config.limits.request_timeout_secs),
@@ -234,6 +235,13 @@ fn specialist_config(config: &Config, base: &LlmConfig, agent_id: &str) -> LlmCo
         .and_then(|a| a.max_output_tokens)
     {
         llm_config.max_output_tokens = normalize_output_cap(cap);
+    }
+    if let Some(effort) = config
+        .agents
+        .get(agent_id)
+        .and_then(|a| a.reasoning_effort.clone())
+    {
+        llm_config.reasoning_effort = Some(effort);
     }
     llm_config
 }
@@ -645,6 +653,7 @@ mod tests {
             config::AgentConfig {
                 model: Some("agent-model".into()),
                 max_output_tokens: Some(999),
+                reasoning_effort: Some("high".into()),
                 ..Default::default()
             },
         );
@@ -660,9 +669,11 @@ mod tests {
         let correctness = specialist_config(&config, &base, "correctness");
         assert_eq!(correctness.model.as_deref(), Some("agent-model"));
         assert_eq!(correctness.max_output_tokens, Some(999));
+        assert_eq!(correctness.reasoning_effort.as_deref(), Some("high"));
 
         let performance = specialist_config(&config, &base, "performance");
         assert_eq!(performance.max_output_tokens, None);
+        assert_eq!(performance.reasoning_effort, None);
 
         let security = specialist_config(&config, &base, "security");
         assert_eq!(security.max_output_tokens, Some(1234));

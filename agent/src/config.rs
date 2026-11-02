@@ -89,6 +89,9 @@ pub struct AgentConfig {
     /// Per-agent output token cap overriding `limits.max_output_tokens`
     /// for this angle; `Some(0)` disables the cap.
     pub max_output_tokens: Option<u32>,
+    /// Thinking depth for this angle's model ("minimal"|"low"|"medium"|
+    /// "high"); forwarded as the `reasoning_effort` request field.
+    pub reasoning_effort: Option<String>,
 }
 
 /// A named provider/roles profile selected with `--profile NAME`.
