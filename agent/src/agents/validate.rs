@@ -24,6 +24,11 @@ pub struct RawFinding {
     pub file: String,
     pub line: serde_json::Value,
     pub category: String,
+    /// Why flagged: reasoning from evidence to conclusion. Required.
+    pub rationale: String,
+    /// How to reproduce/demonstrate the issue. Optional.
+    #[serde(default)]
+    pub reproducer: Option<String>,
     pub problem: String,
     pub impact: String,
     pub evidence: String,
@@ -92,6 +97,9 @@ pub fn validate_finding(raw: &RawFinding) -> Validated {
     }
     if raw.problem.trim().is_empty() {
         errors.push("problem is empty".to_owned());
+    }
+    if raw.rationale.trim().is_empty() {
+        errors.push("rationale is empty".to_owned());
     }
     if raw.recommendation.trim().is_empty() {
         errors.push("recommendation is empty".to_owned());
@@ -218,6 +226,8 @@ mod tests {
             file: "src/example.c".into(),
             line: serde_json::json!(2),
             category: "caused-by-patch".into(),
+            rationale: "r".into(),
+            reproducer: None,
             problem: "p".into(),
             impact: "i".into(),
             evidence: "return left - right;".into(),
@@ -238,6 +248,8 @@ mod tests {
             file: "f".into(),
             line: serde_json::json!(0),
             category: "caused-by-patch".into(),
+            rationale: "r".into(),
+            reproducer: None,
             problem: "p".into(),
             impact: "i".into(),
             evidence: " ".into(),

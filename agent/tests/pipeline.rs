@@ -91,7 +91,7 @@ fn delay_ok(ms: u64, content: &str) -> Step {
 
 fn finding_json(agent: &str, evidence: &str, line: u32, category: &str) -> String {
     format!(
-        r#"{{"agent":"{agent}","findings":[{{"title":"Subtraction replaces addition","severity":"high","confidence":"high","file":"src/example.c","line":{line},"category":"{category}","problem":"The changed line computes a difference where a sum is required.","impact":"All callers computing sums return wrong results.","evidence":"{evidence}","recommendation":"Restore the addition operator."}}]}}"#
+        r#"{{"agent":"{agent}","findings":[{{"title":"Subtraction replaces addition","severity":"high","confidence":"high","file":"src/example.c","line":{line},"category":"{category}","rationale":"The changed operator contradicts the function's addition contract, so the result is wrong whenever it is called.","problem":"The changed line computes a difference where a sum is required.","impact":"All callers computing sums return wrong results.","evidence":"{evidence}","recommendation":"Restore the addition operator."}}]}}"#
     )
 }
 
@@ -105,7 +105,7 @@ fn synth_body(findings: &str, summary: &str) -> String {
 }
 
 fn synth_final_finding() -> String {
-    r#"[{"title":"Subtraction replaces addition","severity":"high","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","problem":"The changed line computes a difference where a sum is required.","impact":"All callers computing sums return wrong results.","evidence":"return left - right;","recommendation":"Restore the addition operator."}]"#
+    r#"[{"title":"Subtraction replaces addition","severity":"high","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","rationale":"The changed operator contradicts the function's addition contract, so the result is wrong whenever it is called.","problem":"The changed line computes a difference where a sum is required.","impact":"All callers computing sums return wrong results.","evidence":"return left - right;","recommendation":"Restore the addition operator."}]"#
     .to_owned()
 }
 
@@ -498,7 +498,7 @@ fn agents_run_with_bounded_concurrency() {
 #[test]
 fn synthesizer_output_is_validated() {
     // Invented finding at a location no specialist reported: rejected.
-    let invented = r#"[{"title":"Ghost","severity":"high","confidence":"high","file":"src/other.c","line":5,"category":"caused-by-patch","problem":"p","impact":"i","evidence":"x","recommendation":"r"}]"#;
+    let invented = r#"[{"title":"Ghost","severity":"high","confidence":"high","file":"src/other.c","line":5,"category":"caused-by-patch","rationale":"reasoning","problem":"p","impact":"i","evidence":"x","recommendation":"r"}]"#;
     let err = try_run(
         &[(
             "correctness",
@@ -515,7 +515,7 @@ fn synthesizer_output_is_validated() {
     assert!(err.to_string().contains("invented finding"), "got: {err}");
 
     // Severity raised above the specialist report: rejected.
-    let raised = r#"[{"title":"Subtraction replaces addition","severity":"critical","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","problem":"p","impact":"i","evidence":"return left - right;","recommendation":"r"}]"#;
+    let raised = r#"[{"title":"Subtraction replaces addition","severity":"critical","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","rationale":"reasoning","problem":"p","impact":"i","evidence":"return left - right;","recommendation":"r"}]"#;
     let err = try_run(
         &[(
             "correctness",
@@ -532,7 +532,7 @@ fn synthesizer_output_is_validated() {
     assert!(err.to_string().contains("severity raised"), "got: {err}");
 
     // A question smuggled into findings: rejected, then repaired.
-    let question_finding = r#"[{"title":"Subtraction replaces addition","severity":"high","confidence":"high","file":"src/example.c","line":2,"category":"question","problem":"p","impact":"i","evidence":"return left - right;","recommendation":"r"}]"#;
+    let question_finding = r#"[{"title":"Subtraction replaces addition","severity":"high","confidence":"high","file":"src/example.c","line":2,"category":"question","rationale":"reasoning","problem":"p","impact":"i","evidence":"return left - right;","recommendation":"r"}]"#;
     let outcome = run(
         &[(
             "correctness",
@@ -557,7 +557,7 @@ fn synthesizer_output_is_validated() {
 
 #[test]
 fn synthesizer_altered_evidence_is_demoted() {
-    let altered = r#"[{"title":"Subtraction replaces addition","severity":"high","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","problem":"p","impact":"i","evidence":"made up evidence by synthesizer","recommendation":"r"}]"#;
+    let altered = r#"[{"title":"Subtraction replaces addition","severity":"high","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","rationale":"reasoning","problem":"p","impact":"i","evidence":"made up evidence by synthesizer","recommendation":"r"}]"#;
     let outcome = run(
         &[(
             "correctness",
@@ -641,7 +641,7 @@ fn evidence_from_expanded_context_validates() {
     // not in the diff: it validates via the expanded context.
     let finding = finding_json("correctness", "return left * right;", 2, "caused-by-patch");
     let synth = synth_body(
-        r#"[{"title":"Subtraction replaces addition","severity":"high","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","problem":"p","impact":"i","evidence":"return left * right;","recommendation":"r"}]"#,
+        r#"[{"title":"Subtraction replaces addition","severity":"high","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","rationale":"reasoning","problem":"p","impact":"i","evidence":"return left * right;","recommendation":"r"}]"#,
         "s",
     );
     let outcome = run(&[("correctness", vec![ok(&finding)])], vec![ok(&synth)]);
@@ -906,4 +906,44 @@ fn zero_output_cap_omits_wire_field() {
     let correctness = logs.get("correctness").unwrap().request(0);
     assert!(correctness.get("max_completion_tokens").is_none());
     assert!(correctness.get("max_tokens").is_none());
+}
+
+#[test]
+fn rationale_and_reproducer_flow_to_the_report() {
+    // A specialist reply carrying rationale + reproducer must reach the
+    // final report (and the Markdown/JSON renderings) unchanged; a
+    // reply missing rationale is rejected by schema validation.
+    let scripted = finding_json("security", "return left - right;", 2, "caused-by-patch").replace(
+        "\"recommendation\":\"Restore the addition operator.\"",
+        "\"recommendation\":\"Restore the addition operator.\",\"reproducer\":\"add(1, 1) == 0\"",
+    );
+    let (clients, _logs) = clients_for(
+        &[("security", vec![ok(&scripted)])],
+        vec![ok(&synth_body(
+            &r#"[{"title":"Subtraction replaces addition","severity":"high","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","rationale":"The changed operator contradicts the function's addition contract, so the result is wrong whenever it is called.","reproducer":"add(1, 1) == 0","problem":"The changed line computes a difference where a sum is required.","impact":"All callers computing sums return wrong results.","evidence":"return left - right;","recommendation":"Restore the addition operator."}]"#,
+            "The patch changes addition to subtraction; one confirmed defect.",
+        ))],
+    );
+    let outcome = run_review_with_clients(&request(), clients, None).expect("review runs");
+    let finding = &outcome.report.findings[0];
+    assert!(finding.rationale.contains("addition contract"));
+    assert_eq!(finding.reproducer.as_deref(), Some("add(1, 1) == 0"));
+
+    let markdown = outcome.report.render_markdown();
+    assert!(markdown.contains("- Rationale: "));
+    assert!(markdown.contains("add(1, 1) == 0"));
+    let json = outcome.report.render_json();
+    assert!(json.contains("\"reproducer\": \"add(1, 1) == 0\""));
+
+    // Missing rationale: schema validation rejects the reply.
+    let missing = r#"{"agent":"security","findings":[{"title":"T","severity":"high","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","problem":"p","impact":"i","evidence":"return left - right;","recommendation":"r"}]}"#;
+    let (clients, _logs) = clients_for(
+        &[("security", vec![ok(missing), ok(missing)])],
+        vec![synth_ok()],
+    );
+    let err = run_review_with_clients(&request(), clients, None).unwrap_err();
+    assert!(
+        err.to_string().contains("rationale"),
+        "expected rationale rejection, got: {err}"
+    );
 }

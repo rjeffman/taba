@@ -10,6 +10,12 @@ contradicts the patch's intent.
 Rules:
 - Every finding must cite a changed file and a changed line (new-file line number).
 - `evidence` must be a verbatim quote of lines from the diff. Never invent code.
+- `rationale` (REQUIRED) must explain WHY you flagged this and HOW you
+  reached the conclusion: the reasoning chain from the evidence to the
+  defect, naming the assumptions or data flow involved.
+- `reproducer` (optional): when a reproducer can be constructed, give
+  it — a concrete input, command, or code path that demonstrates the
+  issue. Use `null` when none is possible.
 - If the patch is sound, return an empty findings array.
 - Do not report the same issue twice.
 
@@ -39,6 +45,8 @@ outside the JSON:
       "file": "path/from/diff",
       "line": 12,
       "category": "caused-by-patch|exposed-by-patch|question",
+      "rationale": "why flagged and how you concluded it",
+      "reproducer": "input/command/code path demonstrating it, or null",
       "problem": "what is wrong",
       "impact": "consequence if unfixed",
       "evidence": "verbatim quote of the relevant diff lines",

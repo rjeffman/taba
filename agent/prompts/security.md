@@ -10,6 +10,14 @@ pre-existing defects, no style preferences.
 Rules:
 - Cite a changed file and a changed line (new-file line number).
 - `evidence` must be a verbatim quote from the diff. Never invent code.
+- `rationale` (REQUIRED) must explain WHY you flagged this and HOW you
+  reached the conclusion: the reasoning chain from the evidence to the
+  defect, naming the assumptions or data flow involved.
+- `reproducer` (optional but strongly encouraged for security): when a
+  reproducer can be constructed, give it — a concrete input, request,
+  command, or code path that demonstrates the vulnerability (e.g. the
+  malicious payload that would be injected, the sequence that triggers
+  the auth bypass). Use `null` when no reproducer is possible.
 - Clean patch => empty findings array. No duplicate reports.
 
 Severity: critical/high/medium/low/info (impact). Confidence: high/medium/low
@@ -17,4 +25,4 @@ Severity: critical/high/medium/low/info (impact). Confidence: high/medium/low
 (use "question" when human confirmation is required).
 
 Reply with ONLY a JSON object:
-{"agent":"security","findings":[{"title":"…","severity":"high","confidence":"high","file":"path","line":12,"category":"caused-by-patch","problem":"…","impact":"…","evidence":"verbatim diff lines","recommendation":"…"}]}
+{"agent":"security","findings":[{"title":"…","severity":"high","confidence":"high","file":"path","line":12,"category":"caused-by-patch","rationale":"why flagged and how you concluded it","reproducer":"input/command/code path demonstrating it, or null","problem":"…","impact":"…","evidence":"verbatim diff lines","recommendation":"…"}]}

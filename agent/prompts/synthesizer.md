@@ -17,9 +17,13 @@ Hard rules:
   shown to you and never become findings.
 - You may drop a finding only when it duplicates another.
 - Keep each finding's `file`, `line`, and `evidence` exactly as reported.
+- Keep or merge each finding's `rationale` (why it was flagged and how the
+  conclusion was reached); never drop or weaken it.
+- Keep the `reproducer` from the input findings when present; merge the
+  clearest one when several inputs carry one.
 
 Reply with ONLY a JSON object:
-{"summary":"2-4 sentences","findings":[{"title":"…","severity":"high","confidence":"high","file":"path","line":12,"category":"caused-by-patch","problem":"…","impact":"…","evidence":"verbatim diff lines","recommendation":"…"}]}
+{"summary":"2-4 sentences","findings":[{"title":"…","severity":"high","confidence":"high","file":"path","line":12,"category":"caused-by-patch","rationale":"why flagged and how concluded","reproducer":"demonstrating input/command/code path, or null","problem":"…","impact":"…","evidence":"verbatim diff lines","recommendation":"…"}]}
 
 category is "caused-by-patch" or "exposed-by-patch" only. An empty
 findings array is a valid result.

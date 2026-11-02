@@ -119,6 +119,13 @@ pub struct Finding {
     pub file: String,
     pub line: u32,
     pub category: FindingCategory,
+    /// Why the review flagged this: the reasoning chain from the
+    /// evidence to the conclusion.
+    pub rationale: String,
+    /// How to reproduce or demonstrate the issue (command, input, or
+    /// code path), when one can be constructed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reproducer: Option<String>,
     pub problem: String,
     pub impact: String,
     pub evidence: String,
@@ -211,6 +218,8 @@ pub struct Question {
     pub title: String,
     pub file: Option<String>,
     pub line: Option<u32>,
+    /// Why the review flagged this and what it would need to conclude.
+    pub rationale: String,
     pub problem: String,
 }
 
@@ -317,6 +326,10 @@ impl Report {
                 out.push_str(&format!("- Problem: {}\n", finding.problem));
                 out.push_str(&format!("- Impact: {}\n", finding.impact));
                 out.push_str(&format!("- Evidence: {}\n", finding.evidence));
+                out.push_str(&format!("- Rationale: {}\n", finding.rationale));
+                if let Some(reproducer) = &finding.reproducer {
+                    out.push_str(&format!("- Reproducer:\n\n```\n{reproducer}\n```\n"));
+                }
                 out.push_str(&format!("- Recommendation: {}\n", finding.recommendation));
                 if let Some(patch) = &finding.patch {
                     out.push_str(&format!("- Patch:\n\n```diff\n{patch}```\n"));
@@ -338,6 +351,7 @@ impl Report {
                     out.push_str(&format!("  - File: `{file}` line {line}\n"));
                 }
                 out.push_str(&format!("  - {}\n", question.problem));
+                out.push_str(&format!("  - Rationale: {}\n", question.rationale));
             }
             out.push('\n');
         }
@@ -430,6 +444,8 @@ mod tests {
                 file: "src/auth.c".into(),
                 line: 12,
                 category: FindingCategory::CausedByPatch,
+                rationale: "why".into(),
+                reproducer: Some("repro".into()),
                 problem: "p".into(),
                 impact: "i".into(),
                 evidence: "return 1;".into(),
@@ -441,6 +457,7 @@ mod tests {
                 title: "Is the flag documented?".into(),
                 file: Some("README.md".into()),
                 line: Some(3),
+                rationale: "why".into(),
                 problem: "q".into(),
             }],
             checks_not_performed: vec![],
@@ -484,6 +501,8 @@ mod tests {
                 file: "f.c".into(),
                 line: 3,
                 category: FindingCategory::CausedByPatch,
+                rationale: "why".into(),
+                reproducer: Some("repro".into()),
                 problem: "p".into(),
                 impact: "i".into(),
                 evidence: "e".into(),

@@ -19,7 +19,8 @@
       "type": "object",
       "required": [
         "title", "severity", "confidence", "file", "line", "category",
-        "problem", "impact", "evidence", "recommendation", "sources"
+        "problem", "impact", "evidence", "rationale", "recommendation",
+        "sources"
       ],
       "properties": {
         "title": { "type": "string" },
@@ -28,6 +29,8 @@
         "file": { "type": "string" },
         "line": { "type": "integer", "minimum": 1 },
         "category": { "$ref": "#/definitions/category" },
+        "rationale": { "type": "string" },
+        "reproducer": { "type": ["string", "null"] },
         "problem": { "type": "string" },
         "impact": { "type": "string" },
         "evidence": { "type": "string" },
@@ -37,11 +40,12 @@
     },
     "question": {
       "type": "object",
-      "required": ["title", "problem"],
+      "required": ["title", "problem", "rationale"],
       "properties": {
         "title": { "type": "string" },
         "file": { "type": ["string", "null"] },
         "line": { "type": ["integer", "null"], "minimum": 1 },
+        "rationale": { "type": "string" },
         "problem": { "type": "string" }
       }
     },

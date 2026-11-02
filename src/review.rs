@@ -718,6 +718,10 @@ impl ReviewState {
                 out.push_str(&format!("\nProblem\n{}\n", finding.problem));
                 out.push_str(&format!("\nImpact\n{}\n", finding.impact));
                 out.push_str(&format!("\nEvidence\n{}\n", finding.evidence));
+                out.push_str(&format!("\nRationale\n{}\n", finding.rationale));
+                if let Some(reproducer) = &finding.reproducer {
+                    out.push_str(&format!("\nReproducer\n{reproducer}\n"));
+                }
                 out.push_str(&format!("\nRecommendation\n{}\n", finding.recommendation));
                 out.push_str(&format!("\nSources: {}\n", finding.sources.join(", ")));
                 if let Some(patch) = &finding.patch {
@@ -734,6 +738,7 @@ impl ReviewState {
                     out.push_str(&format!("\n{file}{line}\n"));
                 }
                 out.push_str(&format!("\nQuestion\n{}\n", question.problem));
+                out.push_str(&format!("\nRationale\n{}\n", question.rationale));
             }
         }
         out.push_str("\n↑/↓ scroll · Enter jump to line · Esc back to list");
@@ -1465,8 +1470,8 @@ mod tests {
     }
 
     fn scripted_clients() -> std::collections::BTreeMap<String, LlmClient> {
-        let specialist = r#"{"agent":"correctness","findings":[{"title":"Tracked rewrite","severity":"high","confidence":"high","file":"tracked.txt","line":1,"category":"caused-by-patch","problem":"p","impact":"i","evidence":"committed version","recommendation":"r"}]}"#;
-        let synthesizer = r#"{"summary":"One defect.","findings":[{"title":"Tracked rewrite","severity":"high","confidence":"high","file":"tracked.txt","line":1,"category":"caused-by-patch","problem":"p","impact":"i","evidence":"committed version","recommendation":"r"}]}"#;
+        let specialist = r#"{"agent":"correctness","findings":[{"title":"Tracked rewrite","severity":"high","confidence":"high","file":"tracked.txt","line":1,"category":"caused-by-patch","rationale":"the committed version differs from the staged one","problem":"p","impact":"i","evidence":"committed version","recommendation":"r"}]}"#;
+        let synthesizer = r#"{"summary":"One defect.","findings":[{"title":"Tracked rewrite","severity":"high","confidence":"high","file":"tracked.txt","line":1,"category":"caused-by-patch","rationale":"the committed version differs from the staged one","problem":"p","impact":"i","evidence":"committed version","recommendation":"r"}]}"#;
         let mut clients = std::collections::BTreeMap::new();
         let config = LlmConfig::new("http://scripted.test/v1", "test-model");
         clients.insert(
@@ -1819,6 +1824,8 @@ mod tests {
             file: "tracked.txt".to_owned(),
             line: 1,
             category: reviewer::FindingCategory::CausedByPatch,
+            rationale: "reasoning".to_owned(),
+            reproducer: None,
             problem: "p".to_owned(),
             impact: "i".to_owned(),
             evidence: "committed version".to_owned(),
@@ -1903,7 +1910,9 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(detail_text.contains("Recommendation"));
+        // The modal shows only the first screenful; Rationale and the
+        // footer are within it, later sections require scrolling.
+        assert!(detail_text.contains("Rationale"));
         assert!(detail_text.contains("Esc back to list"));
         app.close_review_detail();
 
@@ -1947,6 +1956,8 @@ mod tests {
             file: "tracked.txt".to_owned(),
             line: 1,
             category: reviewer::FindingCategory::CausedByPatch,
+            rationale: "reasoning".to_owned(),
+            reproducer: None,
             problem: "p".to_owned(),
             impact: "i".to_owned(),
             evidence: "committed version".to_owned(),
@@ -1980,6 +1991,8 @@ mod tests {
             file: "tracked.txt".to_owned(),
             line: 1,
             category: reviewer::FindingCategory::CausedByPatch,
+            rationale: "reasoning".to_owned(),
+            reproducer: None,
             problem: "p".to_owned(),
             impact: "i".to_owned(),
             evidence: "committed version".to_owned(),
@@ -1991,6 +2004,7 @@ mod tests {
             title: "Why rewrite?".to_owned(),
             file: Some("tracked.txt".to_owned()),
             line: Some(1),
+            rationale: "reasoning".to_owned(),
             problem: "Is the rewrite intentional?".to_owned(),
         }];
         app.open_findings_modal();
@@ -2042,6 +2056,7 @@ mod tests {
             title: "Why rewrite?".to_owned(),
             file: Some("tracked.txt".to_owned()),
             line: Some(1),
+            rationale: "reasoning".to_owned(),
             problem: "Is the rewrite intentional?".to_owned(),
         }];
         app.open_findings_modal();

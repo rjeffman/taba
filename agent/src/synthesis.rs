@@ -32,6 +32,9 @@ pub struct RawSynthesisFinding {
     pub file: String,
     pub line: serde_json::Value,
     pub category: String,
+    pub rationale: String,
+    #[serde(default)]
+    pub reproducer: Option<String>,
     pub problem: String,
     pub impact: String,
     pub evidence: String,
@@ -123,6 +126,8 @@ fn build_user_message(findings: &[Finding]) -> String {
                     FindingCategory::CausedByPatch => "caused-by-patch",
                     FindingCategory::ExposedByPatch => "exposed-by-patch",
                 },
+                "rationale": f.rationale,
+                "reproducer": f.reproducer,
                 "problem": f.problem,
                 "impact": f.impact,
                 "evidence": f.evidence,
@@ -176,6 +181,9 @@ fn validate_synthesis_finding(
     }
     if raw.evidence.trim().is_empty() {
         return Err("evidence is empty".to_owned());
+    }
+    if raw.rationale.trim().is_empty() {
+        return Err("rationale is empty".to_owned());
     }
     Ok((severity, confidence, category))
 }
@@ -231,6 +239,13 @@ fn finalize_synthesis(
             file,
             line,
             category,
+            rationale: raw_finding.rationale.trim().to_owned(),
+            reproducer: raw_finding
+                .reproducer
+                .as_deref()
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(str::to_owned),
             problem: raw_finding.problem.trim().to_owned(),
             impact: raw_finding.impact.trim().to_owned(),
             evidence: evidence.clone(),
@@ -250,6 +265,7 @@ fn finalize_synthesis(
                 title: finding.title,
                 file: Some(finding.file),
                 line: Some(finding.line),
+                rationale: finding.rationale,
                 problem: format!(
                     "{} (demoted after synthesis: evidence could not be re-verified)",
                     finding.problem
@@ -450,6 +466,8 @@ mod tests {
             file: file.to_owned(),
             line,
             category: FindingCategory::CausedByPatch,
+            rationale: "why".to_owned(),
+            reproducer: None,
             problem: "p".to_owned(),
             impact: "i".to_owned(),
             evidence: evidence.to_owned(),
@@ -529,6 +547,8 @@ mod tests {
             file: "f.c".into(),
             line: serde_json::json!(1),
             category: "question".into(),
+            rationale: "why".into(),
+            reproducer: None,
             problem: "p".into(),
             impact: "i".into(),
             evidence: "e".into(),

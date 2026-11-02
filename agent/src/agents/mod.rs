@@ -244,6 +244,13 @@ pub fn run_specialist(
                             file: raw.file.trim().to_owned(),
                             line,
                             category,
+                            rationale: raw.rationale.trim().to_owned(),
+                            reproducer: raw
+                                .reproducer
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|r| !r.is_empty())
+                                .map(str::to_owned),
                             problem: raw.problem.trim().to_owned(),
                             impact: raw.impact.trim().to_owned(),
                             evidence: raw.evidence.trim().to_owned(),
@@ -261,6 +268,7 @@ pub fn run_specialist(
                     title: raw.title.trim().to_owned(),
                     file: Some(raw.file.trim().to_owned()),
                     line: raw.line.as_u64().map(|l| l as u32),
+                    rationale: raw.rationale.trim().to_owned(),
                     problem: raw.problem.trim().to_owned(),
                 });
             }
@@ -409,6 +417,7 @@ fn demote(raw: &RawFinding, evidence_ok: &bool, in_diff: &Option<bool>) -> Quest
         title: raw.title.trim().to_owned(),
         file: Some(raw.file.trim().to_owned()),
         line: raw.line.as_u64().map(|l| l as u32),
+        rationale: raw.rationale.trim().to_owned(),
         problem: format!(
             "{} (demoted: requires human confirmation — {})",
             raw.problem.trim(),
