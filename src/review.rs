@@ -622,10 +622,6 @@ impl ReviewState {
     /// Body of the findings modal list view.
     pub fn modal_message(&self) -> String {
         let mut out = String::new();
-        if let Some(verdict) = self.verdict {
-            out.push_str(&format!("Result: {}", verdict.label()));
-            out.push_str("\n\n");
-        }
         out.push_str(&self.summary);
         out.push_str("\n\n");
         self.push_usage(&mut out);
@@ -1867,13 +1863,14 @@ mod tests {
         app.open_findings_modal();
         assert!(app.review_modal_open());
         let message = app.review.modal_message();
-        // The verdict leads the result and is colored red (request
-        // changes) in the badge line.
-        assert!(message.starts_with("Result: REQUEST CHANGES\n"));
+        // The verdict renders only as the colored badge line preceded
+        // by "Result:"; the message itself starts at the summary.
+        assert!(message.starts_with("One defect."));
         let label = app.review.verdict_label().unwrap();
         assert_eq!(label.name, "Request Changes");
         assert_eq!(label.background, Color::Red);
         assert_eq!(app.modal.as_ref().unwrap().labels.len(), 1);
+        assert!(!message.contains("REQUEST CHANGES"));
         assert!(!message.contains("patch:"));
         assert!(message.contains("Usage\n"));
         assert!(message.contains("test-model: 2 round(s) · 20 in / 10 out tok · 5.0s real time"));
@@ -1906,6 +1903,9 @@ mod tests {
         let buffer = terminal.backend().buffer().clone();
         let text: String = buffer.content().iter().map(|c| c.symbol()).collect();
         assert!(text.contains("Review findings"));
+        // "Result:" precedes the colored verdict badge on the same line.
+        assert!(text.contains("Result:"));
+        assert!(text.contains("Request Changes"));
         assert!(text.contains("[high] Tracked rewrite"));
 
         // Modal frames: light blue background, bright white non-bold text.

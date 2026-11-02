@@ -2799,16 +2799,19 @@ const MODAL_BACKGROUND: Color = Color::LightBlue;
 fn modal_lines(modal: &Modal) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     if !modal.labels.is_empty() {
-        let badges: Vec<Span<'static>> = modal
-            .labels
-            .iter()
-            .map(|label| {
-                Span::styled(
-                    format!(" {} ", label.name),
-                    Style::default().fg(label.foreground).bg(label.background),
-                )
-            })
-            .collect();
+        let mut badges: Vec<Span<'static>> = vec![Span::raw("Result: ")];
+        badges.extend(
+            modal
+                .labels
+                .iter()
+                .map(|label| {
+                    Span::styled(
+                        format!(" {} ", label.name),
+                        Style::default().fg(label.foreground).bg(label.background),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
         lines.push(Line::from(badges));
         lines.push(Line::from(""));
     }
