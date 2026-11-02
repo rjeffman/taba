@@ -2442,7 +2442,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &mut App) {
 /// Height of the pull-request header pane: a bordered pane with three
 /// content lines; none outside PR mode.
 fn pr_header_height(app: &App) -> u16 {
-    if app.pr.is_some() { 5 } else { 0 }
+    if app.pr.is_some() { 6 } else { 0 }
 }
 
 /// Pull-request information pane above the other panes: the same frame
@@ -2486,6 +2486,16 @@ fn draw_pr_header(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
             Style::default()
                 .fg(Color::LightBlue)
                 .add_modifier(Modifier::UNDERLINED),
+        ),
+        Line::styled(
+            format!(
+                "{} commit(s) · {} file(s) changed · +{} / -{} line(s)",
+                pr.commits.len(),
+                pr.files.len(),
+                pr.files.iter().map(|f| f.additions).sum::<u32>(),
+                pr.files.iter().map(|f| f.deletions).sum::<u32>(),
+            ),
+            Style::default().fg(Color::LightCyan),
         ),
     ];
     frame.render_widget(Paragraph::new(lines).block(block), area);
@@ -3331,10 +3341,10 @@ mod tests {
         assert_eq!(pr_header_height(&app), 0);
         drop(app);
 
-        let areas = ui_areas(Rect::new(0, 0, 120, MIN_TERMINAL_HEIGHT + 5), 5);
-        assert_eq!(areas.header.height, 5);
+        let areas = ui_areas(Rect::new(0, 0, 120, MIN_TERMINAL_HEIGHT + 6), 6);
+        assert_eq!(areas.header.height, 6);
         assert_eq!(areas.header.y, 0);
-        assert_eq!(areas.status.y, MIN_TERMINAL_HEIGHT + 5 - 1);
+        assert_eq!(areas.status.y, MIN_TERMINAL_HEIGHT + 6 - 1);
         for pane in [
             areas.commits,
             areas.files,
@@ -3342,7 +3352,7 @@ mod tests {
             areas.original,
             areas.modified,
         ] {
-            assert!(pane.y >= 5);
+            assert!(pane.y >= 6);
             assert!(pane.height.saturating_sub(2) >= 5);
         }
     }
