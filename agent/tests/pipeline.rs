@@ -468,7 +468,7 @@ fn agents_run_with_bounded_concurrency() {
         "expected parallel execution, took {concurrent:?}"
     );
 
-    // Wall time spans concurrent agents, not their sum: three 120ms
+    // Real time spans concurrent agents, not their sum: three 120ms
     // agents on one model total well under the 360ms a sum would give.
     let row = outcome
         .report
@@ -478,7 +478,7 @@ fn agents_run_with_bounded_concurrency() {
         .expect("usage row");
     assert!(
         row.total_ms < 340,
-        "wall time must not sum concurrent agents, got {}ms",
+        "real time must not sum concurrent agents, got {}ms",
         row.total_ms
     );
 

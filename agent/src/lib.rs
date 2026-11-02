@@ -506,10 +506,10 @@ fn run_review_with_clients_inner(
 }
 
 /// Aggregate per-agent stats into per-model usage rows, sorted by model
-/// name. `total_ms` is the total wall time: the span from the earliest
+/// name. `total_ms` is the total real time: the span from the earliest
 /// round start to the latest round end across all agents on the model,
 /// so concurrently running agents are not double-counted. The mean
-/// tok/s divides total completion tokens by that wall time. Cost is
+/// tok/s divides total completion tokens by that real time. Cost is
 /// estimated when the configuration prices the model.
 fn aggregate_usage(stats: &[AgentStats], pricing: &config::Pricing) -> Vec<ModelUsage> {
     use std::collections::BTreeMap;

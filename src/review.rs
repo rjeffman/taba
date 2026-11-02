@@ -675,7 +675,7 @@ impl ReviewState {
         let mut has_cost = false;
         for usage in &self.usage {
             out.push_str(&format!(
-                "  {}: {} round(s) · {} in / {} out tok · {:.1}s wall",
+                "  {}: {} round(s) · {} in / {} out tok · {:.1}s real time",
                 usage.model,
                 usage.rounds,
                 usage.prompt_tokens,
@@ -1835,7 +1835,7 @@ mod tests {
         assert!(!message.contains("patch:"));
         assert!(message.contains("Enter details"));
         assert!(message.contains("Usage\n"));
-        assert!(message.contains("test-model: 2 round(s) · 20 in / 10 out tok · 5.0s wall"));
+        assert!(message.contains("test-model: 2 round(s) · 20 in / 10 out tok · 5.0s real time"));
         assert!(message.contains("2.0 tok/s"));
         assert!(message.contains("$0.0000"));
         assert!(message.contains("total cost: $0.0000"));

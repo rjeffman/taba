@@ -224,11 +224,10 @@ pub struct ModelUsage {
     pub attempts: u32,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
-    /// Total wall time: earliest round start to latest round end across
+    /// Total real time: earliest round start to latest round end across
     /// all agents on this model (concurrent agents are not summed).
     pub total_ms: u64,
-    /// Mean output tokens per second over the wall-time window.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Mean output tokens per second over the real-time window.
     pub tokens_per_second: Option<f64>,
     /// Estimated cost from configured per-million token prices, when
     /// pricing is configured for this model.
@@ -374,7 +373,7 @@ impl Report {
                 out.push_str(&format!("- Input tokens: {}\n", usage.prompt_tokens));
                 out.push_str(&format!("- Output tokens: {}\n", usage.completion_tokens));
                 out.push_str(&format!(
-                    "- Total wall time: {:.1}s\n",
+                    "- Total real time: {:.1}s\n",
                     usage.total_ms as f64 / 1000.0
                 ));
                 if let Some(tps) = usage.tokens_per_second {

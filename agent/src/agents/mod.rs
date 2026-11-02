@@ -103,7 +103,7 @@ pub struct AgentStats {
     /// Sum of LLM round durations for this agent (repair rounds included).
     pub latency_ms: Option<u64>,
     /// Epoch milliseconds when this agent's first LLM round started and
-    /// its last round returned; the per-model total wall time is the
+    /// its last round returned; the per-model total real time is the
     /// span from the earliest start to the latest end across agents.
     pub wall_started_ms: Option<u64>,
     pub wall_ended_ms: Option<u64>,
@@ -288,7 +288,7 @@ pub fn run_specialist(
     Ok(output)
 }
 
-/// Current UNIX time in milliseconds; anchors agents' wall-clock
+/// Current UNIX time in milliseconds; anchors agents' real-time
 /// windows so per-model totals span concurrent runs.
 pub(crate) fn epoch_ms() -> u64 {
     std::time::SystemTime::now()
