@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use common::{ScriptedTransport, Step};
 use reviewer::llm::{LlmClient, LlmConfig, LlmError};
-use reviewer::{Config, ReviewEvent, ReviewRequest, run_review_with_clients};
+use reviewer::{Config, ReviewEvent, ReviewRequest, ReviewVerdict, run_review_with_clients};
 
 fn fixture(name: &str) -> String {
     let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -944,4 +944,57 @@ fn rationale_and_reproducer_flow_to_the_report() {
     assert_eq!(outcome.report.findings.len(), 0);
     // No repair round: exactly one request to the agent.
     assert_eq!(logs.get("security").unwrap().request_count(), 1);
+}
+
+#[test]
+fn verdict_reflects_findings_and_questions() {
+    // Findings => REQUEST CHANGES; the badge line leads the report.
+    let outcome = run(
+        &[(
+            "correctness",
+            vec![ok(&finding_json(
+                "correctness",
+                "return left - right;",
+                2,
+                "caused-by-patch",
+            ))],
+        )],
+        vec![synth_ok()],
+    );
+    assert_eq!(outcome.report.verdict, ReviewVerdict::RequestChanges);
+    let md = outcome.report.render_markdown();
+    assert!(md.starts_with("# Code Review\n\n**REQUEST CHANGES**"));
+    let json = outcome.report.render_json();
+    assert!(json.contains("\"verdict\": \"request-changes\""));
+
+    // No findings but open questions => CLARIFYING QUESTIONS.
+    let outcome = run(
+        &[(
+            "correctness",
+            vec![ok(
+                r#"{"agent":"correctness","findings":[{"title":"Why?","severity":"low","confidence":"medium","file":"src/example.c","line":2,"category":"question","rationale":"reasoning","problem":"p","impact":"i","evidence":"return left - right;","recommendation":"r"}]}"#,
+            )],
+        )],
+        vec![synth_empty()],
+    );
+    assert_eq!(outcome.report.verdict, ReviewVerdict::ClarifyingQuestions);
+    assert!(
+        outcome
+            .report
+            .render_markdown()
+            .starts_with("# Code Review\n\n**CLARIFYING QUESTIONS**")
+    );
+
+    // Clean patch => APPROVE MERGE.
+    let outcome = run(
+        &[("correctness", vec![ok(&empty_json())])],
+        vec![synth_empty()],
+    );
+    assert_eq!(outcome.report.verdict, ReviewVerdict::ApproveMerge);
+    assert!(
+        outcome
+            .report
+            .render_markdown()
+            .starts_with("# Code Review\n\n**APPROVE MERGE**")
+    );
 }

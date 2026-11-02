@@ -3,8 +3,9 @@
   "$id": "https://example.com/code-reviewer/report-v1.json",
   "title": "Code review report",
   "type": "object",
-  "required": ["summary", "findings", "questions", "checks_not_performed", "metadata"],
+  "required": ["verdict", "summary", "findings", "questions", "checks_not_performed", "metadata"],
   "properties": {
+    "verdict": { "$ref": "#/definitions/verdict" },
     "summary": { "type": "string" },
     "findings": { "type": "array", "items": { "$ref": "#/definitions/finding" } },
     "questions": { "type": "array", "items": { "$ref": "#/definitions/question" } },
@@ -12,6 +13,7 @@
     "metadata": { "$ref": "#/definitions/metadata" }
   },
   "definitions": {
+    "verdict": { "enum": ["approve-merge", "request-changes", "clarifying-questions"] },
     "severity": { "enum": ["critical", "high", "medium", "low", "info"] },
     "confidence": { "enum": ["high", "medium", "low"] },
     "category": { "enum": ["caused-by-patch", "exposed-by-patch"] },

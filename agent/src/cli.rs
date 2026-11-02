@@ -260,7 +260,9 @@ fn run_inner(args: &Args) -> Result<i32, CliError> {
 
     if args.verbose {
         eprintln!(
-            "reviewer: {} finding(s), {} question(s)",
+            "reviewer: {} ({}) — {} finding(s), {} question(s)",
+            outcome.report.verdict.label(),
+            outcome.report.verdict,
             outcome.report.findings.len(),
             outcome.report.questions.len()
         );

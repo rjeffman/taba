@@ -53,6 +53,8 @@ pub struct ReviewState {
     pub findings: Vec<Finding>,
     pub questions: Vec<Question>,
     pub summary: String,
+    /// Overall action the finished review asks for.
+    pub verdict: Option<reviewer::ReviewVerdict>,
     /// LLM usage per model, from the final report.
     pub usage: Vec<reviewer::ModelUsage>,
     pub report_markdown: String,
@@ -302,6 +304,7 @@ impl ReviewState {
                             self.questions = report.questions.clone();
                             self.summary = report.summary.clone();
                             self.usage = report.usage.clone();
+                            self.verdict = Some(report.verdict);
                             self.report_markdown = report.render_markdown();
                             self.status = ReviewStatus::Finished;
                             self.receiver = None;
@@ -619,6 +622,10 @@ impl ReviewState {
     /// Body of the findings modal list view.
     pub fn modal_message(&self) -> String {
         let mut out = String::new();
+        if let Some(verdict) = self.verdict {
+            out.push_str(verdict.label());
+            out.push_str("\n\n");
+        }
         out.push_str(&self.summary);
         out.push_str("\n\n");
         self.push_usage(&mut out);
@@ -663,6 +670,25 @@ impl ReviewState {
         }
         out.push_str("\n↑/↓ select · Enter details · s save report · Esc close");
         out
+    }
+
+    /// Colored verdict badge for the findings modal: green = approve
+    /// merge, red = request changes, orange = clarifying questions.
+    /// `None` before a review finishes.
+    pub fn verdict_label(&self) -> Option<crate::PrLabel> {
+        let verdict = self.verdict?;
+        let (background, name) = match verdict {
+            reviewer::ReviewVerdict::ApproveMerge => (Color::Green, "Approve Merge"),
+            reviewer::ReviewVerdict::RequestChanges => (Color::Red, "Request Changes"),
+            reviewer::ReviewVerdict::ClarifyingQuestions => {
+                (Color::LightYellow, "Clarifying Questions")
+            }
+        };
+        Some(crate::PrLabel {
+            name: name.to_owned(),
+            background,
+            foreground: Color::Black,
+        })
     }
 
     /// Append per-model usage statistics to the findings modal.
@@ -1264,7 +1290,7 @@ impl App {
             scroll: 0,
             close_button: true,
             no_scroll: false,
-            labels: Vec::new(),
+            labels: self.review.verdict_label().into_iter().collect(),
         });
     }
 
@@ -1806,6 +1832,7 @@ mod tests {
         // Inject a finished review with one finding on the current file.
         app.review.status = ReviewStatus::Finished;
         app.review.scope = "STAGED".to_owned();
+        app.review.verdict = Some(reviewer::ReviewVerdict::RequestChanges);
         app.review.summary = "One defect.".to_owned();
         app.review.usage = vec![reviewer::ModelUsage {
             model: "test-model".to_owned(),
@@ -1840,9 +1867,14 @@ mod tests {
         app.open_findings_modal();
         assert!(app.review_modal_open());
         let message = app.review.modal_message();
-        // The list shows one line per entry; details live in the detail view.
+        // The verdict leads the result and is colored red (request
+        // changes) in the badge line.
+        assert!(message.starts_with("REQUEST CHANGES\n"));
+        let label = app.review.verdict_label().unwrap();
+        assert_eq!(label.name, "Request Changes");
+        assert_eq!(label.background, Color::Red);
+        assert_eq!(app.modal.as_ref().unwrap().labels.len(), 1);
         assert!(!message.contains("patch:"));
-        assert!(message.contains("Enter details"));
         assert!(message.contains("Usage\n"));
         assert!(message.contains("test-model: 2 round(s) · 20 in / 10 out tok · 5.0s real time"));
         assert!(message.contains("2.0 tok/s"));

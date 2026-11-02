@@ -254,9 +254,53 @@ pub struct ReviewMetadata {
     pub config_source: Option<String>,
 }
 
+/// The overall action the review result asks for, derived from its
+/// findings and questions: any confirmed finding => request changes;
+/// otherwise any open question => clarifying questions; otherwise
+/// approve merge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReviewVerdict {
+    ApproveMerge,
+    RequestChanges,
+    ClarifyingQuestions,
+}
+
+impl ReviewVerdict {
+    /// Badge text shown as the first line of the review result.
+    pub fn label(self) -> &'static str {
+        match self {
+            ReviewVerdict::ApproveMerge => "APPROVE MERGE",
+            ReviewVerdict::RequestChanges => "REQUEST CHANGES",
+            ReviewVerdict::ClarifyingQuestions => "CLARIFYING QUESTIONS",
+        }
+    }
+
+    pub fn from_report(findings: usize, questions: usize) -> Self {
+        if findings > 0 {
+            ReviewVerdict::RequestChanges
+        } else if questions > 0 {
+            ReviewVerdict::ClarifyingQuestions
+        } else {
+            ReviewVerdict::ApproveMerge
+        }
+    }
+}
+
+impl fmt::Display for ReviewVerdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            ReviewVerdict::ApproveMerge => "approve-merge",
+            ReviewVerdict::RequestChanges => "request-changes",
+            ReviewVerdict::ClarifyingQuestions => "clarifying-questions",
+        })
+    }
+}
+
 /// The final review report.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Report {
+    pub verdict: ReviewVerdict,
     pub summary: String,
     pub findings: Vec<Finding>,
     pub questions: Vec<Question>,
@@ -276,6 +320,7 @@ impl Report {
         repository: &Path,
     ) -> Self {
         Self {
+            verdict: ReviewVerdict::from_report(0, 0),
             summary: format!(
                 "Parsed the diff covering {files} file(s), {hunks} hunk(s), and \
                  {changed_lines} changed line(s) against repository `{}`.",
@@ -309,6 +354,7 @@ impl Report {
     pub fn render_markdown(&self) -> String {
         let mut out = String::new();
         out.push_str("# Code Review\n\n");
+        out.push_str(&format!("**{}**\n\n", self.verdict.label()));
         out.push_str("## Summary\n\n");
         out.push_str(&self.summary);
         out.push_str("\n\n");
@@ -440,6 +486,7 @@ mod tests {
     #[test]
     fn findings_render_with_contract_fields() {
         let report = Report {
+            verdict: ReviewVerdict::from_report(1, 0),
             summary: "s".into(),
             findings: vec![Finding {
                 title: "Off-by-one".into(),
@@ -461,7 +508,7 @@ mod tests {
                 title: "Is the flag documented?".into(),
                 file: Some("README.md".into()),
                 line: Some(3),
-                rationale: "why".into(),
+                rationale: Some("why".into()),
                 problem: "q".into(),
             }],
             checks_not_performed: vec![],
@@ -497,6 +544,7 @@ mod tests {
     #[test]
     fn json_output_matches_schema_shape() {
         let report = Report {
+            verdict: ReviewVerdict::from_report(1, 0),
             summary: "s".into(),
             findings: vec![Finding {
                 title: "T".into(),

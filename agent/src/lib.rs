@@ -21,7 +21,8 @@ pub use diff::{FileDiff, Hunk, parse_unified_diff};
 pub use llm::{LlmClient, LlmConfig, LlmError, LlmOutput};
 pub use manifest::{Manifest, ProviderSummary};
 pub use report::{
-    Confidence, Finding, FindingCategory, ModelUsage, Question, Report, ReviewMetadata, Severity,
+    Confidence, Finding, FindingCategory, ModelUsage, Question, Report, ReviewMetadata,
+    ReviewVerdict, Severity,
 };
 pub use synthesis::{SynthesisOutcome, pre_merge, run_synthesis};
 
@@ -442,6 +443,7 @@ fn run_review_with_clients_inner(
     let mut report = Report::empty_with_scope(files.len(), hunks, changed, &request.repository);
     report.findings = synthesis_outcome.findings;
     report.questions = questions;
+    report.verdict = ReviewVerdict::from_report(report.findings.len(), report.questions.len());
     report.summary = if synthesis_outcome.summary.trim().is_empty() {
         format!(
             "Reviewed {} file(s) and {hunks} hunk(s); {} finding(s), {} question(s).",
