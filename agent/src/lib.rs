@@ -202,7 +202,7 @@ pub fn resolve_provider(config: &Config) -> anyhow::Result<(LlmConfig, Option<St
             .limits
             .max_output_tokens
             .and_then(normalize_output_cap),
-        reasoning_effort: None,
+        reasoning_effort: config.reasoning_effort.clone(),
         json_mode: config.json_mode,
         stream: true,
         timeout: Duration::from_secs(config.limits.request_timeout_secs),
@@ -222,8 +222,8 @@ fn normalize_output_cap(cap: u32) -> Option<u32> {
 }
 
 /// Per-agent LLM config: the resolved provider config with the agent's
-/// `[agents.<id>]` model and output-cap overrides applied. Agents
-/// without overrides keep the global values.
+/// `[agents.<id>]` model, output-cap, and reasoning-effort overrides
+/// applied. Agents without overrides keep the global values.
 fn specialist_config(config: &Config, base: &LlmConfig, agent_id: &str) -> LlmConfig {
     let mut llm_config = base.clone();
     if let Some(model) = config.agents.get(agent_id).and_then(|a| a.model.clone()) {
@@ -647,6 +647,7 @@ mod tests {
             base_url: Some("http://localhost:1/v1".into()),
             ..Config::default()
         };
+        config.reasoning_effort = Some("medium".into()); // global default
         config.limits.max_output_tokens = Some(1234);
         config.agents.insert(
             "correctness".to_owned(),
@@ -673,10 +674,12 @@ mod tests {
 
         let performance = specialist_config(&config, &base, "performance");
         assert_eq!(performance.max_output_tokens, None);
-        assert_eq!(performance.reasoning_effort, None);
+        // No per-agent effort: the global default applies.
+        assert_eq!(performance.reasoning_effort.as_deref(), Some("medium"));
 
         let security = specialist_config(&config, &base, "security");
         assert_eq!(security.max_output_tokens, Some(1234));
+        assert_eq!(security.reasoning_effort.as_deref(), Some("medium"));
     }
 
     #[test]

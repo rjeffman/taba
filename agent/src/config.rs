@@ -63,6 +63,10 @@ pub struct ProviderConfig {
     /// EnMaaS require a model on every request, so this is the one knob
     /// that configures them without per-role entries.
     pub default_model: Option<String>,
+    /// Default thinking depth for every role ("minimal"|"low"|"medium"|
+    /// "high"), forwarded as `reasoning_effort`; per-agent
+    /// `[agents.<id>] reasoning_effort` overrides it for that angle.
+    pub reasoning_effort: Option<String>,
     /// Send `response_format: {"type": "json_object"}` (default true).
     /// Grammar-constrained ("guided") decoding on some gateways —
     /// notably vLLM-backed ones such as EnMaaS — is several times
@@ -194,6 +198,9 @@ pub struct Config {
     pub specialist_model: Option<String>,
     pub synthesizer_model: Option<String>,
     pub planner_model: Option<String>,
+    /// Default thinking depth for every role; per-agent
+    /// `[agents.<id>] reasoning_effort` overrides it for that angle.
+    pub reasoning_effort: Option<String>,
     pub limits: LimitsConfig,
     pub agents: std::collections::BTreeMap<String, AgentConfig>,
     /// Per-model token prices (USD per million tokens), keyed by model.
@@ -214,6 +221,7 @@ impl Default for Config {
             specialist_model: None,
             synthesizer_model: None,
             planner_model: None,
+            reasoning_effort: None,
             limits: LimitsConfig::default(),
             agents: std::collections::BTreeMap::new(),
             pricing: Pricing::new(),
@@ -284,6 +292,7 @@ impl Config {
                 .and_then(|r| r.model)
                 .or(default_model.clone()),
             planner_model: roles.planner.and_then(|r| r.model).or(default_model),
+            reasoning_effort: provider.reasoning_effort,
             limits: file.limits.unwrap_or_default(),
             agents: file.agents,
             pricing: file.pricing,
@@ -353,6 +362,22 @@ mod tests {
         assert!(parse_token_count("10X").is_err());
         assert!(parse_token_count("").is_err());
         assert!(parse_token_count("K").is_err());
+    }
+
+    #[test]
+    fn provider_reasoning_effort_is_parsed() {
+        let text = r#"
+[provider]
+base_url = "https://api.example.test/v1"
+reasoning_effort = "high"
+"#;
+        let file: ConfigFile = toml::from_str(text).unwrap();
+        let config = Config::from_file(file);
+        assert_eq!(config.reasoning_effort.as_deref(), Some("high"));
+
+        // Absent key: no effort requested.
+        let config = Config::from_file(ConfigFile::default());
+        assert_eq!(config.reasoning_effort, None);
     }
 
     #[test]
