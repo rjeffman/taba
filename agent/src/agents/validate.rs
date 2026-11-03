@@ -36,6 +36,10 @@ pub struct RawFinding {
     pub problem: String,
     pub impact: String,
     pub evidence: String,
+    /// How to fix the issue. Optional on the wire — the prompt
+    /// requests it, but a provider that cannot emit it (e.g. guided
+    /// decoding with a fixed schema) must not fail the review.
+    #[serde(default)]
     pub recommendation: String,
 }
 
@@ -101,9 +105,6 @@ pub fn validate_finding(raw: &RawFinding) -> Validated {
     }
     if raw.problem.trim().is_empty() {
         errors.push("problem is empty".to_owned());
-    }
-    if raw.recommendation.trim().is_empty() {
-        errors.push("recommendation is empty".to_owned());
     }
     if !errors.is_empty() {
         return Validated::Invalid(errors.join("; "));

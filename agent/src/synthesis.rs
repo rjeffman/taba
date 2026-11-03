@@ -39,6 +39,9 @@ pub struct RawSynthesisFinding {
     pub problem: String,
     pub impact: String,
     pub evidence: String,
+    /// How to fix. Optional on the wire (same rationale as the
+    /// specialist schema).
+    #[serde(default)]
     pub recommendation: String,
 }
 
@@ -247,7 +250,8 @@ fn finalize_synthesis(
             problem: raw_finding.problem.trim().to_owned(),
             impact: raw_finding.impact.trim().to_owned(),
             evidence: evidence.clone(),
-            recommendation: raw_finding.recommendation.trim().to_owned(),
+            recommendation: (!raw_finding.recommendation.trim().is_empty())
+                .then(|| raw_finding.recommendation.trim().to_owned()),
             sources,
             patch: None,
         };
@@ -469,7 +473,7 @@ mod tests {
             problem: "p".to_owned(),
             impact: "i".to_owned(),
             evidence: evidence.to_owned(),
-            recommendation: "r".to_owned(),
+            recommendation: Some("r".to_owned()),
             sources: vec![source.to_owned()],
             patch: None,
         }

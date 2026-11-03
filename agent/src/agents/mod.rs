@@ -254,7 +254,8 @@ pub fn run_specialist(
                             problem: raw.problem.trim().to_owned(),
                             impact: raw.impact.trim().to_owned(),
                             evidence: raw.evidence.trim().to_owned(),
-                            recommendation: raw.recommendation.trim().to_owned(),
+                            recommendation: (!raw.recommendation.trim().is_empty())
+                                .then(|| raw.recommendation.trim().to_owned()),
                             sources: vec![raw_agent.clone()],
                             patch: None,
                         });

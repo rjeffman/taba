@@ -129,7 +129,10 @@ pub struct Finding {
     pub problem: String,
     pub impact: String,
     pub evidence: String,
-    pub recommendation: String,
+    /// How to fix the issue; absent when the provider did not supply
+    /// one (e.g. guided decoding with a fixed schema).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recommendation: Option<String>,
     /// Sub-agents that reported this finding (after merging).
     pub sources: Vec<String>,
     /// Unified-diff snippet of the hunk(s) this finding refers to,
@@ -378,7 +381,9 @@ impl Report {
                 if let Some(reproducer) = &finding.reproducer {
                     out.push_str(&format!("- Reproducer:\n\n```\n{reproducer}\n```\n"));
                 }
-                out.push_str(&format!("- Recommendation: {}\n", finding.recommendation));
+                if let Some(recommendation) = &finding.recommendation {
+                    out.push_str(&format!("- Recommendation: {recommendation}\n"));
+                }
                 if let Some(patch) = &finding.patch {
                     out.push_str(&format!("- Patch:\n\n```diff\n{patch}```\n"));
                 }
@@ -500,7 +505,7 @@ mod tests {
                 problem: "p".into(),
                 impact: "i".into(),
                 evidence: "return 1;".into(),
-                recommendation: "r".into(),
+                recommendation: Some("r".to_owned()),
                 sources: vec!["correctness".into(), "security".into()],
                 patch: Some("@@ -10,3 +10,3 @@\n context\n-return 1;\n+return 0;\n".into()),
             }],
@@ -558,7 +563,7 @@ mod tests {
                 problem: "p".into(),
                 impact: "i".into(),
                 evidence: "e".into(),
-                recommendation: "r".into(),
+                recommendation: Some("r".to_owned()),
                 sources: vec!["correctness".into()],
                 patch: None,
             }],

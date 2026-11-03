@@ -21,7 +21,7 @@
       "type": "object",
       "required": [
         "title", "severity", "confidence", "file", "line", "category",
-        "problem", "impact", "evidence", "recommendation", "sources"
+        "problem", "impact", "evidence", "sources"
       ],
       "properties": {
         "title": { "type": "string" },

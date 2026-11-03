@@ -14,6 +14,8 @@ Rules:
   conclusion: the reasoning chain from the evidence to the defect,
   naming the assumptions or data flow involved. Always include it when
   you can; omit it only if your output format forbids extra fields.
+- `recommendation` is the concrete fix. Always include it when you can;
+  omit it only if your output format forbids the field.
 - `reproducer`: when a reproducer can be constructed, give it — a
   concrete input, command, or code path that demonstrates the issue.
   Use `null` or omit it when none is possible.

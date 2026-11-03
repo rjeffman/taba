@@ -306,6 +306,38 @@ fn clean_patch_reports_no_findings() {
 }
 
 #[test]
+fn missing_recommendation_is_accepted_without_repair() {
+    // Guided decoding with a fixed schema cannot emit the
+    // recommendation field; its absence must not fail the review or
+    // even trigger a repair round (the rationale/reproducer
+    // precedent, commit 499e42f).
+    let body = r#"{"agent":"correctness","findings":[{"title":"Subtraction replaces addition","severity":"high","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","rationale":"The changed operator contradicts the function's addition contract.","problem":"The changed line computes a difference where a sum is required.","impact":"All callers computing sums return wrong results.","evidence":"return left - right;"}]}"#;
+    let (clients, logs) = clients_for(
+        &[("correctness", vec![ok(body)])],
+        vec![ok(&synth_body(
+            r#"[{"title":"Subtraction replaces addition","severity":"high","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","rationale":"The changed operator contradicts the function's addition contract.","problem":"The changed line computes a difference where a sum is required.","impact":"All callers computing sums return wrong results.","evidence":"return left - right;"}]"#,
+            "The patch changes addition to subtraction; one confirmed defect.",
+        ))],
+    );
+    let outcome = run_review_with_clients(&request(), clients, None).expect("review runs");
+
+    // One finding accepted, no repair round, no recommendation.
+    assert!(outcome.report.has_confirmed_findings());
+    let stats = outcome
+        .manifest
+        .agents
+        .iter()
+        .find(|s| s.id == "correctness")
+        .unwrap();
+    assert!(!stats.repaired);
+    assert_eq!(logs.get("correctness").unwrap().request_count(), 1);
+    let finding = &outcome.report.findings[0];
+    assert_eq!(finding.recommendation, None);
+    // The Markdown report omits the section instead of rendering empty.
+    assert!(!outcome.report.render_markdown().contains("Recommendation:"));
+}
+
+#[test]
 fn invalid_reply_triggers_repair_round_trip() {
     let (clients, logs) = clients_for(
         &[(

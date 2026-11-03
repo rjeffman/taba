@@ -744,7 +744,9 @@ impl ReviewState {
                 if let Some(reproducer) = &finding.reproducer {
                     out.push_str(&format!("\nReproducer\n{reproducer}\n"));
                 }
-                out.push_str(&format!("\nRecommendation\n{}\n", finding.recommendation));
+                if let Some(recommendation) = &finding.recommendation {
+                    out.push_str(&format!("\nRecommendation\n{recommendation}\n"));
+                }
                 out.push_str(&format!("\nSources: {}\n", finding.sources.join(", ")));
                 if let Some(patch) = &finding.patch {
                     out.push_str("\nPatch\n");
@@ -1854,7 +1856,7 @@ mod tests {
             problem: "p".to_owned(),
             impact: "i".to_owned(),
             evidence: "committed version".to_owned(),
-            recommendation: "r".to_owned(),
+            recommendation: Some("r".to_owned()),
             sources: vec!["correctness".to_owned()],
             patch: Some(patch),
         }];
@@ -1995,7 +1997,7 @@ mod tests {
             problem: "p".to_owned(),
             impact: "i".to_owned(),
             evidence: "committed version".to_owned(),
-            recommendation: "r".to_owned(),
+            recommendation: Some("r".to_owned()),
             sources: vec!["correctness".to_owned()],
             patch: None,
         }];
@@ -2030,7 +2032,7 @@ mod tests {
             problem: "p".to_owned(),
             impact: "i".to_owned(),
             evidence: "committed version".to_owned(),
-            recommendation: "r".to_owned(),
+            recommendation: Some("r".to_owned()),
             sources: vec!["correctness".to_owned()],
             patch: None,
         }];
