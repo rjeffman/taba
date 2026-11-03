@@ -210,12 +210,7 @@ pub fn run(args: &Args) -> i32 {
 }
 
 fn run_inner(args: &Args) -> Result<i32, CliError> {
-    let profile = args.profile.clone().or_else(|| {
-        std::env::var("REVIEWER_PROFILE")
-            .ok()
-            .filter(|value| !value.is_empty())
-    });
-    let mut config = reviewer::Config::load(args.config.as_deref(), profile.as_deref())
+    let mut config = reviewer::Config::load(args.config.as_deref(), args.profile.as_deref())
         .map_err(|e| CliError::InvalidInput(format!("Invalid configuration: {e}")))?;
     if let Some(url) = &args.base_url {
         config.base_url = Some(url.clone());

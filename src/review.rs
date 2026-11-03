@@ -907,7 +907,7 @@ impl App {
         }
         let file_count = files.len();
         let hunks = files.iter().map(|file| file.hunks.len()).sum();
-        let config = ReviewerConfig::load(None, None).map_err(|err| {
+        let config = ReviewerConfig::load(None, self.profile.selection()).map_err(|err| {
             let mut chain = err.to_string();
             let mut source = err.source();
             while let Some(cause) = source {
@@ -1535,7 +1535,7 @@ mod tests {
     #[test]
     fn progress_modal_shows_agent_stats_without_scrolling() {
         let (_temp, repo) = test_repo();
-        let mut app = App::new(&repo, None).unwrap();
+        let mut app = App::new(&repo, None, None).unwrap();
         let (sender, receiver) = std::sync::mpsc::channel();
         app.review.begin(
             "WORKING TREE".to_owned(),
@@ -1740,7 +1740,7 @@ mod tests {
     #[test]
     fn review_scope_and_status_flow() {
         let (_temp, repo) = test_repo();
-        let mut app = App::new(&repo, None).unwrap();
+        let mut app = App::new(&repo, None, None).unwrap();
         app.move_selection(1, &repo).unwrap(); // STAGED has the change
 
         // Run from the temporary repository so `reviewer.toml` discovery
@@ -1780,7 +1780,7 @@ mod tests {
     #[test]
     fn failure_diagnostics_redact_endpoint_secrets_and_can_be_saved() {
         let (_temp, repo) = test_repo();
-        let mut app = App::new(&repo, None).unwrap();
+        let mut app = App::new(&repo, None, None).unwrap();
         let mut config = ReviewerConfig::default();
         config.base_url = Some("https://user:secret@example.test/v1".to_owned());
         config.api_key_env = Some("ENMAAS_TOKEN".to_owned());
@@ -1822,7 +1822,7 @@ mod tests {
     #[test]
     fn findings_modal_and_markers_render() {
         let (_temp, repo) = test_repo();
-        let mut app = App::new(&repo, None).unwrap();
+        let mut app = App::new(&repo, None, None).unwrap();
         app.move_selection(1, &repo).unwrap(); // STAGED: rows exist for markers
 
         // Inject a finished review with one finding on the current file.
@@ -1980,7 +1980,7 @@ mod tests {
     #[test]
     fn jump_to_finding_selects_file_and_line() {
         let (_temp, repo) = test_repo();
-        let mut app = App::new(&repo, None).unwrap();
+        let mut app = App::new(&repo, None, None).unwrap();
         app.move_selection(1, &repo).unwrap(); // STAGED: files and rows exist
         app.review.status = ReviewStatus::Finished;
         app.review.findings = vec![Finding {
@@ -2015,7 +2015,7 @@ mod tests {
     #[test]
     fn questions_are_selectable_and_jump_from_their_detail() {
         let (_temp, repo) = test_repo();
-        let mut app = App::new(&repo, None).unwrap();
+        let mut app = App::new(&repo, None, None).unwrap();
         app.move_selection(1, &repo).unwrap(); // STAGED: files and rows exist
         app.review.status = ReviewStatus::Finished;
         app.review.findings = vec![Finding {
@@ -2082,7 +2082,7 @@ mod tests {
 
         // Drive the same flow through real key handling.
         let (_temp, repo) = test_repo();
-        let mut app = App::new(&repo, None).unwrap();
+        let mut app = App::new(&repo, None, None).unwrap();
         app.move_selection(1, &repo).unwrap(); // STAGED: files and rows exist
         app.review.status = ReviewStatus::Finished;
         app.review.findings = Vec::new();
@@ -2122,7 +2122,7 @@ mod tests {
     #[test]
     fn save_report_writes_next_to_repository() {
         let (temp, repo) = test_repo();
-        let mut app = App::new(&repo, None).unwrap();
+        let mut app = App::new(&repo, None, None).unwrap();
         app.review.status = ReviewStatus::Finished;
         app.review.report_markdown = "# Code Review\n".to_owned();
         app.save_review_report(&repo).unwrap();

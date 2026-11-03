@@ -86,6 +86,24 @@ pub struct ProviderConfig {
     pub api_key_keyring_account: Option<String>,
 }
 
+impl ProviderConfig {
+    /// Overlay `self` on top of `base`: every field of `self` that is
+    /// set replaces the base value; unset fields inherit from `base`.
+    fn merged_over(self, base: &Self) -> Self {
+        Self {
+            base_url: self.base_url.or_else(|| base.base_url.clone()),
+            default_model: self.default_model.or_else(|| base.default_model.clone()),
+            reasoning_effort: self.reasoning_effort.or_else(|| base.reasoning_effort.clone()),
+            json_mode: self.json_mode.or(base.json_mode),
+            api_key_env: self.api_key_env.or_else(|| base.api_key_env.clone()),
+            api_key_keyring: self.api_key_keyring.or_else(|| base.api_key_keyring.clone()),
+            api_key_keyring_account: self
+                .api_key_keyring_account
+                .or_else(|| base.api_key_keyring_account.clone()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct RoleConfig {
@@ -98,6 +116,45 @@ pub struct RolesConfig {
     pub specialist: Option<RoleConfig>,
     pub synthesizer: Option<RoleConfig>,
     pub planner: Option<RoleConfig>,
+}
+
+impl RoleConfig {
+    fn merged_over(self, base: &Self) -> Self {
+        Self {
+            model: self.model.or_else(|| base.model.clone()),
+        }
+    }
+}
+
+impl RolesConfig {
+    /// Overlay `self` on top of `base` role by role: a role present in
+    /// only one side passes through unchanged; a role present in both
+    /// merges field by field.
+    fn merged_over(self, base: &Self) -> Self {
+        Self {
+            specialist: self
+                .specialist
+                .map(|r| match &base.specialist {
+                    Some(base) => r.merged_over(base),
+                    None => r,
+                })
+                .or_else(|| base.specialist.clone()),
+            synthesizer: self
+                .synthesizer
+                .map(|r| match &base.synthesizer {
+                    Some(base) => r.merged_over(base),
+                    None => r,
+                })
+                .or_else(|| base.synthesizer.clone()),
+            planner: self
+                .planner
+                .map(|r| match &base.planner {
+                    Some(base) => r.merged_over(base),
+                    None => r,
+                })
+                .or_else(|| base.planner.clone()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -152,7 +209,8 @@ pub struct AgentConfig {
 }
 
 /// A named provider/roles profile selected with `--profile NAME`.
-/// Profile fields replace their base counterparts.
+/// Profile fields merge over their base counterparts (set fields win,
+/// unset fields inherit).
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileConfig {
@@ -160,9 +218,35 @@ pub struct ProfileConfig {
     pub roles: Option<RolesConfig>,
 }
 
+/// Profile selection for [`Config::load`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileSelection<'a> {
+    /// No explicit selection: the `REVIEWER_PROFILE` environment
+    /// variable and the file's `profile` key decide.
+    Default,
+    /// The base configuration: ignore `REVIEWER_PROFILE` and the
+    /// file's `profile` key.
+    Base,
+    /// The named `[profiles.<name>]` entry.
+    Named(&'a str),
+}
+
+impl<'a> From<Option<&'a str>> for ProfileSelection<'a> {
+    fn from(profile: Option<&'a str>) -> Self {
+        match profile {
+            Some(name) => Self::Named(name),
+            None => Self::Default,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigFile {
+    /// Profile applied by default for every run; `--profile NAME` and
+    /// the `REVIEWER_PROFILE` environment variable override it. Must
+    /// name a `[profiles.<name>]` entry.
+    pub profile: Option<String>,
     pub provider: Option<ProviderConfig>,
     pub roles: Option<RolesConfig>,
     pub limits: Option<LimitsConfig>,
@@ -200,6 +284,13 @@ pub struct Config {
     pub specialist_model: Option<String>,
     pub synthesizer_model: Option<String>,
     pub planner_model: Option<String>,
+    /// Profile in use for this run: the name selected via `--profile`,
+    /// `REVIEWER_PROFILE`, or the config file's `profile` key; `None`
+    /// when the base configuration is used.
+    pub active_profile: Option<String>,
+    /// Profile names available in the loaded configuration file, in
+    /// sorted order. Empty when no configuration file exists.
+    pub available_profiles: Vec<String>,
     /// Default thinking depth for every role; per-agent
     /// `[agents.<id>] reasoning_effort` overrides it for that angle.
     pub reasoning_effort: Option<String>,
@@ -227,6 +318,8 @@ impl Default for Config {
             limits: LimitsConfig::default(),
             agents: std::collections::BTreeMap::new(),
             pricing: Pricing::new(),
+            active_profile: None,
+            available_profiles: Vec::new(),
             source: None,
         }
     }
@@ -235,9 +328,15 @@ impl Default for Config {
 impl Config {
     /// Load configuration from an explicit path, or discover it:
     /// `./reviewer.toml`, then `~/.config/reviewer/reviewer.toml`.
-    /// A missing file yields defaults; a malformed file is an error.
-    /// When `profile` is given, its provider/roles replace the base ones.
-    pub fn load(explicit: Option<&Path>, profile: Option<&str>) -> anyhow::Result<Self> {
+    /// When `profile` is given (or the file's `profile` key, or the
+    /// `REVIEWER_PROFILE` environment variable, in that precedence),
+    /// the named profile's provider/roles merge field-by-field over
+    /// the base ones (profile values win; unset fields inherit).
+    pub fn load<'a>(
+        explicit: Option<&Path>,
+        profile: impl Into<ProfileSelection<'a>>,
+    ) -> anyhow::Result<Self> {
+        let profile = profile.into();
         let (path, file): (Option<PathBuf>, Option<ConfigFile>) = match explicit {
             Some(path) => {
                 if !path.is_file() {
@@ -256,19 +355,44 @@ impl Config {
         };
 
         let mut file = file.unwrap_or_default();
-        if let Some(name) = profile {
-            let selected = file.profiles.remove(name).ok_or_else(|| {
-                anyhow::anyhow!("profile '{name}' is not defined in the configuration")
+        let available: Vec<String> = file.profiles.keys().cloned().collect();
+        // Precedence: --profile flag > REVIEWER_PROFILE > the file's
+        // own `profile` key. Unknown names fail loudly with the list
+        // of defined profiles.
+        let requested = match profile {
+            ProfileSelection::Named(name) => Some(name.to_owned()),
+            ProfileSelection::Base => None,
+            ProfileSelection::Default => std::env::var("REVIEWER_PROFILE")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .or_else(|| file.profile.clone()),
+        };
+        let mut active_profile = None;
+        if let Some(name) = requested {
+            let selected = file.profiles.remove(&name).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "profile '{name}' is not defined in the configuration{}",
+                    if available.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (available: {})", available.join(", "))
+                    }
+                )
             })?;
             if let Some(provider) = selected.provider {
-                file.provider = Some(provider);
+                let base = file.provider.clone().unwrap_or_default();
+                file.provider = Some(provider.merged_over(&base));
             }
             if let Some(roles) = selected.roles {
-                file.roles = Some(roles);
+                let base = file.roles.clone().unwrap_or_default();
+                file.roles = Some(roles.merged_over(&base));
             }
+            active_profile = Some(name);
         }
 
         let mut config = Self::from_file(file);
+        config.active_profile = active_profile;
+        config.available_profiles = available;
         config.source = path;
         config.apply_env();
         Ok(config)
@@ -295,6 +419,8 @@ impl Config {
                 .or(default_model.clone()),
             planner_model: roles.planner.and_then(|r| r.model).or(default_model),
             reasoning_effort: provider.reasoning_effort,
+            active_profile: None,
+            available_profiles: Vec::new(),
             limits: file.limits.unwrap_or_default(),
             agents: file.agents,
             pricing: file.pricing,
@@ -523,13 +649,17 @@ max_findings = 5
     }
 
     #[test]
-    fn profiles_replace_provider_and_roles() {
+    fn profiles_merge_over_base_configuration() {
         let text = r#"
 [provider]
 base_url = "https://api.openai.com/v1"
+default_model = "base-model"
+json_mode = true
+api_key_env = "BASE_KEY"
 
 [roles]
 specialist = { model = "base-model" }
+synthesizer = { model = "base-synth" }
 
 [profiles.local]
 provider = { base_url = "http://localhost:18082/v1" }
@@ -544,10 +674,108 @@ roles = { specialist = { model = "local-model" } }
         assert_eq!(base.specialist_model.as_deref(), Some("base-model"));
 
         let local = Config::load(Some(&path), Some("local")).unwrap();
+        // Set profile fields win.
         assert_eq!(local.base_url.as_deref(), Some("http://localhost:18082/v1"));
         assert_eq!(local.specialist_model.as_deref(), Some("local-model"));
+        // Unset profile fields inherit the base values instead of
+        // falling back to library defaults.
+        assert_eq!(local.default_model.as_deref(), Some("base-model"));
+        assert_eq!(local.json_mode, true);
+        assert_eq!(local.api_key_env.as_deref(), Some("BASE_KEY"));
+        assert_eq!(local.synthesizer_model.as_deref(), Some("base-synth"));
+        assert_eq!(local.active_profile.as_deref(), Some("local"));
 
         let err = Config::load(Some(&path), Some("missing")).unwrap_err();
         assert!(err.to_string().contains("profile 'missing' is not defined"));
+        assert!(err.to_string().contains("available: local"));
+    }
+
+    #[test]
+    fn profile_unset_provider_fields_fall_through_to_defaults() {
+        // A profile that only overrides the model keeps the base
+        // endpoint; with no base endpoint either, the library default
+        // (`json_mode = true`, no base URL) applies.
+        let text = r#"
+[provider]
+base_url = "https://api.openai.com/v1"
+
+[profiles.model-only]
+provider = { default_model = "fast-model" }
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reviewer.toml");
+        std::fs::write(&path, text).unwrap();
+
+        let config = Config::load(Some(&path), Some("model-only")).unwrap();
+        assert_eq!(config.base_url.as_deref(), Some("https://api.openai.com/v1"));
+        assert_eq!(config.default_model.as_deref(), Some("fast-model"));
+    }
+
+    #[test]
+    fn config_file_profile_key_selects_default_profile() {
+        let text = r#"
+profile = "fast"
+
+[provider]
+base_url = "https://api.openai.com/v1"
+
+[profiles.fast]
+provider = { base_url = "http://localhost:18083/v1" }
+
+[profiles.slow]
+provider = { base_url = "http://localhost:18084/v1" }
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reviewer.toml");
+        std::fs::write(&path, text).unwrap();
+
+        // The file's own `profile` key selects the default.
+        let config = Config::load(Some(&path), None).unwrap();
+        assert_eq!(config.active_profile.as_deref(), Some("fast"));
+        assert_eq!(config.base_url.as_deref(), Some("http://localhost:18083/v1"));
+        assert_eq!(
+            config.available_profiles,
+            vec!["fast".to_owned(), "slow".to_owned()]
+        );
+
+        // An explicit profile wins over the file's default.
+        let config = Config::load(Some(&path), Some("slow")).unwrap();
+        assert_eq!(config.active_profile.as_deref(), Some("slow"));
+        assert_eq!(config.base_url.as_deref(), Some("http://localhost:18084/v1"));
+
+        // A file default naming no profile entry is an error.
+        let text = "profile = \"missing\"\n";
+        std::fs::write(&path, text).unwrap();
+        let err = Config::load(Some(&path), None).unwrap_err();
+        assert!(err.to_string().contains("profile 'missing' is not defined"));
+    }
+
+
+    #[test]
+    fn base_selection_overrides_file_default_profile() {
+        let text = r#"
+profile = "fast"
+
+[provider]
+base_url = "https://api.openai.com/v1"
+
+[profiles.fast]
+provider = { base_url = "http://localhost:18083/v1" }
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reviewer.toml");
+        std::fs::write(&path, text).unwrap();
+
+        // Explicit base selection ignores the file's `profile` key.
+        let config = Config::load(Some(&path), ProfileSelection::Base).unwrap();
+        assert_eq!(config.active_profile, None);
+        assert_eq!(
+            config.base_url.as_deref(),
+            Some("https://api.openai.com/v1")
+        );
+
+        // Default selection honors it.
+        let config = Config::load(Some(&path), ProfileSelection::Default).unwrap();
+        assert_eq!(config.active_profile.as_deref(), Some("fast"));
     }
 }

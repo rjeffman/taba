@@ -121,6 +121,78 @@ struct PullRequestSelector {
     selected: usize,
 }
 
+/// Modal menu listing the configuration file's profiles plus the base
+/// configuration; selecting one reloads `reviewer.toml` with it.
+struct ProfileSelector {
+    /// `(name, None)` entries for `[profiles.<name>]`, plus one
+    /// `(None-label, Some(label))` base-configuration entry.
+    entries: Vec<(String, Option<String>)>,
+    selected: usize,
+}
+
+/// TUI-side profile choice: the base configuration (explicitly, so a
+/// file-level `profile` key does not reapply), a named profile, or
+/// whatever the configuration decides on its own.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum ProfileChoice {
+    #[default]
+    Auto,
+    Base,
+    Named(String),
+}
+
+impl ProfileChoice {
+    fn selection(&self) -> reviewer::ProfileSelection<'_> {
+        match self {
+            ProfileChoice::Auto => reviewer::ProfileSelection::Default,
+            ProfileChoice::Base => reviewer::ProfileSelection::Base,
+            ProfileChoice::Named(name) => reviewer::ProfileSelection::Named(name),
+        }
+    }
+
+    /// The named profile to show as current, if any.
+    fn name(&self) -> Option<&str> {
+        match self {
+            ProfileChoice::Auto | ProfileChoice::Base => None,
+            ProfileChoice::Named(name) => Some(name),
+        }
+    }
+}
+
+/// Result of the initial `reviewer.toml` load in [`App::new`].
+struct InitialConfig {
+    /// TUI profile choice derived from the command line.
+    choice: ProfileChoice,
+    /// Profile names defined in the configuration file.
+    available: Vec<String>,
+}
+
+impl InitialConfig {
+    fn load(cli_profile: Option<String>) -> Self {
+        let choice = match cli_profile {
+            Some(name) => ProfileChoice::Named(name.clone()),
+            None => ProfileChoice::Auto,
+        };
+        match reviewer::Config::load(None, choice.selection()) {
+            Ok(config) => Self {
+                choice,
+                available: config.available_profiles,
+            },
+            Err(_) => {
+                // A broken configuration must not stop the TUI: the
+                // browser keeps working and the review reports the
+                // error. Profiles cannot be selected without a file.
+                Self {
+                    choice,
+                    available: Vec::new(),
+                }
+            }
+        }
+    }
+}
+
+
+
 struct HighlightResult {
     generation: u64,
     original_tokens: Vec<Vec<CodeToken>>,
@@ -309,6 +381,14 @@ struct App {
     diff_vertical: u16,
     diff_horizontal: u16,
     review: review::ReviewState,
+    /// Reviewer configuration profile choice (`-p/--profile`, or the
+    /// TUI profile selector).
+    profile: ProfileChoice,
+    /// Profile names available in `reviewer.toml` (empty when the file
+    /// is missing or unreadable); drives the profile selector modal.
+    available_profiles: Vec<String>,
+    /// Open profile-selector modal (`P`).
+    profile_selector: Option<ProfileSelector>,
     /// Screen rect of the PR header (URL line is clickable).
     pr_header_rect: Option<Rect>,
     /// Whether mouse capture is enabled; when off, the terminal's native
@@ -332,7 +412,8 @@ const MIN_PANE_HEIGHT: u16 = 7;
 const MIN_TERMINAL_HEIGHT: u16 = MIN_PANE_HEIGHT * 3 + 1;
 
 impl App {
-    fn new(repo: &Repository, pr: Option<PrData>) -> Result<Self> {
+    fn new(repo: &Repository, pr: Option<PrData>, profile: Option<String>) -> Result<Self> {
+        let initial = InitialConfig::load(profile);
         let (unstaged, staged) = load_worktree_changes(repo)?;
         let files = unstaged.clone();
         let mut entries = Vec::new();
@@ -431,6 +512,9 @@ impl App {
             code_viewport_height: 5,
             diff_vertical: 0,
             diff_horizontal: 0,
+            profile: initial.choice,
+            available_profiles: initial.available,
+            profile_selector: None,
             review: review::ReviewState::default(),
             pr_header_rect: None,
             mouse_capture: true,
@@ -447,6 +531,53 @@ impl App {
             items,
             selected: 0,
         });
+    }
+
+    /// Open the profile selector modal. Entries are the base
+    /// configuration followed by every profile defined in
+    /// `reviewer.toml`; the current selection is preselected.
+    fn open_profile_selector(&mut self) {
+        if self.review.is_running() || self.selector.is_some() {
+            return;
+        }
+        let mut entries: Vec<(String, Option<String>)> =
+            vec![("(base configuration)".to_owned(), None)];
+        entries.extend(
+            self.available_profiles
+                .iter()
+                .map(|name| (name.clone(), Some(name.clone()))),
+        );
+        let selected = match self.profile.name() {
+            Some(name) => entries
+                .iter()
+                .position(|(_, profile)| profile.as_deref() == Some(name))
+                .unwrap_or(0),
+            None => 0,
+        };
+        self.profile_selector = Some(ProfileSelector { entries, selected });
+    }
+
+    fn move_profile_selection(&mut self, offset: isize) {
+        if let Some(selector) = &mut self.profile_selector {
+            selector.selected = (selector.selected as isize + offset)
+                .clamp(0, selector.entries.len().saturating_sub(1) as isize)
+                as usize;
+        }
+    }
+
+    /// Apply the selected profile: the next review loads `reviewer.toml`
+    /// with it. With no entry selected (empty list) the modal simply
+    /// closes.
+    fn confirm_profile_selection(&mut self) {
+        let selector = self.profile_selector.take();
+        if let Some(selector) = selector
+            && let Some((_, profile)) = selector.entries.get(selector.selected)
+        {
+            self.profile = match profile {
+                Some(name) => ProfileChoice::Named(name.clone()),
+                None => ProfileChoice::Base,
+            };
+        }
     }
 
     fn move_selector(&mut self, offset: isize) {
@@ -913,6 +1044,20 @@ impl App {
     }
 
     fn handle_key(&mut self, code: KeyCode, repo: &Repository) -> Result<bool> {
+        if self.profile_selector.is_some() {
+            match code {
+                KeyCode::Esc => self.profile_selector = None,
+                KeyCode::Up => self.move_profile_selection(-1),
+                KeyCode::Down => self.move_profile_selection(1),
+                KeyCode::PageUp => self.move_profile_selection(-10),
+                KeyCode::PageDown => self.move_profile_selection(10),
+                KeyCode::Home => self.move_profile_selection(isize::MIN),
+                KeyCode::End => self.move_profile_selection(isize::MAX),
+                KeyCode::Enter => self.confirm_profile_selection(),
+                _ => {}
+            }
+            return Ok(false);
+        }
         if self.selector.is_some() {
             match code {
                 KeyCode::Esc => self.selector = None,
@@ -1038,6 +1183,7 @@ impl App {
         }
 
         match code {
+            KeyCode::Char('P') => self.open_profile_selector(),
             KeyCode::Char('r') if self.has_review_failure_diagnostics() => {
                 self.open_review_failure_modal();
             }
@@ -2431,7 +2577,9 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &mut App) {
     draw_patch(frame, app, areas.patch);
     draw_code_pane(frame, app, areas.original, true);
     draw_code_pane(frame, app, areas.modified, false);
-    if let Some(selector) = &app.selector {
+    if let Some(selector) = &app.profile_selector {
+        draw_profile_selector(frame, selector, app.profile.name(), areas.content);
+    } else if let Some(selector) = &app.selector {
         draw_selector(frame, selector, areas.content);
     } else if let Some(modal) = &app.modal {
         draw_modal(frame, modal, areas.content);
@@ -2503,7 +2651,9 @@ fn draw_pr_header(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
 }
 
 fn draw_status_line(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
-    let navigation: std::borrow::Cow<'static, str> = if app.selector.is_some() {
+    let navigation: std::borrow::Cow<'static, str> = if app.profile_selector.is_some() {
+        "↑/↓ select profile · Enter apply · Esc cancel".into()
+    } else if app.selector.is_some() {
         "↑/↓ select PR · Enter review · Esc cancel".into()
     } else if !app.mouse_capture {
         "terminal selection mode · drag to select, copy as usual · m re-enable mouse · Ctrl+C quit"
@@ -2771,6 +2921,50 @@ fn draw_selector(frame: &mut ratatui::Frame<'_>, selector: &PullRequestSelector,
     frame.render_stateful_widget(list, inner, &mut state);
 }
 
+fn draw_profile_selector(
+    frame: &mut ratatui::Frame<'_>,
+    selector: &ProfileSelector,
+    current: Option<&str>,
+    area: Rect,
+) {
+    let popup = modal_rect(area);
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" Configuration profile ");
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    let items = selector
+        .entries
+        .iter()
+        .map(|(label, profile)| {
+            let is_current = match (current, profile.as_deref()) {
+                (Some(current), Some(profile)) => current == profile,
+                (None, None) => true,
+                _ => false,
+            };
+            let marker = if is_current { " ● " } else { "   " };
+            Line::from(Span::styled(
+                format!("{marker}{label}"),
+                Style::default().fg(if is_current {
+                    Color::Cyan
+                } else {
+                    Color::White
+                }),
+            ))
+        })
+        .collect::<Vec<_>>();
+    let list = List::new(items).highlight_symbol("› ").highlight_style(
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    );
+    let mut state = ListState::default().with_selected(Some(selector.selected));
+    frame.render_stateful_widget(list, inner, &mut state);
+}
+
 fn draw_modal(frame: &mut ratatui::Frame<'_>, modal: &Modal, area: Rect) {
     let popup = modal_rect(area);
     frame.render_widget(Clear, popup);
@@ -2939,6 +3133,7 @@ fn run(
     repo: &Repository,
     pr_spec: Option<(RepoSpec, Option<u64>, Option<String>)>,
     auto_review: bool,
+    profile: Option<String>,
 ) -> Result<()> {
     let (_, height) = crossterm::terminal::size().context("could not determine terminal size")?;
     if height < MIN_TERMINAL_HEIGHT {
@@ -2947,7 +3142,7 @@ fn run(
         );
     }
 
-    let mut app = App::new(repo, None)?;
+    let mut app = App::new(repo, None, profile)?;
     match pr_spec {
         Some((repo_spec, Some(number), None)) => {
             let spec = parse_pr_spec(&repo_spec, &number.to_string())?;
@@ -2999,6 +3194,15 @@ fn run(
                         app.toggle_review(repo);
                         continue;
                     }
+                    // `P` opens the profile selector from anywhere,
+                    // including while other modals are open.
+                    if key.code == KeyCode::Char('P')
+                        && app.selector.is_none()
+                        && app.profile_selector.is_none()
+                    {
+                        app.open_profile_selector();
+                        continue;
+                    }
                     // `m` toggles mouse capture: with capture off, the
                     // terminal's native text selection (drag to select,
                     // copy) works over the whole screen.
@@ -3046,6 +3250,7 @@ fn main() -> Result<()> {
     let mut repo_spec = None;
     let mut pr_number = None;
     let mut label = None;
+    let mut profile = None;
     let mut auto_review = false;
     while let Some(argument) = args.next() {
         let value = argument.to_string_lossy().into_owned();
@@ -3103,6 +3308,22 @@ fn main() -> Result<()> {
                 bail!("--label may only be specified once");
             }
             label = Some(value.to_owned());
+        } else if value == "--profile" || value == "-p" {
+            if profile.is_some() {
+                bail!("--profile may only be specified once");
+            }
+            profile = Some(
+                args.next()
+                    .context("--profile requires a profile name")?
+                    .to_str()
+                    .context("--profile argument must be valid UTF-8")?
+                    .to_owned(),
+            );
+        } else if let Some(name) = value.strip_prefix("--profile=") {
+            if profile.is_some() {
+                bail!("--profile may only be specified once");
+            }
+            profile = Some(name.to_owned());
         } else if value == "--review" {
             auto_review = true;
         } else if value == "--" {
@@ -3149,6 +3370,7 @@ fn main() -> Result<()> {
         &repo,
         repo_spec.map(|repo| (repo, pr_number, label)),
         auto_review,
+        profile,
     )
 }
 
@@ -3165,6 +3387,7 @@ Options:
   --pr NUM             Review a specific pull request number
   --label LABEL        Select an open pull request by label (case-insensitive)
   --review             Start an AI code review once PR data is loaded (with --pr)
+  --profile NAME       Select a reviewer.toml profile (short: -p); P opens the selector in the TUI
   -h, --help           Print this help screen
   --                   End options before the repository path
 "#
@@ -3193,6 +3416,7 @@ mod tests {
 
     use super::{
         App, Color, CommentSide, EntryKind, MIN_TERMINAL_HEIGHT, Pane, PrCommentAnchor, PrCommit,
+        ProfileChoice,
         PrData, PrFile, PrReviewComment, Rect, align_file_lines, build_patch_summary,
         label_foreground, mark_pr_comments, modal_close_rect, parse_github_color, parse_pr_spec,
         parse_repo_spec, pr_file_change, pr_file_has_comment, pr_header_height,
@@ -3337,7 +3561,7 @@ mod tests {
     fn pr_mode_reserves_a_bordered_header_pane_above_the_panes() {
         let temp = TempDirectory::new();
         let repo = Repository::init(&temp.0).unwrap();
-        let app = App::new(&repo, None).unwrap();
+        let app = App::new(&repo, None, None).unwrap();
         assert_eq!(pr_header_height(&app), 0);
         drop(app);
 
@@ -3406,7 +3630,7 @@ mod tests {
         index.write().unwrap();
         fs::write(temp.0.join("untracked.txt"), "untracked\n").unwrap();
 
-        let mut app = App::new(&repo, None).unwrap();
+        let mut app = App::new(&repo, None, None).unwrap();
         assert_eq!(app.entries[0].label, "UNSTAGED");
         assert_eq!(app.entries[1].label, "STAGED");
         assert_eq!(app.entries.len(), 4);
@@ -3611,6 +3835,7 @@ mod tests {
                 )]),
                 client: reqwest::blocking::Client::new(),
             }),
+            None,
         )
         .unwrap();
         assert_eq!(pr_app.entries.len(), 1);
@@ -3636,5 +3861,78 @@ mod tests {
         assert_eq!(pr_app.files.len(), 1);
         assert_eq!(pr_app.files[0].path, "pr-file.rs");
         assert!(pr_file_has_comment(&pr_app, &pr_app.files[0]));
+    }
+
+    #[test]
+    fn profile_selector_lists_selects_and_applies_profiles() {
+        let temp = TempDirectory::new();
+        let repo = Repository::init(&temp.0).unwrap();
+
+        // No profiles in an empty repository configuration: the
+        // selector still opens with the base configuration entry.
+        // Run from the temp directory so reviewer.toml discovery
+        // cannot pick up a configuration from the working tree.
+        let original_dir = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&temp.0).unwrap();
+        let mut app = App::new(&repo, None, None).unwrap();
+        std::env::set_current_dir(original_dir).unwrap();
+        assert_eq!(app.profile, ProfileChoice::Auto);
+        assert!(app.available_profiles.is_empty());
+        app.handle_key(KeyCode::Char('P'), &repo).unwrap();
+        assert!(app.profile_selector.is_some());
+        app.handle_key(KeyCode::Down, &repo).unwrap(); // clamped
+        app.handle_key(KeyCode::Enter, &repo).unwrap();
+        assert!(app.profile_selector.is_none());
+        assert_eq!(app.profile, ProfileChoice::Base); // base configuration
+
+        // Simulated available profiles (a reviewer.toml with two
+        // profiles): the selector lists base + both, `↓` + `Enter`
+        // applies the first profile.
+        app.available_profiles = vec!["fast".to_owned(), "slow".to_owned()];
+        app.handle_key(KeyCode::Char('P'), &repo).unwrap();
+        app.handle_key(KeyCode::Down, &repo).unwrap(); // base -> fast
+        app.handle_key(KeyCode::Enter, &repo).unwrap();
+        assert_eq!(app.profile, ProfileChoice::Named("fast".to_owned()));
+
+        // Esc cancels without changing the selection.
+        app.handle_key(KeyCode::Char('P'), &repo).unwrap();
+        app.handle_key(KeyCode::Up, &repo).unwrap(); // fast -> base
+        app.handle_key(KeyCode::Esc, &repo).unwrap();
+        assert!(app.profile_selector.is_none());
+        assert_eq!(app.profile, ProfileChoice::Named("fast".to_owned()));
+
+        // Selecting the base entry clears the override.
+        app.handle_key(KeyCode::Char('P'), &repo).unwrap();
+        app.handle_key(KeyCode::Home, &repo).unwrap();
+        app.handle_key(KeyCode::Enter, &repo).unwrap();
+        assert_eq!(app.profile, ProfileChoice::Base);
+    }
+
+    #[test]
+    fn profile_selector_renders_entries_and_current_marker() {
+        let temp = TempDirectory::new();
+        let repo = Repository::init(&temp.0).unwrap();
+        let mut app = App::new(&repo, None, None).unwrap();
+        app.available_profiles = vec!["fast".to_owned(), "slow".to_owned()];
+        app.profile = ProfileChoice::Named("fast".to_owned());
+        app.open_profile_selector();
+
+        let backend = ratatui::backend::TestBackend::new(80, MIN_TERMINAL_HEIGHT);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let text: String = buffer
+            .content
+            .iter()
+            .map(|cell| cell.symbol().to_owned())
+            .collect();
+        assert!(text.contains("Configuration profile"));
+        assert!(text.contains("(base configuration)"));
+        assert!(text.contains("fast"));
+        assert!(text.contains("slow"));
+        // Status line adapts to the selector.
+        assert!(text.contains("select profile · Enter apply · Esc cancel"));
+        // The active profile is marked with a bullet.
+        assert_eq!(text.match_indices("● fast").count(), 1);
     }
 }

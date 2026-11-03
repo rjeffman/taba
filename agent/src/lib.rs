@@ -15,7 +15,7 @@ pub mod report;
 pub mod synthesis;
 
 pub use agents::{AgentDefinition, AgentRunOutcome, AgentStats, registry};
-pub use config::{Config, LimitsConfig, Pricing, PricingConfig};
+pub use config::{Config, LimitsConfig, Pricing, PricingConfig, ProfileSelection};
 pub use context::{RepoContext, Toolchain};
 pub use diff::{FileDiff, Hunk, parse_unified_diff};
 pub use llm::{LlmClient, LlmConfig, LlmError, LlmOutput};
