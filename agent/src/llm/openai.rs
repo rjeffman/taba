@@ -11,12 +11,23 @@ pub enum Role {
     System,
     User,
     Assistant,
+    Tool,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ChatMessage {
     pub role: Role,
     pub content: String,
+    /// Assistant-side tool invocations; `None` for user/system messages
+    /// and assistant messages without tool calls.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+    /// Tool name for `role: "tool"` result messages.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Id of the tool call this result answers (`role: "tool"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 }
 
 impl ChatMessage {
@@ -24,6 +35,9 @@ impl ChatMessage {
         Self {
             role: Role::System,
             content: content.into(),
+            tool_calls: None,
+            name: None,
+            tool_call_id: None,
         }
     }
 
@@ -31,6 +45,9 @@ impl ChatMessage {
         Self {
             role: Role::User,
             content: content.into(),
+            tool_calls: None,
+            name: None,
+            tool_call_id: None,
         }
     }
 
@@ -38,8 +55,78 @@ impl ChatMessage {
         Self {
             role: Role::Assistant,
             content: content.into(),
+            tool_calls: None,
+            name: None,
+            tool_call_id: None,
         }
     }
+
+    /// Assistant message echoing the model's tool invocations back into
+    /// the transcript so the following `tool` result messages can be
+    /// paired with them.
+    pub fn assistant_with_tool_calls(tool_calls: Vec<ToolCall>) -> Self {
+        Self {
+            role: Role::Assistant,
+            content: String::new(),
+            tool_calls: Some(tool_calls),
+            name: None,
+            tool_call_id: None,
+        }
+    }
+
+    /// `role: "tool"` result message answering one tool call.
+    pub fn tool(
+        content: impl Into<String>,
+        tool_call_id: impl Into<String>,
+        name: Option<String>,
+    ) -> Self {
+        Self {
+            role: Role::Tool,
+            content: content.into(),
+            tool_calls: None,
+            name,
+            tool_call_id: Some(tool_call_id.into()),
+        }
+    }
+}
+
+/// A model-requested tool (script) invocation, as sent back and forth
+/// on the wire.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: ToolCallType,
+    pub function: FunctionCall,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolCallType {
+    Function,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FunctionCall {
+    pub name: String,
+    /// JSON-encoded arguments object.
+    pub arguments: String,
+}
+
+/// A tool offered to the model in a request.
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolDef {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: FunctionDef,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FunctionDef {
+    pub name: String,
+    pub description: String,
+    /// JSON schema for the arguments object.
+    pub parameters: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -69,6 +156,12 @@ struct ChatRequest<'a> {
     stream: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_options: Option<StreamOptions>,
+    /// Tools (skill scripts) offered to the model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<&'a [ToolDef]>,
+    /// `"auto"` lets the model decide when to call a tool.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -81,6 +174,9 @@ pub struct Choice {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChoiceMessage {
     pub content: Option<String>,
+    /// Tool invocations requested by the model (server to client).
+    #[serde(default)]
+    pub tool_calls: Option<Vec<ToolCall>>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Default)]
@@ -138,6 +234,8 @@ pub fn build_request_body(config: &LlmConfig, messages: &[ChatMessage]) -> Strin
         stream_options: config.stream.then_some(StreamOptions {
             include_usage: true,
         }),
+        tools: config.tools.as_deref(),
+        tool_choice: config.tools.as_ref().map(|_| "auto"),
     };
     serde_json::to_string(&body).expect("request serializes")
 }
@@ -187,11 +285,90 @@ mod tests {
             response_format: None,
             stream: None,
             stream_options: None,
+            tools: None,
+            tool_choice: None,
         };
         let json = serde_json::to_value(&body).unwrap();
         assert!(json.get("max_completion_tokens").is_none());
         assert!(json.get("response_format").is_none());
+        assert!(json.get("tools").is_none());
+        assert!(json.get("tool_choice").is_none());
         assert_eq!(json["messages"][0]["role"], "system");
+    }
+
+    fn echo_tool_def() -> ToolDef {
+        ToolDef {
+            kind: "function".to_owned(),
+            function: FunctionDef {
+                name: "run_skill_echo".to_owned(),
+                description: "Echo the arguments.".to_owned(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {"args": {"type": "string"}},
+                    "required": ["args"]
+                }),
+            },
+        }
+    }
+
+    #[test]
+    fn request_serializes_tools_and_tool_choice() {
+        let messages = [ChatMessage::user("review")];
+        let mut config = LlmConfig::new("http://x", "m");
+        config.tools = Some(vec![echo_tool_def()]);
+        let body: serde_json::Value =
+            serde_json::from_str(&build_request_body(&config, &messages)).unwrap();
+
+        assert_eq!(body["tool_choice"], "auto");
+        assert_eq!(body["tools"][0]["type"], "function");
+        assert_eq!(body["tools"][0]["function"]["name"], "run_skill_echo");
+        assert_eq!(
+            body["tools"][0]["function"]["parameters"]["properties"]["args"]["type"],
+            "string"
+        );
+
+        // Without tools both fields are absent.
+        let config = LlmConfig::new("http://x", "m");
+        let body: serde_json::Value =
+            serde_json::from_str(&build_request_body(&config, &messages)).unwrap();
+        assert!(body.get("tools").is_none());
+        assert!(body.get("tool_choice").is_none());
+    }
+
+    #[test]
+    fn parses_tool_calls_from_response() {
+        let text = r#"{"model":"m","choices":[{"index":0,"message":{"content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"run_skill_echo","arguments":"{\"args\":\"hi\"}"}}]},"finish_reason":"tool_calls"}],"usage":null}"#;
+        let parsed: ChatCompletionResponse = serde_json::from_str(text).unwrap();
+        let calls = parsed.choices[0].message.tool_calls.as_ref().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "c1");
+        assert_eq!(calls[0].function.name, "run_skill_echo");
+        assert_eq!(calls[0].function.arguments, r#"{"args":"hi"}"#);
+    }
+
+    #[test]
+    fn tool_result_message_serializes_with_role_tool() {
+        let message = ChatMessage::tool("hello", "c1", Some("run_skill_echo".to_owned()));
+        let json = serde_json::to_value(&message).unwrap();
+        assert_eq!(json["role"], "tool");
+        assert_eq!(json["tool_call_id"], "c1");
+        assert_eq!(json["name"], "run_skill_echo");
+        assert_eq!(json["content"], "hello");
+        assert!(json.get("tool_calls").is_none());
+
+        let message = ChatMessage::assistant_with_tool_calls(vec![ToolCall {
+            id: "c1".to_owned(),
+            kind: ToolCallType::Function,
+            function: FunctionCall {
+                name: "run_skill_echo".to_owned(),
+                arguments: "{}".to_owned(),
+            },
+        }]);
+        let json = serde_json::to_value(&message).unwrap();
+        assert_eq!(json["role"], "assistant");
+        assert_eq!(json["tool_calls"][0]["id"], "c1");
+        assert_eq!(json["tool_calls"][0]["type"], "function");
+        assert_eq!(json["tool_calls"][0]["function"]["name"], "run_skill_echo");
     }
 
     #[test]

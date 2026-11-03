@@ -206,7 +206,19 @@ pub struct AgentConfig {
     /// ("minimal"|"low"|"medium"|"high"|"xhigh"); forwarded as the
     /// `reasoning_effort` request field.
     pub reasoning_effort: Option<String>,
+    /// Name of a loaded skill whose instructions replace this agent's
+    /// built-in system prompt (and whose scripts become tools).
+    pub skill: Option<String>,
 }
+
+/// Skill discovery settings: directories scanned for skill folders
+/// (each containing a `SKILL.md`).
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SkillsConfig {
+    pub directories: Vec<PathBuf>,
+}
+
 
 /// A named provider/roles profile selected with `--profile NAME`.
 /// Profile fields merge over their base counterparts (set fields win,
@@ -257,6 +269,9 @@ pub struct ConfigFile {
     /// Per-model token prices (USD per million tokens), keyed by model.
     #[serde(default)]
     pub pricing: Pricing,
+    /// Skill discovery: directories scanned for skill folders.
+    #[serde(default)]
+    pub skills: Option<SkillsConfig>,
 }
 
 /// Per-model token prices in USD per million tokens; used to estimate
@@ -298,6 +313,8 @@ pub struct Config {
     pub agents: std::collections::BTreeMap<String, AgentConfig>,
     /// Per-model token prices (USD per million tokens), keyed by model.
     pub pricing: Pricing,
+    /// Skill discovery: directories scanned for skill folders.
+    pub skills: SkillsConfig,
     /// Path the configuration was loaded from, for metadata.
     pub source: Option<PathBuf>,
 }
@@ -318,6 +335,7 @@ impl Default for Config {
             limits: LimitsConfig::default(),
             agents: std::collections::BTreeMap::new(),
             pricing: Pricing::new(),
+            skills: SkillsConfig::default(),
             active_profile: None,
             available_profiles: Vec::new(),
             source: None,
@@ -424,6 +442,7 @@ impl Config {
             limits: file.limits.unwrap_or_default(),
             agents: file.agents,
             pricing: file.pricing,
+            skills: file.skills.unwrap_or_default(),
             source: None,
         }
     }
@@ -777,5 +796,34 @@ provider = { base_url = "http://localhost:18083/v1" }
         // Default selection honors it.
         let config = Config::load(Some(&path), ProfileSelection::Default).unwrap();
         assert_eq!(config.active_profile.as_deref(), Some("fast"));
+    }
+
+    #[test]
+    fn skills_directories_and_agent_skill_are_parsed() {
+        let text = r#"
+[skills]
+directories = ["./skills", "/opt/reviewer-skills"]
+
+[agents.correctness]
+skill = "rust-correctness"
+"#;
+        let file: ConfigFile = toml::from_str(text).unwrap();
+        let config = Config::from_file(file);
+        assert_eq!(
+            config.skills.directories,
+            vec![
+                std::path::PathBuf::from("./skills"),
+                std::path::PathBuf::from("/opt/reviewer-skills")
+            ]
+        );
+        assert_eq!(
+            config.agents["correctness"].skill.as_deref(),
+            Some("rust-correctness")
+        );
+
+        // Absent sections default to empty.
+        let config = Config::from_file(ConfigFile::default());
+        assert!(config.skills.directories.is_empty());
+        assert!(!config.agents.contains_key("correctness"));
     }
 }

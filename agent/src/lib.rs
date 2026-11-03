@@ -12,6 +12,7 @@ pub mod diff;
 pub mod llm;
 pub mod manifest;
 pub mod report;
+pub mod skills;
 pub mod synthesis;
 
 pub use agents::{AgentDefinition, AgentRunOutcome, AgentStats, registry};
@@ -82,6 +83,13 @@ pub enum ReviewEvent {
         agent: String,
         attempt: u32,
         error: String,
+    },
+    /// A specialist executed a skill script requested by the model via
+    /// a tool call.
+    AgentToolCall {
+        agent: String,
+        tool: String,
+        args: String,
     },
     /// A specialist agent finished; counts are post-validation, and
     /// token usage is the cumulative total across all of its rounds.
@@ -206,6 +214,7 @@ pub fn resolve_provider(config: &Config) -> anyhow::Result<(LlmConfig, Option<St
         reasoning_effort: config.reasoning_effort.clone(),
         json_mode: config.json_mode,
         stream: true,
+        tools: None,
         timeout: Duration::from_secs(config.limits.request_timeout_secs),
         max_retries: config.limits.max_retries,
         retry_base_delay: Duration::from_millis(config.limits.retry_base_delay_ms),
@@ -283,6 +292,7 @@ fn run_review_default(
     if selection.is_empty() {
         anyhow::bail!("no agents selected for this review");
     }
+
 
     let mut clients: BTreeMap<String, LlmClient> = BTreeMap::new();
     for def in &selection {
@@ -374,12 +384,38 @@ fn run_review_with_clients_inner(
         .get(synthesis::SYNTHESIZER_ID)
         .ok_or_else(|| anyhow::anyhow!("no synthesizer client provided"))?;
 
-    let defs: Vec<AgentDefinition> = registry()
+    let mut defs: Vec<AgentDefinition> = registry()
         .into_iter()
         .filter(|def| clients.contains_key(def.id))
         .collect();
     if defs.is_empty() {
         anyhow::bail!("no specialist clients provided");
+    }
+
+    // Bind skills: a configured `[agents.<id>] skill` replaces the
+    // agent's system prompt and contributes its scripts as tools.
+    // Unknown names fail loudly before any request is sent.
+    let skills = skills::load_skills(&request.config.skills.directories)?;
+    for def in &mut defs {
+        let Some(skill_name) = request
+            .config
+            .agents
+            .get(def.id)
+            .and_then(|agent| agent.skill.clone())
+        else {
+            continue;
+        };
+        let skill = skills
+            .iter()
+            .find(|skill| skill.name == skill_name)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "agent {}: skill '{skill_name}' not found in configured skill directories",
+                    def.id
+                )
+            })?;
+        def.system_prompt = skill.instructions.clone();
+        def.scripts = skill.scripts.clone();
     }
 
     // Fan out with bounded concurrency; aggregate in registry order.

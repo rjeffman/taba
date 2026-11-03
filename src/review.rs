@@ -85,6 +85,8 @@ pub struct ReviewState {
     agent_stream_started: BTreeMap<String, Instant>,
     /// Last retry of each running agent: (failed attempt, error).
     agent_retries: BTreeMap<String, (u32, String)>,
+    /// Skill scripts executed per agent via model tool calls.
+    agent_tool_calls: BTreeMap<String, u32>,
     /// Agents whose current LLM round has returned and whose output is
     /// being validated/repaired. Distinguishes "waiting on the model"
     /// from "checking output" on the running line.
@@ -144,6 +146,7 @@ impl ReviewState {
         self.agent_streaming.clear();
         self.agent_stream_started.clear();
         self.agent_round_done.clear();
+        self.agent_tool_calls.clear();
         self.enabled_agents = enabled_agents;
         self.scope_files = 0;
         self.scope_hunks = 0;
@@ -212,6 +215,13 @@ impl ReviewState {
                             self.agent_streaming.remove(agent);
                             self.agent_stream_started.remove(agent);
                         }
+                        ReviewEvent::AgentToolCall { agent, .. } => {
+                            *self.agent_tool_calls.entry(agent.clone()).or_insert(0) += 1;
+                            // A tool round means a new request is in flight.
+                            self.agent_round_done.remove(agent);
+                            self.agent_streaming.remove(agent);
+                            self.agent_stream_started.remove(agent);
+                        }
                         ReviewEvent::AgentStreaming {
                             agent,
                             content_chars,
@@ -258,6 +268,7 @@ impl ReviewState {
                             self.agent_live_tokens.remove(agent);
                             self.agent_retries.remove(agent);
                             self.agent_round_done.remove(agent);
+                            self.agent_tool_calls.remove(agent);
                             self.agent_streaming.remove(agent);
                             self.agent_counts.insert(
                                 agent.clone(),
@@ -424,6 +435,9 @@ impl ReviewState {
                 line.push_str(&label);
                 if let Some((attempt, error)) = self.agent_retries.get(def.id) {
                     line.push_str(&format!("  · retrying after attempt {attempt}: {error}"));
+                }
+                if let Some(calls) = self.agent_tool_calls.get(def.id) {
+                    line.push_str(&format!("  · {calls} tool call(s)"));
                 }
                 if let Some((prompt, completion)) = self.agent_live_tokens.get(def.id) {
                     line.push_str(&format!("  · {prompt}+{completion} tok"));

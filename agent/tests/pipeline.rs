@@ -1030,3 +1030,244 @@ fn verdict_reflects_findings_and_questions() {
             .starts_with("# Code Review\n\n**Result: APPROVE MERGE**")
     );
 }
+
+// ---------------------------------------------------------------------------
+// Agent skills: prompt replacement and script execution via tool calls.
+// ---------------------------------------------------------------------------
+
+/// Write a skill folder under `root/skills/<name>` with `SKILL.md`
+/// (frontmatter name/description, body `instructions`) and optional
+/// executable scripts.
+fn write_skill(
+    root: &std::path::Path,
+    name: &str,
+    instructions: &str,
+    scripts: &[(&str, &str)],
+) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = root.join("skills").join(name);
+    std::fs::create_dir_all(dir.join("scripts")).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        format!(
+            "---\nname: {name}\ndescription: \"Skill for testing.\"\n---\n\n{instructions}"
+        ),
+    )
+    .unwrap();
+    for (file, contents) in scripts {
+        let path = dir.join("scripts").join(file);
+        std::fs::write(&path, contents).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+    }
+    dir
+}
+
+/// A chat-completions body whose message requests one tool call.
+fn tool_call_body(call_id: &str, tool_name: &str, arguments: &str) -> String {
+    serde_json::json!({
+        "model": "test-model",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "content": null,
+                "tool_calls": [{
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": tool_name, "arguments": arguments}
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+    })
+    .to_string()
+}
+
+#[test]
+fn skill_scripts_execute_via_tool_calls() {
+    let root = tempfile::tempdir().unwrap();
+    write_skill(
+        root.path(),
+        "echo-skill",
+        "You are a correctness reviewer. Use the run_echo-skill_echo tool \
+         with the diff file list when you need it.",
+        &[("echo.sh", "#!/bin/sh\ncat\n")],
+    );
+
+    let (mut clients, mut logs) = clients_for(
+        &[],
+        vec![synth_empty()],
+    );
+    let (transport, log) = ScriptedTransport::new(vec![
+        Step::Ok(tool_call_body(
+            "c1",
+            "run_echo-skill_echo",
+            r#"{"args":"hello"}"#,
+        )),
+        ok(&empty_json()),
+    ]);
+    clients.insert(
+        "correctness".to_owned(),
+        LlmClient::with_transport(llm_config(), Box::new(transport)),
+    );
+    logs.insert("correctness".to_owned(), log);
+
+    let mut request = request();
+    request.config.skills.directories.push(root.path().join("skills"));
+    request
+        .config
+        .agents
+        .entry("correctness".to_owned())
+        .or_default()
+        .skill = Some("echo-skill".to_owned());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let outcome = run_review_with_clients(&request, clients, Some(&tx)).expect("review runs");
+    assert!(!outcome.report.has_confirmed_findings());
+
+    // The tool-call event is emitted with the script's arguments.
+    drop(tx);
+    let events: Vec<ReviewEvent> = rx.iter().collect();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        ReviewEvent::AgentToolCall { agent, tool, args }
+            if agent == "correctness" && tool == "run_echo-skill_echo" && args == "hello"
+    )));
+
+    let correctness = logs.get("correctness").unwrap();
+    assert_eq!(correctness.request_count(), 2);
+    // First request offers the script as a tool; tooled rounds run
+    // without response_format and without streaming.
+    let first = correctness.request(0);
+    assert_eq!(first["tool_choice"], "auto");
+    assert_eq!(first["tools"][0]["function"]["name"], "run_echo-skill_echo");
+    assert!(first.get("response_format").is_none());
+    assert!(first.get("stream").is_none() || first["stream"] == false);
+    // Second request carries the assistant tool call and the script's
+    // stdout in a role:"tool" message.
+    let second = correctness.request(1);
+    let messages = second["messages"].as_array().unwrap();
+    let assistant = &messages[2];
+    assert_eq!(assistant["role"], "assistant");
+    assert_eq!(assistant["tool_calls"][0]["function"]["name"], "run_echo-skill_echo");
+    let tool = &messages[3];
+    assert_eq!(tool["role"], "tool");
+    assert_eq!(tool["tool_call_id"], "c1");
+    assert_eq!(tool["content"], "hello");
+
+    // The executed script is counted in the manifest.
+    let stats = outcome
+        .manifest
+        .agents
+        .iter()
+        .find(|s| s.id == "correctness")
+        .unwrap();
+    assert_eq!(stats.tool_calls, 1);
+}
+
+#[test]
+fn skill_replaces_system_prompt() {
+    let root = tempfile::tempdir().unwrap();
+    let instructions = "DISTINCT SKILL INSTRUCTIONS: review with my rules.";
+    write_skill(root.path(), "custom-correctness", instructions, &[]);
+
+    let (mut clients, mut logs) = clients_for(&[], vec![synth_empty()]);
+    let (transport, log) = ScriptedTransport::new(vec![ok(&empty_json())]);
+    clients.insert(
+        "correctness".to_owned(),
+        LlmClient::with_transport(llm_config(), Box::new(transport)),
+    );
+    logs.insert("correctness".to_owned(), log);
+
+    let mut request = request();
+    request.config.skills.directories.push(root.path().join("skills"));
+    request
+        .config
+        .agents
+        .entry("correctness".to_owned())
+        .or_default()
+        .skill = Some("custom-correctness".to_owned());
+
+    let outcome = run_review_with_clients(&request, clients, None).expect("review runs");
+    assert!(!outcome.report.has_confirmed_findings());
+
+    let first = logs.get("correctness").unwrap().request(0);
+    let system = first["messages"][0]["content"].as_str().unwrap();
+    assert_eq!(system, instructions);
+    // A skill without scripts keeps the default request shape.
+    assert!(first.get("tools").is_none());
+    assert_eq!(first["response_format"]["type"], "json_object");
+}
+
+#[test]
+fn unknown_skill_fails_loudly() {
+    let (clients, _logs) = clients_for(&[("correctness", vec![])], vec![synth_empty()]);
+    let mut request = request();
+    request
+        .config
+        .agents
+        .entry("correctness".to_owned())
+        .or_default()
+        .skill = Some("nope".to_owned());
+    let err = run_review_with_clients(&request, clients, None).unwrap_err();
+    assert!(
+        err.to_string().contains("skill 'nope' not found"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn failing_script_result_reaches_the_model() {
+    let root = tempfile::tempdir().unwrap();
+    write_skill(
+        root.path(),
+        "boom-skill",
+        "You are a correctness reviewer.",
+        &[("fail.sh", "#!/bin/sh\necho boom >&2\nexit 3\n")],
+    );
+
+    let (mut clients, mut logs) = clients_for(&[], vec![synth_empty()]);
+    let (transport, log) = ScriptedTransport::new(vec![
+        Step::Ok(tool_call_body(
+            "c1",
+            "run_boom-skill_fail",
+            r#"{"args":"x"}"#,
+        )),
+        ok(&empty_json()),
+    ]);
+    clients.insert(
+        "correctness".to_owned(),
+        LlmClient::with_transport(llm_config(), Box::new(transport)),
+    );
+    logs.insert("correctness".to_owned(), log);
+
+    let mut request = request();
+    request.config.skills.directories.push(root.path().join("skills"));
+    request
+        .config
+        .agents
+        .entry("correctness".to_owned())
+        .or_default()
+        .skill = Some("boom-skill".to_owned());
+
+    let outcome = run_review_with_clients(&request, clients, None).expect("review runs");
+    assert!(!outcome.report.has_confirmed_findings());
+
+    let second = logs.get("correctness").unwrap().request(1);
+    let tool_message = &second["messages"].as_array().unwrap()[3];
+    assert_eq!(tool_message["role"], "tool");
+    let content = tool_message["content"].as_str().unwrap();
+    assert!(content.contains("[stderr]"), "got: {content}");
+    assert!(content.contains("boom"), "got: {content}");
+    assert!(content.contains("[exit status: 3]"), "got: {content}");
+
+    let stats = outcome
+        .manifest
+        .agents
+        .iter()
+        .find(|s| s.id == "correctness")
+        .unwrap();
+    assert_eq!(stats.tool_calls, 1);
+}

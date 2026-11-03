@@ -20,20 +20,27 @@ use validate::{RawFinding, Validated};
 /// the provider's default model is used.
 pub const DEFAULT_MODEL_LABEL: &str = "(provider default)";
 
+/// Maximum model-requested script executions per specialist run.
+pub(crate) const MAX_TOOL_ROUNDS: u32 = 8;
+
 /// One specialist definition: prompt + limits.
 #[derive(Debug, Clone)]
-
 pub struct AgentDefinition {
     pub id: &'static str,
-    pub system_prompt: &'static str,
+    /// System prompt; a bound skill replaces the built-in text.
+    pub system_prompt: String,
     pub max_findings: usize,
+    /// Skill scripts exposed as tools for this agent; empty when no
+    /// skill with scripts is bound.
+    pub scripts: Vec<crate::skills::ScriptDef>,
 }
 
 pub fn correctness() -> AgentDefinition {
     AgentDefinition {
         id: "correctness",
-        system_prompt: include_str!("../../prompts/correctness.md"),
+        system_prompt: include_str!("../../prompts/correctness.md").to_owned(),
         max_findings: 10,
+        scripts: Vec::new(),
     }
 }
 
@@ -48,8 +55,10 @@ pub fn registry() -> Vec<AgentDefinition> {
             "performance" => include_str!("../../prompts/performance.md"),
             "maintainability" => include_str!("../../prompts/maintainability.md"),
             _ => include_str!("../../prompts/correctness.md"),
-        },
+        }
+        .to_owned(),
         max_findings,
+        scripts: Vec::new(),
     };
     vec![
         correctness(),
@@ -60,6 +69,7 @@ pub fn registry() -> Vec<AgentDefinition> {
         angle("maintainability", 10),
     ]
 }
+
 
 /// Counting semaphore over Mutex+Condvar (mpsc Receiver is !Sync, so a
 /// channel-based permit pool cannot be shared across worker threads).
@@ -112,6 +122,8 @@ pub struct AgentStats {
     pub findings_accepted: usize,
     pub findings_demoted: usize,
     pub repaired: bool,
+    /// Number of skill scripts executed via model tool calls.
+    pub tool_calls: u32,
 }
 
 /// Outcome of one specialist run: schema-valid findings and questions.
@@ -157,6 +169,20 @@ pub fn run_specialist(
     context: &RepoContext,
     events: Option<&Sender<ReviewEvent>>,
 ) -> anyhow::Result<AgentRunOutcome> {
+    run_specialist_inner(def, client, diff_text, files, context, &context.repository, events)
+}
+
+/// [`run_specialist`] with the repository path broken out for tests:
+/// scripts run with the repository as cwd.
+pub(crate) fn run_specialist_inner(
+    def: &AgentDefinition,
+    client: &LlmClient,
+    diff_text: &str,
+    files: &[FileDiff],
+    context: &RepoContext,
+    repository: &std::path::Path,
+    events: Option<&Sender<ReviewEvent>>,
+) -> anyhow::Result<AgentRunOutcome> {
     if let Some(tx) = events {
         tx.send(ReviewEvent::AgentStarted {
             agent: def.id.to_owned(),
@@ -175,19 +201,26 @@ pub fn run_specialist(
     };
 
     let wall_started_ms = epoch_ms();
-    let (parsed, first_out) = attempt_round(client, def, &user, events)?;
+    let (parsed, first_out, tool_calls) =
+        attempt_round(def, client, &user, repository, events)?;
     let mut total_attempts = first_out.attempts;
     let mut rounds = 1u32;
     let mut latency_ms = first_out.latency.as_millis() as u64;
     let mut prompt_tokens = first_out.usage.as_ref().and_then(|u| u.prompt_tokens);
     let mut completion_tokens = first_out.usage.as_ref().and_then(|u| u.completion_tokens);
     emit_usage(events, def.id, &first_out.usage);
+    stats.tool_calls = tool_calls;
     let mut result = parsed;
     let mut errors = collect_errors(&result);
     let mut output = AgentRunOutcome::default();
     if !errors.is_empty() {
-        let (repaired, repair_out) =
-            attempt_round(client, def, &repair_message(&user, &errors), events)?;
+        let (repaired, repair_out, repair_tools) = attempt_round(
+            def,
+            client,
+            &repair_message(&user, &errors),
+            repository,
+            events,
+        )?;
         stats.repaired = true;
         total_attempts += repair_out.attempts;
         rounds += 1;
@@ -198,6 +231,7 @@ pub fn run_specialist(
             &repair_out.usage,
         );
         emit_usage(events, def.id, &repair_out.usage);
+        stats.tool_calls += repair_tools;
         result = repaired;
         errors = collect_errors(&result);
         if !errors.is_empty() {
@@ -340,16 +374,17 @@ pub(crate) fn emit_usage(
     }
 }
 
+/// One LLM round: when the agent has skill scripts, first run the
+/// tool-call loop (scripts execute only if the model requests them;
+/// a provider without tool support answers plain content and the loop
+/// ends immediately), then parse the final content reply.
 fn attempt_round(
-    client: &LlmClient,
     def: &AgentDefinition,
+    client: &LlmClient,
     user_message: &str,
+    repository: &std::path::Path,
     events: Option<&Sender<ReviewEvent>>,
-) -> anyhow::Result<(Result<validate::RawSubAgentResult, String>, LlmOutput)> {
-    let messages = [
-        ChatMessage::system(def.system_prompt),
-        ChatMessage::user(user_message),
-    ];
+) -> anyhow::Result<(Result<validate::RawSubAgentResult, String>, LlmOutput, u32)> {
     let retry_hook = |attempt: u32, error: &LlmError| {
         if let Some(tx) = events {
             let _ = tx.send(ReviewEvent::AgentRetrying {
@@ -376,8 +411,84 @@ fn attempt_round(
             reasoning_chars: progress.reasoning_chars,
         });
     };
-    let reply = client.complete(&messages, Some(&retry_hook), Some(&progress_hook))?;
-    Ok((validate::parse_reply(&reply.content), reply))
+
+    // No scripts: the exact pre-skills request shape (streaming, JSON
+    // mode) — the default path is unchanged.
+    if def.scripts.is_empty() {
+        let messages = [
+            ChatMessage::system(&def.system_prompt),
+            ChatMessage::user(user_message),
+        ];
+        let reply = client.complete(&messages, Some(&retry_hook), Some(&progress_hook))?;
+        return Ok((validate::parse_reply(&reply.content), reply, 0));
+    }
+
+    // Tools active: run non-streaming without response_format (many
+    // providers reject the combination), executing requested scripts.
+    let tool_defs: Vec<crate::llm::openai::ToolDef> =
+        def.scripts.iter().map(|s| s.tool_def()).collect();
+    let tooled = client.with_tools(tool_defs);
+    let mut messages = vec![
+        ChatMessage::system(&def.system_prompt),
+        ChatMessage::user(user_message),
+    ];
+    let mut executed = 0u32;
+    let reply = loop {
+        let output = tooled.complete(&messages, Some(&retry_hook), None)?;
+        if output.tool_calls.is_empty() {
+            // Plain content reply: the final answer (also the path a
+            // provider without tool support takes).
+            break output;
+        }
+        executed = executed.checked_add(output.tool_calls.len() as u32).expect("tool call count");
+        if executed > MAX_TOOL_ROUNDS {
+            anyhow::bail!(
+                "agent {} exceeded tool round limit ({MAX_TOOL_ROUNDS})",
+                def.id
+            );
+        }
+        messages.push(ChatMessage::assistant_with_tool_calls(
+            output.tool_calls.clone(),
+        ));
+        for call in &output.tool_calls {
+            let args = parse_tool_args(&call.function.arguments);
+            if let Some(tx) = events {
+                let _ = tx.send(ReviewEvent::AgentToolCall {
+                    agent: def.id.to_owned(),
+                    tool: call.function.name.clone(),
+                    args: args.clone(),
+                });
+            }
+            let result = match def
+                .scripts
+                .iter()
+                .find(|s| s.tool_name == call.function.name)
+            {
+                Some(script) => script.run(&args, repository),
+                None => r#"{"error": "unknown tool"}"#.to_owned(),
+            };
+            messages.push(ChatMessage::tool(
+                result,
+                call.id.clone(),
+                Some(call.function.name.clone()),
+            ));
+        }
+    };
+    Ok((validate::parse_reply(&reply.content), reply, executed))
+}
+
+/// Extract the string `args` field from a tool call's JSON arguments;
+/// malformed arguments degrade to the raw string.
+fn parse_tool_args(arguments: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(arguments)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("args")
+                .and_then(|args| args.as_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| arguments.to_owned())
 }
 
 fn collect_errors(result: &Result<validate::RawSubAgentResult, String>) -> Vec<String> {

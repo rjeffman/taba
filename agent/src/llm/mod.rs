@@ -37,6 +37,10 @@ pub struct LlmConfig {
     /// the caller per-delta progress and avoids waiting for the entire
     /// (possibly long, reasoning-heavy) generation before first feedback.
     pub stream: bool,
+    /// Tools (skill scripts) offered to the model; serialized as the
+    /// request's `tools` + `tool_choice: "auto"` fields. `None` (the
+    /// default) keeps tool-free requests byte-identical.
+    pub tools: Option<Vec<openai::ToolDef>>,
     pub timeout: Duration,
     pub max_retries: u32,
     pub retry_base_delay: Duration,
@@ -52,6 +56,7 @@ impl LlmConfig {
             reasoning_effort: None,
             json_mode: true,
             stream: true,
+            tools: None,
             timeout: Duration::from_secs(120),
             max_retries: 3,
             retry_base_delay: Duration::from_millis(500),
@@ -141,22 +146,24 @@ pub struct StreamedCompletion {
     pub usage: Option<openai::Usage>,
     pub finish_reason: Option<String>,
     pub model: Option<String>,
+    /// Tool invocations requested by the model; empty for plain
+    /// (streamed) content replies.
+    pub tool_calls: Vec<openai::ToolCall>,
 }
 
 fn completion_from_response(response: openai::ChatCompletionResponse) -> StreamedCompletion {
+    let first = response.choices.first();
     StreamedCompletion {
-        content: response
-            .choices
-            .first()
+        content: first
             .and_then(|choice| choice.message.content.clone())
             .unwrap_or_default(),
         reasoning_chars: 0,
         usage: response.usage,
-        finish_reason: response
-            .choices
-            .first()
-            .and_then(|choice| choice.finish_reason.clone()),
+        finish_reason: first.and_then(|choice| choice.finish_reason.clone()),
         model: Some(response.model),
+        tool_calls: first
+            .and_then(|choice| choice.message.tool_calls.clone())
+            .unwrap_or_default(),
     }
 }
 
@@ -352,10 +359,13 @@ pub struct LlmOutput {
     pub usage: Option<openai::Usage>,
     /// Finish reason of the first choice, when reported.
     pub finish_reason: Option<String>,
+    /// Tool invocations requested by the model; empty when the reply is
+    /// plain content (including providers that ignore `tools`).
+    pub tool_calls: Vec<openai::ToolCall>,
 }
 
 pub struct LlmClient {
-    transport: Box<dyn Transport>,
+    transport: std::sync::Arc<dyn Transport>,
     config: LlmConfig,
     url: String,
 }
@@ -370,7 +380,7 @@ impl LlmClient {
     pub fn with_transport(config: LlmConfig, transport: Box<dyn Transport>) -> Self {
         let url = openai::chat_url(&config.base_url);
         Self {
-            transport,
+            transport: transport.into(),
             config,
             url,
         }
@@ -378,6 +388,24 @@ impl LlmClient {
 
     pub fn config(&self) -> &LlmConfig {
         &self.config
+    }
+
+    /// A clone of this client offering the given tools to the model:
+    /// requests gain `tools` + `tool_choice: "auto"` and run
+    /// non-streaming (streamed tool-call deltas are not parsed).
+    /// `json_mode` is disabled because many providers reject
+    /// `response_format` combined with `tools`; the system prompt
+    /// itself demands the JSON reply shape.
+    pub fn with_tools(&self, tools: Vec<openai::ToolDef>) -> Self {
+        let mut config = self.config.clone();
+        config.tools = Some(tools);
+        config.stream = false;
+        config.json_mode = false;
+        Self {
+            transport: std::sync::Arc::clone(&self.transport),
+            config,
+            url: self.url.clone(),
+        }
     }
 
     /// When no model is configured, the request omits the `model` field
@@ -445,6 +473,7 @@ impl LlmClient {
                         latency: started.elapsed(),
                         usage: response.usage,
                         finish_reason: response.finish_reason,
+                        tool_calls: response.tool_calls,
                     });
                 }
                 Err(err) if err.is_retryable() && attempt <= self.config.max_retries => {
