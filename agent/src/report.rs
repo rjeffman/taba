@@ -3,11 +3,11 @@
 //! Structure follows `docs/review-format.md` exactly; that document is
 //! the contract. Findings count toward exit code `1`; questions do not.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::Path;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Critical,
@@ -59,7 +59,7 @@ impl fmt::Display for Severity {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Confidence {
     High,
@@ -94,7 +94,7 @@ impl fmt::Display for Confidence {
 
 /// Confirmed findings are caused by the patch or expose a pre-existing
 /// defect. Questions requiring human confirmation are not findings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FindingCategory {
     CausedByPatch,
@@ -111,7 +111,7 @@ impl FindingCategory {
 }
 
 /// One confirmed finding, per the finding contract.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
     pub title: String,
     pub severity: Severity,
@@ -216,7 +216,7 @@ impl Finding {
 }
 
 /// A question requiring human confirmation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Question {
     pub title: String,
     pub file: Option<String>,
@@ -229,7 +229,7 @@ pub struct Question {
 }
 
 /// Aggregate LLM usage for one model across all agents that used it.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelUsage {
     pub model: String,
     /// Agents that ran on this model.
@@ -249,7 +249,7 @@ pub struct ModelUsage {
     pub cost_usd: Option<f64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewMetadata {
     pub agent: String,
     pub model: String,
@@ -261,7 +261,7 @@ pub struct ReviewMetadata {
 /// findings and questions: any confirmed finding => request changes;
 /// otherwise any open question => clarifying questions; otherwise
 /// approve merge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReviewVerdict {
     ApproveMerge,
@@ -301,7 +301,7 @@ impl fmt::Display for ReviewVerdict {
 }
 
 /// The final review report.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Report {
     pub verdict: ReviewVerdict,
     pub summary: String,

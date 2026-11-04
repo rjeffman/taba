@@ -27,6 +27,8 @@ const REPORT_FILE_NAME: &str = "code-review-report.md";
 const DIAGNOSTICS_FILE_NAME: &str = "code-review-diagnostics.md";
 /// Key under which the synthesizer reports live token usage.
 const SYNTHESIZER_KEY: &str = "synthesizer";
+/// Cached review results live under this directory in `$HOME`.
+const CACHE_DIR: &str = ".cache/code-reviewer";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReviewStatus {
@@ -65,6 +67,11 @@ pub struct ReviewState {
     pub detail_open: bool,
     /// Where the last report save wrote, for the status line.
     pub saved_to: Option<String>,
+    /// True when the shown results were restored from the local cache
+    /// rather than produced by this run.
+    pub from_cache: bool,
+    /// Cache key of the running review; used to persist the report.
+    cache_key: Option<String>,
     /// Sanitized request/config context captured for a failed review.
     diagnostic_context: Option<String>,
     /// Full failure report, excluding prompts, diffs, and credential values.
@@ -123,11 +130,14 @@ impl ReviewState {
         &mut self,
         scope: String,
         enabled_agents: Vec<String>,
+        cache_key: Option<String>,
         receiver: Receiver<ReviewEvent>,
     ) {
         self.receiver = Some(receiver);
         self.scope = scope;
         self.status = ReviewStatus::Running;
+        self.from_cache = false;
+        self.cache_key = cache_key;
         self.findings.clear();
         self.questions.clear();
         self.summary.clear();
@@ -311,13 +321,18 @@ impl ReviewState {
                             };
                         }
                         ReviewEvent::Finished { report } => {
-                            self.findings = report.findings.clone();
-                            self.questions = report.questions.clone();
-                            self.summary = report.summary.clone();
-                            self.usage = report.usage.clone();
-                            self.verdict = Some(report.verdict);
-                            self.report_markdown = report.render_markdown();
-                            self.status = ReviewStatus::Finished;
+                            self.restore_finished(
+                                report.findings.clone(),
+                                report.questions.clone(),
+                                report.summary.clone(),
+                                report.usage.clone(),
+                                Some(report.verdict),
+                                report.render_markdown(),
+                            );
+                            // Best-effort persistence for future sessions.
+                            if let Some(key) = self.cache_key.clone() {
+                                save_review_cache(&key, report, &self.report_markdown);
+                            }
                             self.receiver = None;
                         }
                         ReviewEvent::Failed { error } => {
@@ -344,6 +359,26 @@ impl ReviewState {
             }
         }
         terminal
+    }
+
+    /// Populate the finished state from a report's parts; used by both
+    /// the live `Finished` event and cache restoration.
+    fn restore_finished(
+        &mut self,
+        findings: Vec<Finding>,
+        questions: Vec<Question>,
+        summary: String,
+        usage: Vec<reviewer::ModelUsage>,
+        verdict: Option<reviewer::ReviewVerdict>,
+        markdown: String,
+    ) {
+        self.findings = findings;
+        self.questions = questions;
+        self.summary = summary;
+        self.usage = usage;
+        self.verdict = verdict;
+        self.report_markdown = markdown;
+        self.status = ReviewStatus::Finished;
     }
 
     /// Cancel a running review: dropping the receiver makes the worker's
@@ -510,6 +545,42 @@ impl ReviewState {
         out
     }
 
+    /// All findings and questions citing `path` at `line`, for the 🤖
+    /// marker and its click modal.
+    pub fn entries_at(&self, path: &str, line: Option<usize>) -> Vec<Entry<'_>> {
+        let Some(line) = line else {
+            return Vec::new();
+        };
+        let matches_path = |file: &str| {
+            file == path || file.ends_with(&format!("/{path}")) || path.ends_with(&format!("/{file}"))
+        };
+        self.entries()
+            .into_iter()
+            .filter(|entry| match entry {
+                Entry::Finding(finding) => {
+                    matches_path(&finding.file) && finding.line as usize == line
+                }
+                Entry::Question(question) => question
+                    .file
+                    .as_deref()
+                    .is_some_and(matches_path)
+                    && question.line.is_some_and(|l| l as usize == line),
+            })
+            .collect()
+    }
+
+    /// Whether any finding or question cites `path` (any line); drives
+    /// the 🤖 marker in the files pane.
+    pub fn file_has_entries(&self, path: &str) -> bool {
+        let matches_path = |file: &str| {
+            file == path || file.ends_with(&format!("/{path}")) || path.ends_with(&format!("/{file}"))
+        };
+        self.entries().into_iter().any(|entry| match entry {
+            Entry::Finding(finding) => matches_path(&finding.file),
+            Entry::Question(question) => question.file.as_deref().is_some_and(matches_path),
+        })
+    }
+
     /// Number of agent angles running in this review (disabled angles
     /// are not counted).
     fn total_agents(&self) -> usize {
@@ -590,6 +661,9 @@ impl ReviewState {
                     self.findings.len(),
                     self.questions.len()
                 );
+                if self.from_cache {
+                    text.push_str(" (cached)");
+                }
                 if let Some(path) = &self.saved_to {
                     text.push_str(&format!(" · report saved: {path}"));
                 }
@@ -885,6 +959,84 @@ fn truncate_utf8(text: &mut String, max_bytes: usize) {
     text.truncate(boundary);
 }
 
+/// The cache key for a review target: the commit the diff is built
+/// against. For the working tree that is `HEAD` (or `worktree` before
+/// the first commit); for a pull request, the PR head SHA.
+fn review_cache_key(repo: &Repository, pr: Option<&PrData>) -> String {
+    match pr {
+        Some(pr) => format!("pr-{}", pr.head_sha),
+        None => repo
+            .head()
+            .ok()
+            .and_then(|head| head.peel_to_commit().ok())
+            .map(|commit| commit.id().to_string())
+            .unwrap_or_else(|| "worktree".to_owned()),
+    }
+}
+
+/// Test-only cache root override; `None` uses `$HOME`.
+#[cfg(test)]
+static CACHE_HOME_OVERRIDE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Cache file path for a review target: `$HOME/.cache/code-reviewer/
+/// <key>/report.json`. Subdirectories per key leave room for future
+/// per-run history without a naming scheme change.
+fn review_cache_path(key: &str) -> Option<PathBuf> {
+    let path = review_cache_root()?.join(CACHE_DIR).join(key).join("report.json");
+    path.is_absolute().then_some(path)
+}
+
+/// The home directory for the cache; tests may override it.
+fn review_cache_root() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(override_root) = CACHE_HOME_OVERRIDE.lock().unwrap().clone() {
+        return Some(override_root);
+    }
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+/// Persist a finished report under its cache key. Failures are silent:
+/// the cache is best-effort and must never fail a finished review.
+fn save_review_cache(key: &str, report: &reviewer::Report, markdown: &str) {
+    let Some(path) = review_cache_path(key) else {
+        return;
+    };
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let Ok(report_value) = serde_json::to_value(report) else {
+        return;
+    };
+    let entry = serde_json::json!({
+        "schema": 1,
+        "report": report_value,
+        "markdown": markdown,
+    });
+    let Ok(body) = serde_json::to_string(&entry) else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// Load the cached report for a review target, when one exists.
+fn load_review_cache(key: &str) -> Option<(reviewer::Report, String)> {
+    let path = review_cache_path(key)?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let entry: serde_json::Value = serde_json::from_str(&text).ok()?;
+    if entry.get("schema")?.as_u64()? != 1 {
+        return None;
+    }
+    let report: reviewer::Report = serde_json::from_value(entry.get("report")?.clone()).ok()?;
+    let markdown = entry.get("markdown")?.as_str()?.to_owned();
+    Some((report, markdown))
+}
+
 impl App {
     /// Start (or cancel) a review of the currently selected entry.
     pub fn toggle_review(&mut self, repo: &Repository) {
@@ -906,6 +1058,34 @@ impl App {
         if let Err(err) = self.begin_review(repo) {
             self.record_review_failure(format!("{err:#}"));
         }
+    }
+
+    /// Restore the cached review for the current target (HEAD commit or
+    /// PR head) so its markers show without re-running the review.
+    /// Silent when no cache exists.
+    pub fn restore_cached_review(&mut self, repo: &Repository) {
+        let key = review_cache_key(repo, self.pr.as_ref());
+        let Some((report, markdown)) = load_review_cache(&key) else {
+            return;
+        };
+        let scope = match self.pr.as_ref() {
+            Some(pr) => format!(
+                "PULL REQUEST (cached {})",
+                &pr.head_sha[..7.min(pr.head_sha.len())]
+            ),
+            None => "WORKING TREE (cached)".to_owned(),
+        };
+        self.review.cache_key = Some(key);
+        self.review.scope = scope;
+        self.review.restore_finished(
+            report.findings,
+            report.questions,
+            report.summary,
+            report.usage,
+            Some(report.verdict),
+            markdown,
+        );
+        self.review.from_cache = true;
     }
 
     fn begin_review(&mut self, repo: &Repository) -> Result<()> {
@@ -973,7 +1153,9 @@ impl App {
         };
 
         let (sender, receiver) = std::sync::mpsc::channel();
-        self.review.begin(scope.clone(), enabled_agents, receiver);
+        let cache_key = review_cache_key(repo, self.pr.as_ref());
+        self.review
+            .begin(scope.clone(), enabled_agents, Some(cache_key), receiver);
         self.review.diagnostic_context = Some(self.diagnostic_context(
             repo,
             Some(&scope),
@@ -1556,6 +1738,7 @@ mod tests {
         app.review.begin(
             "WORKING TREE".to_owned(),
             vec!["correctness".to_owned(), "security".to_owned()],
+            None,
             receiver,
         );
         app.modal = Some(Modal {
@@ -1786,7 +1969,7 @@ mod tests {
 
         // Cancel path: begin a fake running review, then cancel.
         let (sender, receiver) = std::sync::mpsc::channel();
-        app.review.begin("STAGED".to_owned(), Vec::new(), receiver);
+        app.review.begin("STAGED".to_owned(), Vec::new(), None, receiver);
         assert!(app.review.is_running());
         app.toggle_review(&repo); // running -> cancel
         assert!(matches!(app.review.status, ReviewStatus::Cancelled));
@@ -2172,5 +2355,127 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, "src/a.c");
         assert_eq!(files[0].changed_line_count(), 2);
+    }
+
+    #[test]
+    fn cached_review_round_trips_and_marks_lines() {
+        // Isolate the cache directory so the test never touches the
+        // real $HOME.
+        let cache_home = std::env::temp_dir().join(format!(
+            "cr-tui-cache-home-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&cache_home).unwrap();
+        CACHE_HOME_OVERRIDE
+            .lock()
+            .unwrap()
+            .replace(cache_home);
+        let (temp, repo) = test_repo();
+        let key = review_cache_key(&repo, None);
+        let report = reviewer::Report {
+            verdict: reviewer::ReviewVerdict::RequestChanges,
+            summary: "One defect.".to_owned(),
+            findings: vec![Finding {
+                title: "Tracked rewrite".to_owned(),
+                severity: Severity::High,
+                confidence: reviewer::Confidence::High,
+                file: "tracked.txt".to_owned(),
+                line: 1,
+                category: reviewer::FindingCategory::CausedByPatch,
+                rationale: "reasoning".to_owned(),
+                reproducer: None,
+                problem: "p".to_owned(),
+                impact: "i".to_owned(),
+                evidence: "committed version".to_owned(),
+                recommendation: Some("r".to_owned()),
+                sources: vec!["correctness".to_owned()],
+                patch: None,
+            }],
+            questions: vec![Question {
+                title: "Why?".to_owned(),
+                file: Some("tracked.txt".to_owned()),
+                line: Some(1),
+                rationale: None,
+                problem: "q".to_owned(),
+            }],
+            checks_not_performed: Vec::new(),
+            metadata: reviewer::ReviewMetadata {
+                agent: "reviewer".to_owned(),
+                model: "test-model".to_owned(),
+                config_source: None,
+            },
+            usage: Vec::new(),
+        };
+        save_review_cache(&key, &report, "# cached markdown");
+
+        // A fresh app over the same HEAD restores the cached results.
+        let mut app = App::new(&repo, None, None).unwrap();
+        app.move_selection(1, &repo).unwrap(); // STAGED: rows exist
+        assert!(app.review.from_cache);
+        assert!(matches!(app.review.status, ReviewStatus::Finished));
+        assert_eq!(app.review.findings.len(), 1);
+        assert_eq!(app.review.questions.len(), 1);
+        assert_eq!(app.review.report_markdown, "# cached markdown");
+        assert!(app.review.status_line().unwrap().contains("(cached)"));
+
+        // The finding's line carries entries for the robot marker, and
+        // the marker modal opens for it.
+        assert!(!app.review.entries_at("tracked.txt", Some(1)).is_empty());
+        assert!(app.review.entries_at("tracked.txt", Some(9)).is_empty());
+        let modal_row = app
+            .diff_rows
+            .iter()
+            .position(|row| row.modified_number == Some(1))
+            .expect("modified line 1 exists");
+        assert!(app.review_entries_at_row(modal_row));
+        assert!(app.open_review_marker_modal_for_row(modal_row));
+        let modal = app.modal.as_ref().unwrap();
+        assert!(modal.title.contains("Review · tracked.txt:1"));
+        assert!(modal.message.contains("[high] Tracked rewrite"));
+        assert!(modal.message.contains("[question] Why?"));
+
+        // Marker renders in the code pane.
+        app.modal = None;
+        let backend = ratatui::backend::TestBackend::new(140, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &mut app)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("🤖"), "robot marker must render in the frame");
+        // The files pane marks files with review entries, and the patch
+        // pane marks hunks containing reviewed lines; both share the
+        // same full-frame render, so the robot appears for all three.
+        assert!(app.review.file_has_entries("tracked.txt"));
+        assert!(!app.review.file_has_entries("absent.txt"));
+        assert!(
+            app.patch_lines.iter().any(|line| line.reviewed),
+            "patch hunk containing the reviewed line must be marked"
+        );
+
+        // Re-running a review overwrites the cache (fresh state, no
+        // from_cache flag).
+        app.review.begin(
+            "WORKING TREE".to_owned(),
+            Vec::new(),
+            Some(key.clone()),
+            std::sync::mpsc::channel().1,
+        );
+        assert!(!app.review.from_cache);
+
+        // Cleanup: clear the override and remove the isolated tree.
+        let override_root = CACHE_HOME_OVERRIDE.lock().unwrap().take();
+        if let Some(root) = override_root {
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        drop(temp);
     }
 }

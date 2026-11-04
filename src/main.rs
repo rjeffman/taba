@@ -81,6 +81,9 @@ struct PatchLine {
     text: String,
     source_row: Option<usize>,
     commented: bool,
+    /// A review finding/question (live or cached) cites a line in this
+    /// hunk; drives the 🤖 marker in the patch pane.
+    reviewed: bool,
 }
 
 enum EntryKind {
@@ -520,6 +523,7 @@ impl App {
             mouse_capture: true,
         };
         app.refresh_comparison(repo)?;
+        app.restore_cached_review(repo);
         Ok(app)
     }
 
@@ -712,6 +716,77 @@ impl App {
         true
     }
 
+    /// Whether a cached/live review entry marks this diff row (used for
+    /// the robot marker's double-click target).
+    fn review_entries_at_row(&self, row_index: usize) -> bool {
+        let Some(path) = self
+            .files
+            .get(self.selected_file)
+            .map(|file| file.path.clone())
+        else {
+            return false;
+        };
+        self.diff_rows
+            .get(row_index)
+            .and_then(|row| row.modified_number)
+            .is_some_and(|line| !self.review.entries_at(&path, Some(line)).is_empty())
+    }
+
+    /// Open the review finding/question modal for the 🤖 marker on a
+    /// diff row, mirroring the GitHub comment-thread modal.
+    fn open_review_marker_modal_for_row(&mut self, row_index: usize) -> bool {
+        let Some(path) = self
+            .files
+            .get(self.selected_file)
+            .map(|file| file.path.clone())
+        else {
+            return false;
+        };
+        let Some(row) = self.diff_rows.get(row_index) else {
+            return false;
+        };
+        let Some(line) = row.modified_number else {
+            return false;
+        };
+        let entries = self.review.entries_at(&path, Some(line));
+        if entries.is_empty() {
+            return false;
+        }
+        let mut message = String::new();
+        for (index, entry) in entries.iter().enumerate() {
+            if index > 0 {
+                message.push_str("\n\n");
+            }
+            match entry {
+                review::Entry::Finding(finding) => {
+                    message.push_str(&format!("🤖 [{}] {}\n", finding.severity, finding.title));
+                    message.push_str(&format!("    {}\n", finding.problem));
+                    message.push_str(&format!("    Impact: {}\n", finding.impact));
+                    message.push_str(&format!("    Evidence: {}\n", finding.evidence));
+                    if let Some(recommendation) = &finding.recommendation {
+                        message.push_str(&format!("    Recommendation: {recommendation}\n"));
+                    }
+                }
+                review::Entry::Question(question) => {
+                    message.push_str(&format!("🤖 [question] {}\n", question.title));
+                    message.push_str(&format!("    {}\n", question.problem));
+                    if let Some(rationale) = &question.rationale {
+                        message.push_str(&format!("    Rationale: {rationale}\n"));
+                    }
+                }
+            }
+        }
+        self.modal = Some(Modal {
+            title: format!("Review · {path}:{line}"),
+            message,
+            scroll: 0,
+            close_button: false,
+            no_scroll: false,
+            labels: Vec::new(),
+        });
+        true
+    }
+
     fn note_comparison_ready(&mut self) {
         if let Some((index, x, y, _)) = self.last_commit_click {
             self.last_commit_click = Some((index, x, y, Instant::now()));
@@ -745,6 +820,7 @@ impl App {
                 text: "No patch available for this file.".to_owned(),
                 source_row: None,
                 commented: false,
+                reviewed: false,
             }];
             self.selected_patch = 0;
             self.patch_offset = 0;
@@ -781,9 +857,15 @@ impl App {
                 text: "Binary file patch; line statistics unavailable.".to_owned(),
                 source_row: None,
                 commented: false,
+                reviewed: false,
             }]
         } else {
-            build_patch_summary(&self.diff_rows)
+            let path = self
+                .files
+                .get(self.selected_file)
+                .map(|file| file.path.clone())
+                .unwrap_or_default();
+            build_patch_summary(&self.diff_rows, &path, &self.review)
         };
         if let Some(pr_file) = self.pr.as_ref().and_then(|pr| {
             self.files.get(self.selected_file).and_then(|selected| {
@@ -1211,7 +1293,9 @@ impl App {
                 self.open_selected_modal();
             }
             KeyCode::Enter if self.active_pane == Pane::Code => {
-                self.open_comment_modal_for_row(self.selected_code_row);
+                if !self.open_comment_modal_for_row(self.selected_code_row) {
+                    self.open_review_marker_modal_for_row(self.selected_code_row);
+                }
             }
             KeyCode::Enter if self.active_pane == Pane::Patch => {
                 if self
@@ -1426,23 +1510,26 @@ impl App {
                         let row = usize::from(self.diff_vertical) + row_in_view;
                         let now = Instant::now();
                         let previous_click = self.last_code_click.take();
+                        let has_marker = |row: &Self, index: usize| {
+                            row.diff_rows.get(index).is_some_and(|row| {
+                                row.original_has_comment || row.modified_has_comment
+                            }) || row.review_entries_at_row(index)
+                        };
                         let double_click =
                             previous_click.filter(|(previous_row, old_x, old_y, time)| {
                                 *old_x == x
                                     && *old_y == y
                                     && now.duration_since(*time) <= Duration::from_millis(500)
-                                    && self.diff_rows.get(*previous_row).is_some_and(|row| {
-                                        row.original_has_comment || row.modified_has_comment
-                                    })
+                                    && has_marker(self, *previous_row)
                             });
                         if let Some((previous_row, _, _, _)) = double_click {
                             self.select_code_row(previous_row, false);
-                            self.open_comment_modal_for_row(previous_row);
+                            if !self.open_comment_modal_for_row(previous_row) {
+                                self.open_review_marker_modal_for_row(previous_row);
+                            }
                         } else {
                             self.select_code_row_from_mouse(row, row_in_view);
-                            let has_comment = self.diff_rows.get(row).is_some_and(|row| {
-                                row.original_has_comment || row.modified_has_comment
-                            });
+                            let has_comment = has_marker(self, row);
                             self.last_code_click = has_comment.then_some((row, x, y, now));
                         }
                     }
@@ -2205,7 +2292,11 @@ fn append_changed_rows(
     inserted.clear();
 }
 
-fn build_patch_summary(rows: &[AlignedRow]) -> Vec<PatchLine> {
+fn build_patch_summary(
+    rows: &[AlignedRow],
+    path: &str,
+    review: &review::ReviewState,
+) -> Vec<PatchLine> {
     let additions = rows.iter().filter(|row| row.modified_changed).count();
     let deletions = rows.iter().filter(|row| row.original_changed).count();
     let changed_rows: Vec<usize> = rows
@@ -2235,6 +2326,7 @@ fn build_patch_summary(rows: &[AlignedRow]) -> Vec<PatchLine> {
         ),
         source_row: None,
         commented: false,
+        reviewed: false,
     }];
 
     for (first, last) in hunks {
@@ -2254,10 +2346,15 @@ fn build_patch_summary(rows: &[AlignedRow]) -> Vec<PatchLine> {
         let commented = window
             .iter()
             .any(|row| row.original_has_comment || row.modified_has_comment);
+        let reviewed = window.iter().any(|row| {
+            row.modified_number
+                .is_some_and(|line| !review.entries_at(path, Some(line)).is_empty())
+        });
         summary.push(PatchLine {
             text: format!("@@ -{old_range} +{new_range} @@"),
             source_row: Some(first),
             commented,
+            reviewed,
         });
     }
 
@@ -2266,6 +2363,7 @@ fn build_patch_summary(rows: &[AlignedRow]) -> Vec<PatchLine> {
             text: "No line changes.".to_owned(),
             source_row: None,
             commented: false,
+            reviewed: false,
         });
     }
     summary
@@ -2832,6 +2930,19 @@ fn draw_code_pane(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect, origina
                         ));
                     }
                 }
+                // Cached review results mark their lines with a robot;
+                // clicking (or Enter) opens the review entry.
+                if !original
+                    && !app
+                        .review
+                        .entries_at(path, row.modified_number)
+                        .is_empty()
+                {
+                    spans.push(Span::styled(
+                        " 🤖",
+                        Style::default().fg(Color::Cyan).bg(background),
+                    ));
+                }
                 if selected {
                     spans.push(Span::styled(
                         " ".repeat(
@@ -3047,7 +3158,15 @@ fn draw_file_list(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
                 } else {
                     ""
                 };
-                ListItem::new(format!("{}  {}{comment_marker}", change.code, change.path))
+                let review_marker = if app.review.file_has_entries(&change.path) {
+                    " 🤖"
+                } else {
+                    ""
+                };
+                ListItem::new(format!(
+                    "{}  {}{comment_marker}{review_marker}",
+                    change.code, change.path
+                ))
             })
             .collect()
     };
@@ -3087,6 +3206,11 @@ fn draw_patch(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
                 ListItem::new(Line::from(vec![
                     Span::raw(line.text.as_str()),
                     Span::styled(" 💬", Style::default().fg(Color::Yellow)),
+                ]))
+            } else if line.reviewed {
+                ListItem::new(Line::from(vec![
+                    Span::raw(line.text.as_str()),
+                    Span::styled(" 🤖", Style::default().fg(Color::Cyan)),
                 ]))
             } else {
                 ListItem::new(line.text.as_str())
@@ -3148,6 +3272,7 @@ fn run(
             let spec = parse_pr_spec(&repo_spec, &number.to_string())?;
             app.pr = Some(fetch_pr_data(&spec)?);
             app.rebuild_entries(repo)?;
+            app.restore_cached_review(repo);
             if auto_review {
                 app.start_review(repo);
             }
@@ -3500,7 +3625,7 @@ mod tests {
         mark_pr_comments(&mut rows, "src/file.rs", "head", &pr);
         assert!(rows[0].original_has_comment);
         assert!(rows[0].modified_has_comment);
-        assert!(build_patch_summary(&rows)[1].commented);
+        assert!(build_patch_summary(&rows, "src/file.rs", &crate::review::ReviewState::default())[1].commented);
     }
 
     #[test]
