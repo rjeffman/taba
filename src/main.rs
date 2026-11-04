@@ -114,6 +114,26 @@ struct Modal {
     /// the review progress modal.
     no_scroll: bool,
     labels: Vec<PrLabel>,
+    /// Labeled action buttons rendered as a bottom row; each is
+    /// clickable and maps to a `ModalAction`. Empty for plain modals.
+    buttons: Vec<ModalButton>,
+    /// Focused button index for keyboard selection.
+    button_selection: usize,
+}
+
+/// One labeled button of a modal's action row.
+pub(crate) struct ModalButton {
+    label: String,
+    action: ModalAction,
+}
+
+/// Actions a modal button can trigger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModalAction {
+    /// Accept the re-run: start the review, replacing the cache.
+    ConfirmRerun,
+    /// Dismiss the modal without acting.
+    Dismiss,
 }
 
 struct PullRequestSelector {
@@ -679,6 +699,8 @@ impl App {
             close_button: matches!(&self.selected_entry().kind, EntryKind::Commit { .. }),
             no_scroll: false,
             labels,
+            buttons: Vec::new(),
+            button_selection: 0,
         });
     }
 
@@ -712,6 +734,8 @@ impl App {
             close_button: false,
             no_scroll: false,
             labels: Vec::new(),
+            buttons: Vec::new(),
+            button_selection: 0,
         });
         true
     }
@@ -783,8 +807,57 @@ impl App {
             close_button: false,
             no_scroll: false,
             labels: Vec::new(),
+            buttons: Vec::new(),
+            button_selection: 0,
         });
         true
+    }
+
+    /// The action of the modal button at screen coordinates (x, y), if
+    /// any. Buttons render as one right-aligned row of `[ label ]`
+    /// spans, so the click column is matched against each span's
+    /// offset from the right edge.
+    fn modal_button_at(&self, area: Rect, x: u16, y: u16) -> Option<ModalAction> {
+        let modal = self.modal.as_ref()?;
+        if modal.buttons.is_empty() {
+            return None;
+        }
+        let row = modal_button_rect(area)?;
+        if y != row.y {
+            return None;
+        }
+        let total: usize = modal
+            .buttons
+            .iter()
+            .map(|button| button.label.chars().count() + 4)
+            .sum();
+        if total > row.width as usize {
+            return None;
+        }
+        let start = row.x as isize + row.width as isize - total as isize;
+        let mut offset = start;
+        for button in &modal.buttons {
+            let width = button.label.chars().count() + 4;
+            let end = offset + width as isize;
+            if (x as isize) >= offset && (x as isize) < end {
+                return Some(button.action);
+            }
+            offset = end;
+        }
+        None
+    }
+
+    /// Move the focused modal button; wraps around the row.
+    fn move_modal_button_selection(&mut self, offset: isize) {
+        let Some(modal) = self.modal.as_mut() else {
+            return;
+        };
+        let count = modal.buttons.len();
+        if count < 2 {
+            return;
+        }
+        modal.button_selection =
+            (modal.button_selection as isize + offset).rem_euclid(count as isize) as usize;
     }
 
     fn note_comparison_ready(&mut self) {
@@ -1157,6 +1230,59 @@ impl App {
         self.last_commit_click = None;
         self.last_code_click = None;
         if self.modal.is_some() {
+        if self.confirm_rerun_modal_open() {
+            match code {
+                KeyCode::Left | KeyCode::BackTab => self.move_modal_button_selection(-1),
+                KeyCode::Right | KeyCode::Tab => self.move_modal_button_selection(1),
+                KeyCode::Enter => {
+                    let action = self
+                        .modal
+                        .as_ref()
+                        .and_then(|modal| {
+                            modal
+                                .buttons
+                                .get(modal.button_selection)
+                                .map(|button| button.action)
+                        })
+                        .unwrap_or(crate::ModalAction::ConfirmRerun);
+                    self.modal = None;
+                    if action == ModalAction::ConfirmRerun {
+                        self.begin_review_confirmed(repo);
+                    }
+                }
+                KeyCode::Esc => self.modal = None,
+                _ => {}
+            }
+            return Ok(false);
+        }
+        if self.review_comparison_modal_open() {
+            match code {
+                KeyCode::Esc => self.modal = None,
+                KeyCode::Char('r') => self.open_findings_modal(),
+                KeyCode::Up => {
+                    if let Some(modal) = &mut self.modal {
+                        modal.scroll = modal.scroll.saturating_sub(1);
+                    }
+                }
+                KeyCode::Down => {
+                    if let Some(modal) = &mut self.modal {
+                        modal.scroll = modal.scroll.saturating_add(1);
+                    }
+                }
+                KeyCode::PageUp => {
+                    if let Some(modal) = &mut self.modal {
+                        modal.scroll = modal.scroll.saturating_sub(10);
+                    }
+                }
+                KeyCode::PageDown => {
+                    if let Some(modal) = &mut self.modal {
+                        modal.scroll = modal.scroll.saturating_add(10);
+                    }
+                }
+                _ => {}
+            }
+            return Ok(false);
+        }
             if self.failure_modal_open() {
                 match code {
                     KeyCode::Esc => self.modal = None,
@@ -1382,6 +1508,13 @@ impl App {
             return Ok(());
         }
 
+        let button_action = if self.modal.is_some()
+            && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+        {
+            self.modal_button_at(areas.content, x, y)
+        } else {
+            None
+        };
         if let Some(modal) = &mut self.modal {
             if matches!(
                 mouse.kind,
@@ -1394,6 +1527,11 @@ impl App {
                     MouseEventKind::ScrollDown => modal.scroll.saturating_add(1),
                     _ => modal.scroll,
                 };
+            } else if button_action.is_some() {
+                self.modal = None;
+                if let Some(ModalAction::ConfirmRerun) = button_action {
+                    self.begin_review_confirmed(repo);
+                }
             } else if mouse.kind == MouseEventKind::Down(MouseButton::Left)
                 && modal
                     .close_button
@@ -2642,6 +2780,22 @@ fn modal_close_rect(area: Rect) -> Option<Rect> {
     })
 }
 
+/// Screen rect of a modal's action-button footer row (all buttons
+/// share the centered line), when the modal has buttons.
+fn modal_button_rect(area: Rect) -> Option<Rect> {
+    let inner = Block::default()
+        .borders(Borders::ALL)
+        .inner(modal_rect(area));
+    if inner.width < 1 || inner.height < 1 {
+        return None;
+    }
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .split(inner);
+    Some(rows[1])
+}
+
 fn draw(frame: &mut ratatui::Frame<'_>, app: &mut App) {
     let header_height = pr_header_height(app);
     if frame.area().height < MIN_TERMINAL_HEIGHT + header_height {
@@ -2753,6 +2907,8 @@ fn draw_status_line(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
         "↑/↓ select profile · Enter apply · Esc cancel".into()
     } else if app.selector.is_some() {
         "↑/↓ select PR · Enter review · Esc cancel".into()
+    } else if app.confirm_rerun_modal_open() {
+        "←/→ select button · Enter press · Esc cancel · Ctrl+C quit".into()
     } else if !app.mouse_capture {
         "terminal selection mode · drag to select, copy as usual · m re-enable mouse · Ctrl+C quit"
             .into()
@@ -3086,7 +3242,8 @@ fn draw_modal(frame: &mut ratatui::Frame<'_>, modal: &Modal, area: Rect) {
         .title(format!(" {} ", modal.title));
     frame.render_widget(block.clone(), popup);
     let inner = block.inner(popup);
-    let (message_area, close_area) = if modal.close_button {
+    let has_footer = modal.close_button || !modal.buttons.is_empty();
+    let (message_area, footer_area) = if has_footer {
         let rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(1), Constraint::Length(1)])
@@ -3100,11 +3257,43 @@ fn draw_modal(frame: &mut ratatui::Frame<'_>, modal: &Modal, area: Rect) {
         .wrap(Wrap { trim: false })
         .scroll((modal.scroll, 0));
     frame.render_widget(message, message_area);
-    if let Some(close_area) = close_area {
-        let close = Paragraph::new("[Close]")
-            .alignment(Alignment::Right)
-            .style(Style::default().fg(Color::White).bg(MODAL_BACKGROUND));
-        frame.render_widget(close, close_area);
+    if let Some(footer) = footer_area {
+        if !modal.buttons.is_empty() {
+            let line = Line::from(
+                modal
+                    .buttons
+                    .iter()
+                    .enumerate()
+                    .map(|(index, button)| {
+                        let focused = index == modal.button_selection;
+                        Span::styled(
+                            format!("[ {} ]", button.label),
+                            Style::default()
+                                .fg(if focused {
+                                    Color::LightYellow
+                                } else {
+                                    Color::White
+                                })
+                                .bg(if focused {
+                                    Color::Cyan
+                                } else {
+                                    MODAL_BACKGROUND
+                                })
+                                .add_modifier(Modifier::BOLD),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            let buttons = Paragraph::new(line)
+                .alignment(Alignment::Right)
+                .style(Style::default().bg(MODAL_BACKGROUND));
+            frame.render_widget(buttons, footer);
+        } else if modal.close_button {
+            let close = Paragraph::new("[Close]")
+                .alignment(Alignment::Right)
+                .style(Style::default().fg(Color::White).bg(MODAL_BACKGROUND));
+            frame.render_widget(close, footer);
+        }
     }
 }
 

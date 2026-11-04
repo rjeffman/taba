@@ -23,6 +23,8 @@ use crate::{App, Modal, Pane, PrData};
 pub const FINDINGS_MODAL_PREFIX: &str = "Review findings";
 pub const PROGRESS_MODAL_PREFIX: &str = "Review in progress";
 pub const FAILURE_MODAL_PREFIX: &str = "Review diagnostics";
+pub const CONFIRM_RERUN_MODAL_PREFIX: &str = "Cached review";
+pub const REVIEW_COMPARISON_MODAL_PREFIX: &str = "Review comparison";
 const REPORT_FILE_NAME: &str = "code-review-report.md";
 const DIAGNOSTICS_FILE_NAME: &str = "code-review-diagnostics.md";
 /// Key under which the synthesizer reports live token usage.
@@ -72,6 +74,9 @@ pub struct ReviewState {
     pub from_cache: bool,
     /// Cache key of the running review; used to persist the report.
     cache_key: Option<String>,
+    /// The cached report a confirmed re-review replaces; drives the
+    /// differences highlighted after the new review finishes.
+    previous_report: Option<reviewer::Report>,
     /// Sanitized request/config context captured for a failed review.
     diagnostic_context: Option<String>,
     /// Full failure report, excluding prompts, diffs, and credential values.
@@ -138,7 +143,7 @@ impl ReviewState {
         self.status = ReviewStatus::Running;
         self.from_cache = false;
         self.cache_key = cache_key;
-        self.findings.clear();
+        self.previous_report = None;
         self.questions.clear();
         self.summary.clear();
         self.usage.clear();
@@ -329,6 +334,14 @@ impl ReviewState {
                                 Some(report.verdict),
                                 report.render_markdown(),
                             );
+                            // When this run replaces a cached review,
+                            // keep the old report for the comparison.
+                            if self.previous_report.is_none()
+                                && let Some(key) = self.cache_key.clone()
+                                && let Some((previous, _)) = load_review_cache(&key)
+                            {
+                                self.previous_report = Some(previous);
+                            }
                             // Best-effort persistence for future sessions.
                             if let Some(key) = self.cache_key.clone() {
                                 save_review_cache(&key, report, &self.report_markdown);
@@ -579,6 +592,107 @@ impl ReviewState {
             Entry::Finding(finding) => matches_path(&finding.file),
             Entry::Question(question) => question.file.as_deref().is_some_and(matches_path),
         })
+    }
+
+    /// Differences between the previous (cached) report and the current
+    /// results, for the post-rerun comparison modal. Findings and
+    /// questions are matched by (file, line, title, severity); anything
+    /// unmatched in the new report is new, anything unmatched in the old
+    /// one is gone.
+    pub fn comparison_message(&self) -> Option<String> {
+        let previous = self.previous_report.as_ref()?;
+        let finding_key = |f: &Finding| {
+            format!("{}:{}:{}:{}", f.file, f.line, f.title, f.severity.as_str())
+        };
+        let question_key = |q: &Question| {
+            format!(
+                "{}:{}:{}:question",
+                q.file.as_deref().unwrap_or(""),
+                q.line.unwrap_or(0),
+                q.title
+            )
+        };
+
+        let old_findings: Vec<String> = previous.findings.iter().map(finding_key).collect();
+        let new_findings: Vec<String> = self.findings.iter().map(finding_key).collect();
+        let old_questions: Vec<String> = previous.questions.iter().map(question_key).collect();
+        let new_questions: Vec<String> = self.questions.iter().map(question_key).collect();
+
+        let added_findings: Vec<&Finding> = self
+            .findings
+            .iter()
+            .filter(|f| !old_findings.contains(&finding_key(f)))
+            .collect();
+        let removed_findings: Vec<&Finding> = previous
+            .findings
+            .iter()
+            .filter(|f| !new_findings.contains(&finding_key(f)))
+            .collect();
+        let added_questions: Vec<&Question> = self
+            .questions
+            .iter()
+            .filter(|q| !old_questions.contains(&question_key(q)))
+            .collect();
+        let removed_questions: Vec<&Question> = previous
+            .questions
+            .iter()
+            .filter(|q| !new_questions.contains(&question_key(q)))
+            .collect();
+
+        let mut out = String::from("Changes since the previous review\n\n");
+        out.push_str(&format!(
+            "Findings: {} before → {} now (+{} new, -{} gone)\n",
+            previous.findings.len(),
+            self.findings.len(),
+            added_findings.len(),
+            removed_findings.len()
+        ));
+        out.push_str(&format!(
+            "Questions: {} before → {} now (+{} new, -{} gone)\n",
+            previous.questions.len(),
+            self.questions.len(),
+            added_questions.len(),
+            removed_questions.len()
+        ));
+
+        for finding in &added_findings {
+            out.push_str(&format!(
+                "\n+ [{}] {} ({}:{})",
+                finding.severity, finding.title, finding.file, finding.line
+            ));
+        }
+        for finding in &removed_findings {
+            out.push_str(&format!(
+                "\n- [{}] {} ({}:{})",
+                finding.severity, finding.title, finding.file, finding.line
+            ));
+        }
+        for question in &added_questions {
+            out.push_str(&format!(
+                "\n+ [question] {} ({}:{})",
+                question.title,
+                question.file.as_deref().unwrap_or("?"),
+                question.line.unwrap_or(0)
+            ));
+        }
+        for question in &removed_questions {
+            out.push_str(&format!(
+                "\n- [question] {} ({}:{})",
+                question.title,
+                question.file.as_deref().unwrap_or("?"),
+                question.line.unwrap_or(0)
+            ));
+        }
+
+        if added_findings.is_empty()
+            && removed_findings.is_empty()
+            && added_questions.is_empty()
+            && removed_questions.is_empty()
+        {
+            out.push_str("\n\nNo differences: the review results are identical.");
+        }
+        out.push_str("\n\nEsc close · r full results");
+        Some(out)
     }
 
     /// Number of agent angles running in this review (disabled angles
@@ -1051,6 +1165,38 @@ impl App {
         if self.review.is_running() {
             return;
         }
+        // A cached review for this target exists: confirm before
+        // re-running (the confirmation branch in handle_key proceeds).
+        let key = review_cache_key(repo, self.pr.as_ref());
+        if let Some((report, _)) = load_review_cache(&key)
+            && !self.confirm_rerun_modal_open()
+        {
+            let (findings, questions) = (report.findings.len(), report.questions.len());
+            self.modal = Some(Modal {
+                title: format!("{} · re-run review?", CONFIRM_RERUN_MODAL_PREFIX),
+                message: format!(
+                    "A cached review exists for this target with {findings} finding(s) \
+                     and {questions} question(s).\n\nRe-running the review replaces the \
+                     cached results and shows the differences."
+                ),
+                scroll: 0,
+                close_button: false,
+                no_scroll: false,
+                labels: Vec::new(),
+                buttons: vec![
+                    crate::ModalButton {
+                        label: "Re-run review".to_owned(),
+                        action: crate::ModalAction::ConfirmRerun,
+                    },
+                    crate::ModalButton {
+                        label: "Keep cached results".to_owned(),
+                        action: crate::ModalAction::Dismiss,
+                    },
+                ],
+                button_selection: 0,
+            });
+            return;
+        }
         self.review.diagnostic_context =
             Some(self.diagnostic_context(repo, None, 0, 0, None, None));
         self.review.diagnostic_report = None;
@@ -1058,6 +1204,51 @@ impl App {
         if let Err(err) = self.begin_review(repo) {
             self.record_review_failure(format!("{err:#}"));
         }
+    }
+
+    /// Whether the cached-review confirmation modal is open.
+    pub(crate) fn confirm_rerun_modal_open(&self) -> bool {
+        self.modal
+            .as_ref()
+            .is_some_and(|modal| modal.title.starts_with(CONFIRM_RERUN_MODAL_PREFIX))
+    }
+
+    /// Start the review unconditionally, bypassing the cached-review
+    /// confirmation (the user confirmed the re-run). Failures surface
+    /// through the diagnostics modal like a direct start.
+    pub(crate) fn begin_review_confirmed(&mut self, repo: &Repository) {
+        self.review.diagnostic_context =
+            Some(self.diagnostic_context(repo, None, 0, 0, None, None));
+        self.review.diagnostic_report = None;
+        self.review.diagnostic_saved_to = None;
+        if let Err(err) = self.begin_review(repo) {
+            self.record_review_failure(format!("{err:#}"));
+        }
+    }
+
+    /// Whether the review-comparison modal is open.
+    pub(crate) fn review_comparison_modal_open(&self) -> bool {
+        self.modal
+            .as_ref()
+            .is_some_and(|modal| modal.title.starts_with(REVIEW_COMPARISON_MODAL_PREFIX))
+    }
+
+    /// Open the comparison between the just-finished re-review and the
+    /// cached report it replaced.
+    fn open_review_comparison_modal(&mut self) {
+        let Some(message) = self.review.comparison_message() else {
+            return;
+        };
+        self.modal = Some(Modal {
+            title: format!("{REVIEW_COMPARISON_MODAL_PREFIX} · {}", self.review.scope),
+            message,
+            scroll: 0,
+            close_button: true,
+            no_scroll: false,
+            labels: Vec::new(),
+            buttons: Vec::new(),
+            button_selection: 0,
+        });
     }
 
     /// Restore the cached review for the current target (HEAD commit or
@@ -1171,6 +1362,8 @@ impl App {
             close_button: true,
             no_scroll: true,
             labels: Vec::new(),
+            buttons: Vec::new(),
+            button_selection: 0,
         });
         std::thread::spawn(move || {
             let _ = reviewer::run_review(&request, Some(&sender));
@@ -1184,7 +1377,14 @@ impl App {
     pub fn poll_review(&mut self) {
         let terminal = self.review.poll();
         match terminal {
-            Some(ReviewEvent::Finished { .. }) => self.open_findings_modal(),
+            Some(ReviewEvent::Finished { .. }) => {
+                if self.review.previous_report.is_some() {
+                    // A confirmed re-run: show what changed vs the cache.
+                    self.open_review_comparison_modal();
+                } else {
+                    self.open_findings_modal();
+                }
+            }
             Some(ReviewEvent::Failed { error }) => self.record_review_failure(error),
             _ if self.progress_modal_open() => {
                 if let Some(modal) = &mut self.modal {
@@ -1233,6 +1433,8 @@ impl App {
             close_button: true,
             no_scroll: false,
             labels: Vec::new(),
+            buttons: Vec::new(),
+            button_selection: 0,
         });
     }
 
@@ -1485,6 +1687,8 @@ impl App {
             close_button: true,
             no_scroll: false,
             labels: self.review.verdict_label().into_iter().collect(),
+            buttons: Vec::new(),
+            button_selection: 0,
         });
     }
 
@@ -1608,7 +1812,12 @@ impl App {
 mod tests {
     use super::*;
     use crate::{App, PrFile};
+    use crossterm::event::KeyCode;
     use reviewer::llm::{LlmClient, LlmConfig, LlmError, Transport};
+
+    /// Serializes tests that mutate process-global state (the working
+    /// directory and the cache-home override).
+    static GLOBAL_STATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     struct TempRepo {
         path: std::path::PathBuf,
@@ -1748,6 +1957,8 @@ mod tests {
             close_button: true,
             no_scroll: true,
             labels: Vec::new(),
+            buttons: Vec::new(),
+            button_selection: 0,
         });
         sender
             .send(ReviewEvent::Started { files: 2, hunks: 3 })
@@ -1938,6 +2149,7 @@ mod tests {
 
     #[test]
     fn review_scope_and_status_flow() {
+        let _global = GLOBAL_STATE.lock().unwrap();
         let (_temp, repo) = test_repo();
         let mut app = App::new(&repo, None, None).unwrap();
         app.move_selection(1, &repo).unwrap(); // STAGED has the change
@@ -2358,7 +2570,92 @@ mod tests {
     }
 
     #[test]
+    fn auto_review_with_cached_pr_review_asks_confirmation() {
+        let _global = GLOBAL_STATE.lock().unwrap();
+        let cache_home = std::env::temp_dir().join(format!(
+            "cr-tui-auto-home-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&cache_home).unwrap();
+        CACHE_HOME_OVERRIDE
+            .lock()
+            .unwrap()
+            .replace(cache_home.clone());
+        let (temp, repo) = test_repo();
+
+        // A PR with a cached review (keyed by pr-<head sha>).
+        let pr = PrData {
+            owner: "o".to_owned(),
+            repository: "r".to_owned(),
+            head_sha: "abcdefabcdefabcdefabcdefabcdefabcdefabcd".to_owned(),
+            base_sha: "b".to_owned(),
+            title: "T".to_owned(),
+            author: "a".to_owned(),
+            created_at: "2026-01-01".to_owned(),
+            url: "https://github.com/o/r/pull/1".to_owned(),
+            commits: vec![crate::PrCommit {
+                sha: "abcdefabcdefabcdefabcdefabcdefabcdefabcd".to_owned(),
+                message: "subject\n\nbody".to_owned(),
+            }],
+            files: vec![test_pr_file("src/a.c", "@@ -1,1 +1,1 @@\n-a\n+b\n")],
+            labels: Vec::new(),
+            comments: Default::default(),
+            review_comments: Default::default(),
+            review_comment_counts: Default::default(),
+            client: reqwest::blocking::Client::new(),
+        };
+        let key = review_cache_key(&repo, Some(&pr));
+        assert!(key.starts_with("pr-"), "PR reviews key by head sha: {key}");
+        let cached = reviewer::Report {
+            verdict: reviewer::ReviewVerdict::ApproveMerge,
+            summary: "cached".to_owned(),
+            findings: Vec::new(),
+            questions: Vec::new(),
+            checks_not_performed: Vec::new(),
+            metadata: reviewer::ReviewMetadata {
+                agent: "reviewer".to_owned(),
+                model: "test-model".to_owned(),
+                config_source: None,
+            },
+            usage: Vec::new(),
+        };
+        save_review_cache(&key, &cached, "# old");
+
+        // The `--review` startup sequence: PR data loads, entries
+        // rebuild, the cache restores, and the auto-start runs through
+        // the same gated start_review — so it must confirm, not run.
+        let mut app = App::new(&repo, None, None).unwrap();
+        app.pr = Some(pr);
+        app.rebuild_entries(&repo).unwrap();
+        app.restore_cached_review(&repo);
+        assert!(app.review.from_cache);
+        app.start_review(&repo);
+        assert!(
+            app.confirm_rerun_modal_open(),
+            "--review auto-start must confirm when a cached review exists"
+        );
+        assert!(!app.review.is_running());
+        let message = app.modal.as_ref().unwrap().message.clone();
+        assert!(message.contains("0 finding(s) and 0 question(s)"), "{message}");
+
+        // Esc keeps the cached results; nothing runs.
+        app.handle_key(KeyCode::Esc, &repo).unwrap();
+        assert!(app.modal.is_none());
+        assert!(!app.review.is_running());
+
+        // Cleanup.
+        CACHE_HOME_OVERRIDE.lock().unwrap().take();
+        let _ = std::fs::remove_dir_all(&cache_home);
+        drop(temp);
+    }
+
+    #[test]
     fn cached_review_round_trips_and_marks_lines() {
+        let _global = GLOBAL_STATE.lock().unwrap();
         // Isolate the cache directory so the test never touches the
         // real $HOME.
         let cache_home = std::env::temp_dir().join(format!(
@@ -2476,6 +2773,245 @@ mod tests {
         if let Some(root) = override_root {
             let _ = std::fs::remove_dir_all(&root);
         }
+        drop(temp);
+    }
+
+    #[test]
+    fn rerun_with_cache_asks_confirmation_and_compares_results() {
+        let _global = GLOBAL_STATE.lock().unwrap();
+        // Run from the temporary repository so `reviewer.toml` discovery
+        // cannot pick up a configuration file from the working tree.
+        let original_dir = std::env::current_dir().unwrap();
+        let cache_home = std::env::temp_dir().join(format!(
+            "cr-tui-cmp-home-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&cache_home).unwrap();
+        CACHE_HOME_OVERRIDE
+            .lock()
+            .unwrap()
+            .replace(cache_home.clone());
+        let (temp, repo) = test_repo();
+        let key = review_cache_key(&repo, None);
+
+        // A cached review with one finding and one question.
+        let cached = reviewer::Report {
+            verdict: reviewer::ReviewVerdict::RequestChanges,
+            summary: "cached".to_owned(),
+            findings: vec![Finding {
+                title: "Old defect".to_owned(),
+                severity: Severity::High,
+                confidence: reviewer::Confidence::High,
+                file: "tracked.txt".to_owned(),
+                line: 1,
+                category: reviewer::FindingCategory::CausedByPatch,
+                rationale: "r".to_owned(),
+                reproducer: None,
+                problem: "p".to_owned(),
+                impact: "i".to_owned(),
+                evidence: "committed version".to_owned(),
+                recommendation: None,
+                sources: vec!["correctness".to_owned()],
+                patch: None,
+            }],
+            questions: vec![Question {
+                title: "Old question".to_owned(),
+                file: Some("tracked.txt".to_owned()),
+                line: Some(1),
+                rationale: None,
+                problem: "q".to_owned(),
+            }],
+            checks_not_performed: Vec::new(),
+            metadata: reviewer::ReviewMetadata {
+                agent: "reviewer".to_owned(),
+                model: "test-model".to_owned(),
+                config_source: None,
+            },
+            usage: Vec::new(),
+        };
+        save_review_cache(&key, &cached, "# old");
+
+        // Requesting a review with a cache in place asks for
+        // confirmation instead of starting.
+        std::env::set_current_dir(repo.workdir().unwrap()).unwrap();
+        let mut app = App::new(&repo, None, None).unwrap();
+        app.move_selection(1, &repo).unwrap(); // STAGED
+        app.start_review(&repo);
+        assert!(app.confirm_rerun_modal_open(), "confirmation modal must open");
+        assert!(!app.review.is_running());
+        let message = app.modal.as_ref().unwrap().message.clone();
+        assert!(message.contains("Re-running the review replaces"), "{message}");
+
+        // The modal carries two buttons: re-run (focused by default)
+        // and keep-cached.
+        {
+            let modal = app.modal.as_ref().unwrap();
+            assert_eq!(modal.buttons.len(), 2);
+            assert_eq!(modal.button_selection, 0);
+            assert_eq!(modal.buttons[0].label, "Re-run review");
+            assert_eq!(modal.buttons[1].label, "Keep cached results");
+        }
+        // Arrow keys move the focus and wrap around.
+        app.handle_key(KeyCode::Left, &repo).unwrap();
+        assert_eq!(app.modal.as_ref().unwrap().button_selection, 1);
+        app.handle_key(KeyCode::Right, &repo).unwrap();
+        assert_eq!(app.modal.as_ref().unwrap().button_selection, 0);
+
+        // Buttons render in the modal footer.
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &mut app)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("Re-run review"), "button must render: {text}");
+        assert!(text.contains("Keep cached results"), "button must render: {text}");
+        assert!(text.contains("[ Re-run review ]"), "bracket-wrapped: {text}");
+        assert!(text.contains("[ Keep cached results ]"), "bracket-wrapped: {text}");
+        // Styling: focused = cyan background/bright yellow text,
+        // unfocused = no background/bright white text.
+        let areas = crate::ui_areas(ratatui::layout::Rect::new(0, 0, 80, 24), 0);
+        let button_row = crate::modal_button_rect(areas.content).unwrap();
+        let modal = app.modal.as_ref().unwrap();
+        let total: usize = modal
+            .buttons
+            .iter()
+            .map(|button| button.label.chars().count() + 4)
+            .sum();
+        let start = button_row.x as isize + button_row.width as isize - total as isize;
+        {
+            let buffer = terminal.backend().buffer();
+            let focused_cell = &buffer[(start as u16, button_row.y)];
+            assert_eq!(focused_cell.fg, Color::LightYellow, "focused fg");
+            assert_eq!(focused_cell.bg, Color::Cyan, "focused bg");
+            let first_width = modal.buttons[0].label.chars().count() + 4;
+            let unfocused_cell = &buffer[((start + first_width as isize) as u16, button_row.y)];
+            assert_eq!(unfocused_cell.fg, Color::White, "unfocused fg");
+            assert_eq!(
+                unfocused_cell.bg, Color::LightBlue,
+                "unselected button uses the dialog background"
+            );
+        }
+        // Clicking the focused button via the hit-test resolves its action.
+        let modal_rect = crate::modal_rect(areas.content);
+        assert!(button_row.y > modal_rect.y);
+        let click_x = (start + 1) as u16; // inside the first button's span
+        assert_eq!(
+            app.modal_button_at(areas.content, click_x, button_row.y),
+            Some(crate::ModalAction::ConfirmRerun),
+            "clicking the first button must resolve to the re-run action"
+        );
+        assert!(
+            app.modal_button_at(areas.content, button_row.x, button_row.y).is_none(),
+            "click left of the right-aligned buttons resolves no action"
+        );
+
+        // Esc declines: the modal closes and nothing runs.
+        app.handle_key(KeyCode::Esc, &repo).unwrap();
+        assert!(app.modal.is_none());
+        assert!(!app.review.is_running());
+
+        // Ask again, then confirm: the review runs.
+        app.start_review(&repo);
+        assert!(app.confirm_rerun_modal_open());
+        app.handle_key(KeyCode::Enter, &repo).unwrap();
+        // No provider is configured in the test environment, so the
+        // run either starts (worker in flight) or fails fast with the
+        // provider error — either way the confirmation was accepted.
+        assert!(
+            app.review.is_running()
+                || matches!(&app.review.status, ReviewStatus::Failed(error) if error.contains("provider")),
+            "status: {:?}",
+            app.review.status
+        );
+        assert!(!app.confirm_rerun_modal_open());
+
+        // Simulate the worker finishing with different results: the
+        // old finding is gone, a new one appeared, the question stays.
+        let new_report = reviewer::Report {
+            verdict: reviewer::ReviewVerdict::RequestChanges,
+            summary: "new".to_owned(),
+            findings: vec![Finding {
+                title: "New defect".to_owned(),
+                severity: Severity::Critical,
+                confidence: reviewer::Confidence::High,
+                file: "tracked.txt".to_owned(),
+                line: 2,
+                category: reviewer::FindingCategory::CausedByPatch,
+                rationale: "r".to_owned(),
+                reproducer: None,
+                problem: "p".to_owned(),
+                impact: "i".to_owned(),
+                evidence: "committed version".to_owned(),
+                recommendation: None,
+                sources: vec!["correctness".to_owned()],
+                patch: None,
+            }],
+            questions: vec![Question {
+                title: "Old question".to_owned(),
+                file: Some("tracked.txt".to_owned()),
+                line: Some(1),
+                rationale: None,
+                problem: "q".to_owned(),
+            }],
+            checks_not_performed: Vec::new(),
+            metadata: reviewer::ReviewMetadata {
+                agent: "reviewer".to_owned(),
+                model: "test-model".to_owned(),
+                config_source: None,
+            },
+            usage: Vec::new(),
+        };
+        app.review.restore_finished(
+            new_report.findings.clone(),
+            new_report.questions.clone(),
+            new_report.summary.clone(),
+            new_report.usage.clone(),
+            Some(new_report.verdict),
+            new_report.render_markdown(),
+        );
+        // Emulate the poll's Finished arm: the replaced cache was kept
+        // as the previous report for comparison.
+        app.review.previous_report = Some(cached);
+        app.open_review_comparison_modal();
+        assert!(app.review_comparison_modal_open());
+        let comparison = app.modal.as_ref().unwrap().message.clone();
+        assert!(
+            comparison
+                .contains("Findings: 1 before → 1 now (+1 new, -1 gone)"),
+            "{comparison}"
+        );
+        assert!(
+            comparison
+                .contains("Questions: 1 before → 1 now (+0 new, -0 gone)"),
+            "{comparison}"
+        );
+        assert!(
+            comparison.contains("+ [critical] New defect (tracked.txt:2)"),
+            "{comparison}"
+        );
+        assert!(
+            comparison.contains("- [high] Old defect (tracked.txt:1)"),
+            "{comparison}"
+        );
+
+        // 'r' switches to the full findings modal.
+        app.handle_key(KeyCode::Char('r'), &repo).unwrap();
+        assert!(app.review_modal_open());
+        assert!(!app.review_comparison_modal_open());
+
+        // Cleanup.
+        std::env::set_current_dir(original_dir).unwrap();
+        CACHE_HOME_OVERRIDE.lock().unwrap().take();
+        let _ = std::fs::remove_dir_all(&cache_home);
         drop(temp);
     }
 }
