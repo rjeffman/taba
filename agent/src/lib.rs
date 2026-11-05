@@ -23,7 +23,7 @@ pub use llm::{LlmClient, LlmConfig, LlmError, LlmOutput};
 pub use manifest::{Manifest, ProviderSummary};
 pub use report::{
     Confidence, Finding, FindingCategory, ModelUsage, Question, Report, ReviewMetadata,
-    ReviewVerdict, Severity,
+    ReviewVerdict, Severity, MACHINE_REPORT_MARKER, assemble_shareable, extract_report,
 };
 pub use synthesis::{SynthesisOutcome, pre_merge, run_synthesis};
 

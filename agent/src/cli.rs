@@ -240,7 +240,7 @@ fn run_inner(args: &Args) -> Result<i32, CliError> {
     let content = if args.format == "json" {
         outcome.report.render_json()
     } else {
-        outcome.report.render_markdown()
+        outcome.report.render_shareable_markdown()
     };
 
     match &args.output {

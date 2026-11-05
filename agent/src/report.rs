@@ -461,6 +461,45 @@ impl Report {
         }
         out
     }
+
+    /// Render the shareable markdown report: the human-readable
+    /// markdown followed by the embedded machine-readable JSON.
+    pub fn render_shareable_markdown(&self) -> String {
+        assemble_shareable(&self.render_markdown(), &self.render_json())
+    }
+}
+
+/// Marker comment identifying the embedded machine-readable report
+/// section in a shareable markdown file.
+pub const MACHINE_REPORT_MARKER: &str = "<!-- code-reviewer:report-v1 -->";
+
+/// Assemble a shareable markdown report: human-readable markdown
+/// followed by the machine-readable JSON embedded behind
+/// [`MACHINE_REPORT_MARKER`].
+pub fn assemble_shareable(markdown: &str, json: &str) -> String {
+    format!(
+        "{markdown}\n## Machine-Readable Report\n\n{MACHINE_REPORT_MARKER}\n\n```json\n{json}\n```\n"
+    )
+}
+
+/// Extract a [`Report`] from file contents: either raw JSON (as
+/// written by `--format json`) or markdown with an embedded
+/// machine-readable section.
+pub fn extract_report(text: &str) -> Option<Report> {
+    if let Ok(report) = serde_json::from_str::<Report>(text.trim()) {
+        return Some(report);
+    }
+    let marker = text.find(MACHINE_REPORT_MARKER)?;
+    let after_marker = &text[marker + MACHINE_REPORT_MARKER.len()..];
+    let json_start = after_marker.find("```json")? + "```json".len();
+    let json_body = &after_marker[json_start..];
+    // Streaming parse: JSON strings may contain "```" verbatim, so the
+    // closing fence cannot be located by search. The deserializer stops
+    // at the end of the first JSON value, ignoring the trailing fence.
+    serde_json::Deserializer::from_str(json_body.trim_start())
+        .into_iter::<Report>()
+        .next()?
+        .ok()
 }
 
 #[cfg(test)]
@@ -606,5 +645,67 @@ mod tests {
         assert_eq!(finding["confidence"], "medium");
         assert_eq!(finding["category"], "caused-by-patch");
         assert_eq!(json["metadata"]["agent"], "reviewer");
+    }
+
+    fn sample_report_with_fence_in_patch() -> Report {
+        Report {
+            verdict: ReviewVerdict::from_report(1, 1),
+            summary: "s".into(),
+            findings: vec![Finding {
+                title: "Fenced patch".into(),
+                severity: Severity::Medium,
+                confidence: Confidence::High,
+                file: "src/lib.rs".into(),
+                line: 7,
+                category: FindingCategory::CausedByPatch,
+                rationale: "why".into(),
+                reproducer: None,
+                problem: "p".into(),
+                impact: "i".into(),
+                evidence: "e".into(),
+                recommendation: None,
+                sources: vec![],
+                patch: Some("before\n```\npatch with a fence\n```\nafter\n".into()),
+            }],
+            questions: vec![Question {
+                title: "Is the flag documented?".into(),
+                file: Some("README.md".into()),
+                line: Some(3),
+                rationale: Some("why".into()),
+                problem: "q".into(),
+            }],
+            checks_not_performed: vec![],
+            metadata: ReviewMetadata {
+                agent: "reviewer".into(),
+                model: "none".into(),
+                config_source: None,
+            },
+            usage: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn shareable_markdown_round_trips_through_extract() {
+        let report = sample_report_with_fence_in_patch();
+        let shareable = report.render_shareable_markdown();
+        assert!(shareable.contains(MACHINE_REPORT_MARKER));
+        assert!(shareable.contains("```json"));
+        let extracted = extract_report(&shareable).expect("report extracts");
+        assert_eq!(extracted.findings, report.findings);
+        assert_eq!(extracted.questions, report.questions);
+        assert_eq!(extracted.verdict, report.verdict);
+    }
+
+    #[test]
+    fn extract_report_accepts_raw_json() {
+        let report = sample_report_with_fence_in_patch();
+        let extracted = extract_report(&report.render_json()).expect("raw json extracts");
+        assert_eq!(extracted.findings, report.findings);
+        assert_eq!(extracted.questions, report.questions);
+    }
+
+    #[test]
+    fn extract_report_rejects_plain_markdown() {
+        assert!(extract_report("just markdown").is_none());
     }
 }
