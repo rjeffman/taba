@@ -253,6 +253,8 @@ struct PrReviewComment {
 struct PrData {
     owner: String,
     repository: String,
+    /// PR number on GitHub; used to tag saved report file names.
+    number: u64,
     head_sha: String,
     base_sha: String,
     title: String,
@@ -2147,6 +2149,7 @@ fn fetch_pr_data(spec: &PrSpec) -> Result<PrData> {
     Ok(PrData {
         owner: spec.owner.clone(),
         repository: spec.repository.clone(),
+        number: spec.number,
         head_sha: pull.head.sha,
         base_sha: pull.base.sha,
         title: sanitize_terminal_text(&pull.title),
@@ -3823,6 +3826,7 @@ mod tests {
         let pr = PrData {
             owner: "owner".to_owned(),
             repository: "repo".to_owned(),
+            number: 1,
             head_sha: "head".to_owned(),
             base_sha: "base".to_owned(),
             title: "PR title".to_owned(),
@@ -4136,6 +4140,7 @@ mod tests {
             &repo,
             Some(PrData {
                 owner: "octocat".to_owned(),
+                number: 1,
                 repository: "hello-world".to_owned(),
                 head_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
                 base_sha: "fedcba9876543210fedcba9876543210fedcba98".to_owned(),

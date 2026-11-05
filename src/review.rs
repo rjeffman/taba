@@ -1808,7 +1808,7 @@ impl App {
             .workdir()
             .map(PathBuf::from)
             .unwrap_or_else(|| repo.path().to_path_buf());
-        let path = directory.join(REPORT_FILE_NAME);
+        let path = directory.join(self.report_file_name(repo));
         let contents =
             reviewer::assemble_shareable(&self.review.report_markdown, &self.review.report_json);
         std::fs::write(&path, contents)
@@ -1817,6 +1817,30 @@ impl App {
         Ok(())
     }
 
+    /// Report file name tagged with the reviewed target so reports for
+    /// different PRs or commits never overwrite each other:
+    /// `code-review-report-pr<number>-<short head sha>.md` in PR mode,
+    /// `code-review-report-<short HEAD sha>.md` for working-tree
+    /// reviews, and the plain name when the target cannot be resolved.
+    fn report_file_name(&self, repo: &Repository) -> String {
+        match self.pr.as_ref() {
+            Some(pr) => format!(
+                "code-review-report-pr{}-{}.md",
+                pr.number,
+                &pr.head_sha[..7.min(pr.head_sha.len())]
+            ),
+            None => {
+                let Some(commit) = repo
+                    .head()
+                    .ok()
+                    .and_then(|head| head.peel_to_commit().ok())
+                else {
+                    return REPORT_FILE_NAME.to_owned();
+                };
+                format!("code-review-report-{}.md", &commit.id().to_string()[..7])
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2549,7 +2573,16 @@ mod tests {
         app.review.report_markdown = "# Code Review\n".to_owned();
         app.review.report_json = r#"{"verdict":"request-changes","summary":"s","findings":[],"questions":[],"checks_not_performed":[],"metadata":{"agent":"reviewer","model":"none","config_source":null},"usage":[]}"#.to_owned();
         app.save_review_report(&repo).unwrap();
-        let path = temp.path().join(REPORT_FILE_NAME);
+        // Working-tree reviews tag the file with the HEAD commit.
+        let short_head = &repo
+            .head()
+            .unwrap()
+            .peel_to_commit()
+            .unwrap()
+            .id()
+            .to_string()[..7];
+        let file_name = format!("code-review-report-{short_head}.md");
+        let path = temp.path().join(&file_name);
         assert!(path.is_file());
         assert_eq!(app.review.saved_to.as_deref(), Some(path.to_str().unwrap()));
         let saved = std::fs::read_to_string(&path).unwrap();
@@ -2558,11 +2591,43 @@ mod tests {
     }
 
     #[test]
+    fn save_report_in_pr_mode_tags_pr_number_and_head() {
+        let (temp, repo) = test_repo();
+        let pr = PrData {
+            owner: "o".to_owned(),
+            repository: "r".to_owned(),
+            number: 42,
+            head_sha: "abcdefabcdefabcdefabcdefabcdefabcdefabcd".to_owned(),
+            base_sha: "b".to_owned(),
+            title: "T".to_owned(),
+            author: "a".to_owned(),
+            created_at: "2026-01-01".to_owned(),
+            url: "https://github.com/o/r/pull/42".to_owned(),
+            commits: Vec::new(),
+            files: Vec::new(),
+            labels: Vec::new(),
+            comments: Default::default(),
+            review_comments: Default::default(),
+            review_comment_counts: Default::default(),
+            client: reqwest::blocking::Client::new(),
+        };
+        let mut app = App::new(&repo, Some(pr), None).unwrap();
+        app.review.status = ReviewStatus::Finished;
+        app.review.report_markdown = "# Code Review\n".to_owned();
+        app.review.report_json = r#"{"verdict":"approve-merge","summary":"s","findings":[],"questions":[],"checks_not_performed":[],"metadata":{"agent":"reviewer","model":"none","config_source":null},"usage":[]}"#.to_owned();
+        app.save_review_report(&repo).unwrap();
+        let path = temp.path().join("code-review-report-pr42-abcdefa.md");
+        assert!(path.is_file(), "{} missing", path.display());
+        assert_eq!(app.review.saved_to.as_deref(), Some(path.to_str().unwrap()));
+    }
+
+    #[test]
     fn pr_diff_headers_wrap_github_patches() {
         let client = reqwest::blocking::Client::new();
         let pr = PrData {
             owner: "o".to_owned(),
             repository: "r".to_owned(),
+            number: 1,
             head_sha: "h".to_owned(),
             base_sha: "b".to_owned(),
             title: "T".to_owned(),
@@ -2606,6 +2671,7 @@ mod tests {
         let pr = PrData {
             owner: "o".to_owned(),
             repository: "r".to_owned(),
+            number: 7,
             head_sha: "abcdefabcdefabcdefabcdefabcdefabcdefabcd".to_owned(),
             base_sha: "b".to_owned(),
             title: "T".to_owned(),
