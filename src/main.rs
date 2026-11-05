@@ -3447,6 +3447,7 @@ fn run(
     pr_spec: Option<(RepoSpec, Option<u64>, Option<String>)>,
     auto_review: bool,
     profile: Option<String>,
+    import_report: Option<PathBuf>,
 ) -> Result<()> {
     let (_, height) = crossterm::terminal::size().context("could not determine terminal size")?;
     if height < MIN_TERMINAL_HEIGHT {
@@ -3456,6 +3457,9 @@ fn run(
     }
 
     let mut app = App::new(repo, None, profile)?;
+    if let Some(path) = &import_report {
+        app.import_report(path)?;
+    }
     match pr_spec {
         Some((repo_spec, Some(number), None)) => {
             let spec = parse_pr_spec(&repo_spec, &number.to_string())?;
@@ -3566,6 +3570,7 @@ fn main() -> Result<()> {
     let mut label = None;
     let mut profile = None;
     let mut auto_review = false;
+    let mut import_report: Option<PathBuf> = None;
     while let Some(argument) = args.next() {
         let value = argument.to_string_lossy().into_owned();
         if matches!(value.as_ref(), "-h" | "--help") {
@@ -3638,6 +3643,20 @@ fn main() -> Result<()> {
                 bail!("--profile may only be specified once");
             }
             profile = Some(name.to_owned());
+        } else if value == "--report" {
+            if import_report.is_some() {
+                bail!("--report may only be specified once");
+            }
+            let path = args.next().context("--report requires a file path")?;
+            import_report = Some(PathBuf::from(
+                path.to_str()
+                    .context("--report argument must be valid UTF-8")?,
+            ));
+        } else if let Some(path) = value.strip_prefix("--report=") {
+            if import_report.is_some() {
+                bail!("--report may only be specified once");
+            }
+            import_report = Some(PathBuf::from(path));
         } else if value == "--review" {
             auto_review = true;
         } else if value == "--" {
@@ -3680,11 +3699,17 @@ fn main() -> Result<()> {
     if auto_review && pr_number.is_none() {
         bail!("--review requires --pr NUM");
     }
+    if let Some(path) = &import_report
+        && !path.is_file()
+    {
+        bail!("--report file is not readable: {}", path.display());
+    }
     run(
         &repo,
         repo_spec.map(|repo| (repo, pr_number, label)),
         auto_review,
         profile,
+        import_report,
     )
 }
 
@@ -3701,6 +3726,7 @@ Options:
   --pr NUM             Review a specific pull request number
   --label LABEL        Select an open pull request by label (case-insensitive)
   --review             Start an AI code review once PR data is loaded (with --pr)
+  --report FILE        Load a previously saved review report (markdown with embedded JSON, or raw JSON)
   --profile NAME       Select a reviewer.toml profile (short: -p); P opens the selector in the TUI
   -h, --help           Print this help screen
   --                   End options before the repository path

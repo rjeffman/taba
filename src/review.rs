@@ -62,6 +62,8 @@ pub struct ReviewState {
     /// LLM usage per model, from the final report.
     pub usage: Vec<reviewer::ModelUsage>,
     pub report_markdown: String,
+    /// Machine-readable JSON of the finished report (`render_json`).
+    pub report_json: String,
     /// Selected entry (finding or question) in the results modal.
     pub findings_selection: usize,
     /// Whether the results modal shows the selected entry's detail
@@ -72,6 +74,9 @@ pub struct ReviewState {
     /// True when the shown results were restored from the local cache
     /// rather than produced by this run.
     pub from_cache: bool,
+    /// True when the shown results were imported from a shared report
+    /// file rather than produced by this run.
+    pub imported: bool,
     /// Cache key of the running review; used to persist the report.
     cache_key: Option<String>,
     /// The cached report a confirmed re-review replaces; drives the
@@ -142,12 +147,14 @@ impl ReviewState {
         self.scope = scope;
         self.status = ReviewStatus::Running;
         self.from_cache = false;
+        self.imported = false;
         self.cache_key = cache_key;
         self.previous_report = None;
         self.questions.clear();
         self.summary.clear();
         self.usage.clear();
         self.report_markdown.clear();
+        self.report_json.clear();
         self.detail_open = false;
         self.saved_to = None;
         self.diagnostic_context = None;
@@ -326,14 +333,8 @@ impl ReviewState {
                             };
                         }
                         ReviewEvent::Finished { report } => {
-                            self.restore_finished(
-                                report.findings.clone(),
-                                report.questions.clone(),
-                                report.summary.clone(),
-                                report.usage.clone(),
-                                Some(report.verdict),
-                                report.render_markdown(),
-                            );
+                            let report = report.clone();
+                            self.restore_finished(report.clone(), report.render_markdown());
                             // When this run replaces a cached review,
                             // keep the old report for the comparison.
                             if self.previous_report.is_none()
@@ -344,7 +345,7 @@ impl ReviewState {
                             }
                             // Best-effort persistence for future sessions.
                             if let Some(key) = self.cache_key.clone() {
-                                save_review_cache(&key, report, &self.report_markdown);
+                                save_review_cache(&key, &report, &self.report_markdown);
                             }
                             self.receiver = None;
                         }
@@ -376,20 +377,13 @@ impl ReviewState {
 
     /// Populate the finished state from a report's parts; used by both
     /// the live `Finished` event and cache restoration.
-    fn restore_finished(
-        &mut self,
-        findings: Vec<Finding>,
-        questions: Vec<Question>,
-        summary: String,
-        usage: Vec<reviewer::ModelUsage>,
-        verdict: Option<reviewer::ReviewVerdict>,
-        markdown: String,
-    ) {
-        self.findings = findings;
-        self.questions = questions;
-        self.summary = summary;
-        self.usage = usage;
-        self.verdict = verdict;
+    fn restore_finished(&mut self, report: reviewer::Report, markdown: String) {
+        self.report_json = report.render_json();
+        self.findings = report.findings;
+        self.questions = report.questions;
+        self.summary = report.summary;
+        self.usage = report.usage;
+        self.verdict = Some(report.verdict);
         self.report_markdown = markdown;
         self.status = ReviewStatus::Finished;
     }
@@ -777,6 +771,8 @@ impl ReviewState {
                 );
                 if self.from_cache {
                     text.push_str(" (cached)");
+                } else if self.imported {
+                    text.push_str(" (imported)");
                 }
                 if let Some(path) = &self.saved_to {
                     text.push_str(&format!(" · report saved: {path}"));
@@ -1268,15 +1264,26 @@ impl App {
         };
         self.review.cache_key = Some(key);
         self.review.scope = scope;
-        self.review.restore_finished(
-            report.findings,
-            report.questions,
-            report.summary,
-            report.usage,
-            Some(report.verdict),
-            markdown,
-        );
+        self.review.restore_finished(report, markdown);
         self.review.from_cache = true;
+    }
+
+    /// Load a shared review report file (markdown with embedded JSON,
+    /// or raw JSON) so its findings/questions and markers show without
+    /// re-running the review. An import is not the user's cache: no
+    /// cache key is set, so Ctrl+R re-runs without confirmation.
+    pub fn import_report(&mut self, path: &Path) -> Result<()> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("could not read report {}", path.display()))?;
+        let Some(report) = reviewer::extract_report(&text) else {
+            bail!("no code-reviewer report found in {}", path.display());
+        };
+        let markdown = report.render_markdown();
+        self.review.scope = "IMPORTED REPORT".to_owned();
+        self.review.cache_key = None;
+        self.review.restore_finished(report, markdown);
+        self.review.imported = true;
+        Ok(())
     }
 
     fn begin_review(&mut self, repo: &Repository) -> Result<()> {
@@ -1791,7 +1798,8 @@ impl App {
         Ok(())
     }
 
-    /// Save the Markdown report next to the repository.
+    /// Save the shareable report (markdown with embedded
+    /// machine-readable JSON) next to the repository.
     pub fn save_review_report(&mut self, repo: &Repository) -> Result<()> {
         if self.review.report_markdown.is_empty() {
             return Ok(());
@@ -1801,11 +1809,14 @@ impl App {
             .map(PathBuf::from)
             .unwrap_or_else(|| repo.path().to_path_buf());
         let path = directory.join(REPORT_FILE_NAME);
-        std::fs::write(&path, &self.review.report_markdown)
+        let contents =
+            reviewer::assemble_shareable(&self.review.report_markdown, &self.review.report_json);
+        std::fs::write(&path, contents)
             .with_context(|| format!("could not write {}", path.display()))?;
         self.review.saved_to = Some(path.display().to_string());
         Ok(())
     }
+
 }
 
 #[cfg(test)]
@@ -2536,10 +2547,14 @@ mod tests {
         let mut app = App::new(&repo, None, None).unwrap();
         app.review.status = ReviewStatus::Finished;
         app.review.report_markdown = "# Code Review\n".to_owned();
+        app.review.report_json = r#"{"verdict":"request-changes","summary":"s","findings":[],"questions":[],"checks_not_performed":[],"metadata":{"agent":"reviewer","model":"none","config_source":null},"usage":[]}"#.to_owned();
         app.save_review_report(&repo).unwrap();
         let path = temp.path().join(REPORT_FILE_NAME);
         assert!(path.is_file());
         assert_eq!(app.review.saved_to.as_deref(), Some(path.to_str().unwrap()));
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains(reviewer::MACHINE_REPORT_MARKER));
+        assert!(reviewer::extract_report(&saved).is_some());
     }
 
     #[test]
@@ -2777,6 +2792,88 @@ mod tests {
     }
 
     #[test]
+    fn import_report_restores_findings_and_markers() {
+        // No cwd or cache override is mutated; the report file lives in
+        // the system temp dir, so no GLOBAL_STATE lock is needed.
+        let (temp, repo) = test_repo();
+        let report = reviewer::Report {
+            verdict: reviewer::ReviewVerdict::RequestChanges,
+            summary: "One defect.".to_owned(),
+            findings: vec![Finding {
+                title: "Tracked rewrite".to_owned(),
+                severity: Severity::High,
+                confidence: reviewer::Confidence::High,
+                file: "tracked.txt".to_owned(),
+                line: 1,
+                category: reviewer::FindingCategory::CausedByPatch,
+                rationale: "reasoning".to_owned(),
+                reproducer: None,
+                problem: "p".to_owned(),
+                impact: "i".to_owned(),
+                evidence: "committed version".to_owned(),
+                recommendation: Some("r".to_owned()),
+                sources: vec!["correctness".to_owned()],
+                patch: None,
+            }],
+            questions: vec![Question {
+                title: "Why?".to_owned(),
+                file: Some("tracked.txt".to_owned()),
+                line: Some(1),
+                rationale: None,
+                problem: "q".to_owned(),
+            }],
+            checks_not_performed: Vec::new(),
+            metadata: reviewer::ReviewMetadata {
+                agent: "reviewer".to_owned(),
+                model: "test-model".to_owned(),
+                config_source: None,
+            },
+            usage: Vec::new(),
+        };
+        let path = std::env::temp_dir().join(format!(
+            "cr-tui-shared-report-{}-{}.md",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, report.render_shareable_markdown()).unwrap();
+
+        let mut app = App::new(&repo, None, None).unwrap();
+        app.move_selection(1, &repo).unwrap(); // STAGED: rows exist
+        app.import_report(&path).unwrap();
+        assert!(matches!(app.review.status, ReviewStatus::Finished));
+        assert!(app.review.imported);
+        assert!(!app.review.from_cache);
+        assert!(app.review.status_line().unwrap().contains("(imported)"));
+        assert!(!app.review.entries_at("tracked.txt", Some(1)).is_empty());
+        app.open_findings_modal();
+        assert!(app.review.modal_message().contains("Tracked rewrite"));
+        assert!(!app.confirm_rerun_modal_open());
+
+        // Error path: a file without a report fails loudly.
+        let plain = std::env::temp_dir().join(format!(
+            "cr-tui-plain-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&plain, "just some notes").unwrap();
+        let error = app.import_report(&plain).unwrap_err().to_string();
+        assert!(
+            error.contains("no code-reviewer report found"),
+            "{error}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&plain);
+        drop(temp);
+    }
+
+    #[test]
     fn rerun_with_cache_asks_confirmation_and_compares_results() {
         let _global = GLOBAL_STATE.lock().unwrap();
         // Run from the temporary repository so `reviewer.toml` discovery
@@ -2970,14 +3067,8 @@ mod tests {
             },
             usage: Vec::new(),
         };
-        app.review.restore_finished(
-            new_report.findings.clone(),
-            new_report.questions.clone(),
-            new_report.summary.clone(),
-            new_report.usage.clone(),
-            Some(new_report.verdict),
-            new_report.render_markdown(),
-        );
+        app.review
+            .restore_finished(new_report.clone(), new_report.render_markdown());
         // Emulate the poll's Finished arm: the replaced cache was kept
         // as the previous report for comparison.
         app.review.previous_report = Some(cached);
