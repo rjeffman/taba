@@ -1,23 +1,30 @@
-# code-reviewer
+# taba
 
-A small terminal UI for browsing a Git repository's current changes and commit history.
+AI code review with a terminal UI for browsing a Git repository's current changes and commit history — one command for both.
 
 ## Run
 
 ```sh
-cargo run --bin code-reviewer -- <REPOSITORY_PATH>
-cargo run --bin code-reviewer -- --repo OWNER/REPO --pr NUM <REPOSITORY_PATH>
-cargo run --bin code-reviewer -- --repo OWNER/REPO --label LABEL <REPOSITORY_PATH>
-cargo run --bin code-reviewer -- --help
+cargo run --bin taba -- <REPOSITORY_PATH>                              # review the current changes
+cargo run --bin taba -- --patch DIFF_FILE <REPOSITORY_PATH>            # review a diff file
+cargo run --bin taba -- --repo OWNER/REPO --pr NUM <REPOSITORY_PATH>   # review a pull request
+cargo run --bin taba -- --tui <REPOSITORY_PATH>                        # terminal UI
+cargo run --bin taba -- --tui --repo OWNER/REPO --pr NUM <REPOSITORY_PATH>
+cargo run --bin taba -- --tui --repo OWNER/REPO --label LABEL <REPOSITORY_PATH>
+cargo run --bin taba -- --help
 ```
 
-`REPOSITORY_PATH` is required and may be absolute or relative to the current directory. Starting without a path prints usage. `-h` and `--help` display the available options.
+`taba` wraps the former `reviewer` and `code-reviewer` commands: without `--tui` it runs an AI code review without any user interaction, and with `--tui` it starts the terminal UI. `REPOSITORY_PATH` is required in both modes and may be absolute or relative. The review target is selected by `--patch DIFF_FILE`, `--repo OWNER/REPO` with `--pr NUM` (both modes) or `--label LABEL` (a TUI selector), or — with no target option — the repository's current changes (staged, unstaged, and untracked). `--patch`, `--pr`, and `--label` are mutually exclusive. `--review` starts the review right away in the TUI instead of waiting for `Ctrl+R`: the `--pr` pull request once its data is loaded, the `--patch` diff, the pull request picked in the `--label` selector, or the current changes; headless mode always reviews, so `--review` is a no-op there.
 
-`-p NAME` / `--profile NAME` selects a `reviewer.toml` `[profiles.<name>]` entry at startup; inside the TUI, `P` opens a selector modal for the same choice (see Keys).
+Options shared by both modes: `-p`/`--profile`, `-c`/`--config`, `--base-url`, `-a`/`--agents`, `--repo`, `--pr`, `--patch`, `--review`, and `-h`/`--help`. TUI-only options (`--label`, `--report`) require `--tui`, and headless-only options (`--output`, `--format`, `--model`, `--manifest`, `--summary`) are rejected with `--tui`; both kinds of misuse exit `2`.
 
-`--report FILE` loads a previously saved review report — either one of the target-tagged `code-review-report-*.md` files written by `s` (markdown with the machine-readable JSON embedded behind a marker comment) or a raw JSON report from the headless `reviewer --format json` output — into the TUI without re-running the review: findings and questions restore, reviewed lines get the robot (`🤖`) markers where file paths match, `r` opens the findings modal, and the status line notes `(imported)`. An imported report does not touch the local cache; `Ctrl+R` starts a fresh review.
+The headless review writes its report to stdout, or to `--output FILE`, as markdown (`--format md`, the default) or machine-readable JSON (`--format json`); `--summary` prints a one-line verdict to stderr. Headless exit codes: `0` no findings, `1` findings, `2` invalid input (including a clean working tree), `3` runtime failure.
 
-`--repo OWNER/REPO --pr NUM` loads public pull-request commits, files, patches, labels, review comments, and base/head file contents from GitHub without authentication or external commands. In PR mode a bordered information pane titled "AI Assisted Review" sits above the other panes (light gray frame and title, never focusable) showing the PR title, author, creation date, labels, and URL in bright text colors; a fourth line summarizes the whole PR with the number of commits, files changed, and total additions/deletions. The URL line is clickable. `--repo OWNER/REPO --label LABEL` displays a selector of open pull requests with a case-insensitive matching label; selecting one starts PR review, while cancelling starts regular repository review. Adding `--review` to a `--pr` run starts an AI code review of the pull request as soon as its data is loaded. In PR mode the commit list shows PR commits instead of local history, with each commit's review-comment count; `UNSTAGED` and `STAGED` still reflect the local repository. Files, lines, and hunks with comments are marked with `💬`. Labels appear as colored badges in commit-message modals. Press `Enter` or double-click a marked source line to open its review-comment thread.
+`-p NAME` / `--profile NAME` selects a `reviewer.toml` `[profiles.<name>]` entry at startup; `-c FILE` / `--config FILE` reads the configuration from an explicit file in both modes. Inside the TUI, `P` opens a selector modal for the profile choice (see Keys).
+
+`--report FILE` loads a previously saved review report — either one of the target-tagged `code-review-report-*.md` files written by `s` (markdown with the machine-readable JSON embedded behind a marker comment) or a raw JSON report from the headless `taba --format json` output — into the TUI without re-running the review: findings and questions restore, reviewed lines get the robot (`🤖`) markers where file paths match, `r` opens the findings modal, and the status line notes `(imported)`. An imported report does not touch the local cache; `Ctrl+R` starts a fresh review.
+
+In TUI mode, `--repo OWNER/REPO --pr NUM` loads public pull-request commits, files, patches, labels, review comments, and base/head file contents from GitHub without authentication or external commands. In PR mode a bordered information pane titled "AI Assisted Review" sits above the other panes (light gray frame and title, never focusable) showing the PR title, author, creation date, labels, and URL in bright text colors; a fourth line summarizes the whole PR with the number of commits, files changed, and total additions/deletions. The URL line is clickable. `--repo OWNER/REPO --label LABEL` displays a selector of open pull requests with a case-insensitive matching label; selecting one starts PR review (and, with `--review`, its AI code review), while cancelling starts regular repository review. `--review` starts an AI code review right away: of the `--pr` pull request as soon as its data is loaded, of the `--patch` diff, or of the current changes. In PR mode the commit list shows PR commits instead of local history, with each commit's review-comment count; `UNSTAGED` and `STAGED` still reflect the local repository. Files, lines, and hunks with comments are marked with `💬`. Labels appear as colored badges in commit-message modals. Press `Enter` or double-click a marked source line to open its review-comment thread.
 
 The top pane always starts with `UNSTAGED` and `STAGED`, followed by local commits or PR commits from newest to oldest. The next row places the changed-file list beside a patch summary for the selected file. The patch summary shows hunk line ranges and added/deleted line counts, without patch contents. Below it, `Original` and `Modified` panes show the selected file side by side with syntax highlighting and synchronized scrolling. On commit or file selection, source text appears immediately and syntax highlighting updates in the background. Changed lines have dark red/green backgrounds. Press `Enter` in the commit list to show the selected commit message in a centered, scrollable modal; press `Esc` to dismiss it. Contextual navigation hints appear in the terminal's bottom status line.
 

@@ -1,11 +1,13 @@
 //! Multi-agent code reviewer library.
 //!
-//! Library surface shared by the `reviewer` binary and the
-//! `code-reviewer` TUI (`Ctrl+R` integration). Phase 3: bounded-parallel
-//! specialist fan-out over all angles, deterministic pre-merge, and a
-//! synthesizer pass whose output is mechanically validated.
+//! Library surface shared by the `taba` binary: the headless review
+//! CLI (`cli` module, `taba`'s default mode) and the TUI (`Ctrl+R`
+//! integration). Phase 3: bounded-parallel specialist fan-out over all
+//! angles, deterministic pre-merge, and a synthesizer pass whose output
+//! is mechanically validated.
 
 pub mod agents;
+pub mod cli;
 pub mod config;
 pub mod context;
 pub mod diff;

@@ -1001,7 +1001,10 @@ pub fn severity_color(severity: Severity) -> Color {
 /// Every local change in one diff: HEAD (or the empty tree before the
 /// first commit) against the working tree through the index, so both
 /// staged and unstaged changes — including untracked files — appear.
-fn worktree_unified_diff(repo: &Repository) -> Result<String> {
+/// The unified diff of every local change (staged and unstaged,
+/// including untracked files) against `HEAD` — the review target of a
+/// working-tree review.
+pub(crate) fn worktree_unified_diff(repo: &Repository) -> Result<String> {
     let head_tree = repo.head().ok().and_then(|head| head.peel_to_tree().ok());
     let mut options = git2::DiffOptions::new();
     options.include_untracked(true).recurse_untracked_dirs(true);
@@ -1009,7 +1012,9 @@ fn worktree_unified_diff(repo: &Repository) -> Result<String> {
     diff_to_text(&diff)
 }
 
-fn pr_unified_diff(pr: &PrData) -> Result<String> {
+/// The unified diff of a pull request: every file's GitHub patch
+/// wrapped in the file headers the diff parser expects.
+pub(crate) fn pr_unified_diff(pr: &PrData) -> Result<String> {
     let mut out = String::new();
     for file in &pr.files {
         let Some(patch) = &file.patch else { continue };
@@ -1163,35 +1168,38 @@ impl App {
         }
         // A cached review for this target exists: confirm before
         // re-running (the confirmation branch in handle_key proceeds).
-        let key = review_cache_key(repo, self.pr.as_ref());
-        if let Some((report, _)) = load_review_cache(&key)
-            && !self.confirm_rerun_modal_open()
-        {
-            let (findings, questions) = (report.findings.len(), report.questions.len());
-            self.modal = Some(Modal {
-                title: format!("{} · re-run review?", CONFIRM_RERUN_MODAL_PREFIX),
-                message: format!(
-                    "A cached review exists for this target with {findings} finding(s) \
-                     and {questions} question(s).\n\nRe-running the review replaces the \
-                     cached results and shows the differences."
-                ),
-                scroll: 0,
-                close_button: false,
-                no_scroll: false,
-                labels: Vec::new(),
-                buttons: vec![
-                    crate::ModalButton {
-                        label: "Re-run review".to_owned(),
-                        action: crate::ModalAction::ConfirmRerun,
-                    },
-                    crate::ModalButton {
-                        label: "Keep cached results".to_owned(),
-                        action: crate::ModalAction::Dismiss,
-                    },
-                ],
-                button_selection: 0,
-            });
-            return;
+        // `--patch` reviews are never cached, so they always run.
+        if self.patch.is_none() {
+            let key = review_cache_key(repo, self.pr.as_ref());
+            if let Some((report, _)) = load_review_cache(&key)
+                && !self.confirm_rerun_modal_open()
+            {
+                let (findings, questions) = (report.findings.len(), report.questions.len());
+                self.modal = Some(Modal {
+                    title: format!("{} · re-run review?", CONFIRM_RERUN_MODAL_PREFIX),
+                    message: format!(
+                        "A cached review exists for this target with {findings} finding(s) \
+                         and {questions} question(s).\n\nRe-running the review replaces the \
+                         cached results and shows the differences."
+                    ),
+                    scroll: 0,
+                    close_button: false,
+                    no_scroll: false,
+                    labels: Vec::new(),
+                    buttons: vec![
+                        crate::ModalButton {
+                            label: "Re-run review".to_owned(),
+                            action: crate::ModalAction::ConfirmRerun,
+                        },
+                        crate::ModalButton {
+                            label: "Keep cached results".to_owned(),
+                            action: crate::ModalAction::Dismiss,
+                        },
+                    ],
+                    button_selection: 0,
+                });
+                return;
+            }
         }
         self.review.diagnostic_context =
             Some(self.diagnostic_context(repo, None, 0, 0, None, None));
@@ -1287,12 +1295,31 @@ impl App {
     }
 
     fn begin_review(&mut self, repo: &Repository) -> Result<()> {
-        // The review covers the full pull request in PR mode, or every
-        // local change (staged and unstaged, including untracked files)
-        // otherwise — never a single commit.
-        let (diff_text, scope) = match self.pr.as_ref() {
-            Some(pr) => (pr_unified_diff(pr)?, "PULL REQUEST".to_owned()),
-            None => (worktree_unified_diff(repo)?, "WORKING TREE".to_owned()),
+        // The review covers the `--patch` diff when given, the full
+        // pull request in PR mode, or every local change (staged and
+        // unstaged, including untracked files) otherwise — never a
+        // single commit. Patch reviews are not cached, so they always
+        // run fresh.
+        let (diff_text, scope, cache_key) = if let Some(patch) = &self.patch {
+            let text = std::fs::read_to_string(patch)
+                .with_context(|| format!("could not read patch {}", patch.display()))?;
+            let name = patch
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| patch.display().to_string());
+            (text, format!("PATCH {name}"), None)
+        } else if let Some(pr) = self.pr.as_ref() {
+            (
+                pr_unified_diff(pr)?,
+                "PULL REQUEST".to_owned(),
+                Some(review_cache_key(repo, self.pr.as_ref())),
+            )
+        } else {
+            (
+                worktree_unified_diff(repo)?,
+                "WORKING TREE".to_owned(),
+                Some(review_cache_key(repo, None)),
+            )
         };
         let files = reviewer::parse_unified_diff(&diff_text)
             .map_err(|e| anyhow::anyhow!("could not build a diff for {scope}: {e}"))?;
@@ -1301,16 +1328,22 @@ impl App {
         }
         let file_count = files.len();
         let hunks = files.iter().map(|file| file.hunks.len()).sum();
-        let config = ReviewerConfig::load(None, self.profile.selection()).map_err(|err| {
-            let mut chain = err.to_string();
-            let mut source = err.source();
-            while let Some(cause) = source {
-                chain.push_str(": ");
-                chain.push_str(&cause.to_string());
-                source = cause.source();
-            }
-            anyhow::anyhow!("could not load reviewer configuration: {chain}")
-        })?;
+        let mut config =
+            ReviewerConfig::load(self.config_path.as_deref(), self.profile.selection()).map_err(
+                |err| {
+                    let mut chain = err.to_string();
+                    let mut source = err.source();
+                    while let Some(cause) = source {
+                        chain.push_str(": ");
+                        chain.push_str(&cause.to_string());
+                        source = cause.source();
+                    }
+                    anyhow::anyhow!("could not load reviewer configuration: {chain}")
+                },
+            )?;
+        if let Some(url) = &self.base_url {
+            config.base_url = Some(url.clone());
+        }
         self.review.diagnostic_context = Some(self.diagnostic_context(
             repo,
             Some(&scope),
@@ -1337,6 +1370,11 @@ impl App {
                     .and_then(|agent| agent.enabled)
                     .unwrap_or(true)
             })
+            .filter(|def| {
+                self.agents
+                    .as_ref()
+                    .map_or(true, |selected| selected.iter().any(|id| id == def.id))
+            })
             .map(|def| def.id.to_owned())
             .collect();
         let repository = repo
@@ -1347,13 +1385,12 @@ impl App {
             diff_text,
             repository,
             config,
-            agents: None,
+            agents: self.agents.clone(),
         };
 
         let (sender, receiver) = std::sync::mpsc::channel();
-        let cache_key = review_cache_key(repo, self.pr.as_ref());
         self.review
-            .begin(scope.clone(), enabled_agents, Some(cache_key), receiver);
+            .begin(scope.clone(), enabled_agents, cache_key, receiver);
         self.review.diagnostic_context = Some(self.diagnostic_context(
             repo,
             Some(&scope),
@@ -1820,9 +1857,18 @@ impl App {
     /// Report file name tagged with the reviewed target so reports for
     /// different PRs or commits never overwrite each other:
     /// `code-review-report-pr<number>-<short head sha>.md` in PR mode,
-    /// `code-review-report-<short HEAD sha>.md` for working-tree
-    /// reviews, and the plain name when the target cannot be resolved.
+    /// `code-review-report-patch-<patch stem>.md` for `--patch`
+    /// reviews, `code-review-report-<short HEAD sha>.md` for
+    /// working-tree reviews, and the plain name when the target cannot
+    /// be resolved.
     fn report_file_name(&self, repo: &Repository) -> String {
+        if let Some(patch) = &self.patch {
+            let stem = patch
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "patch".to_owned());
+            return format!("code-review-report-patch-{stem}.md");
+        }
         match self.pr.as_ref() {
             Some(pr) => format!(
                 "code-review-report-pr{}-{}.md",
@@ -1846,7 +1892,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{App, PrFile};
+    use crate::{App, LaunchOptions, PrFile};
     use crossterm::event::KeyCode;
     use reviewer::llm::{LlmClient, LlmConfig, LlmError, Transport};
 
@@ -1977,7 +2023,7 @@ mod tests {
     #[test]
     fn progress_modal_shows_agent_stats_without_scrolling() {
         let (_temp, repo) = test_repo();
-        let mut app = App::new(&repo, None, None).unwrap();
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
         let (sender, receiver) = std::sync::mpsc::channel();
         app.review.begin(
             "WORKING TREE".to_owned(),
@@ -2186,7 +2232,7 @@ mod tests {
     fn review_scope_and_status_flow() {
         let _global = GLOBAL_STATE.lock().unwrap();
         let (_temp, repo) = test_repo();
-        let mut app = App::new(&repo, None, None).unwrap();
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
         app.move_selection(1, &repo).unwrap(); // STAGED has the change
 
         // Run from the temporary repository so `reviewer.toml` discovery
@@ -2226,7 +2272,7 @@ mod tests {
     #[test]
     fn failure_diagnostics_redact_endpoint_secrets_and_can_be_saved() {
         let (_temp, repo) = test_repo();
-        let mut app = App::new(&repo, None, None).unwrap();
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
         let mut config = ReviewerConfig::default();
         config.base_url = Some("https://user:secret@example.test/v1".to_owned());
         config.api_key_env = Some("ENMAAS_TOKEN".to_owned());
@@ -2268,7 +2314,7 @@ mod tests {
     #[test]
     fn findings_modal_and_markers_render() {
         let (_temp, repo) = test_repo();
-        let mut app = App::new(&repo, None, None).unwrap();
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
         app.move_selection(1, &repo).unwrap(); // STAGED: rows exist for markers
 
         // Inject a finished review with one finding on the current file.
@@ -2426,7 +2472,7 @@ mod tests {
     #[test]
     fn jump_to_finding_selects_file_and_line() {
         let (_temp, repo) = test_repo();
-        let mut app = App::new(&repo, None, None).unwrap();
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
         app.move_selection(1, &repo).unwrap(); // STAGED: files and rows exist
         app.review.status = ReviewStatus::Finished;
         app.review.findings = vec![Finding {
@@ -2461,7 +2507,7 @@ mod tests {
     #[test]
     fn questions_are_selectable_and_jump_from_their_detail() {
         let (_temp, repo) = test_repo();
-        let mut app = App::new(&repo, None, None).unwrap();
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
         app.move_selection(1, &repo).unwrap(); // STAGED: files and rows exist
         app.review.status = ReviewStatus::Finished;
         app.review.findings = vec![Finding {
@@ -2528,7 +2574,7 @@ mod tests {
 
         // Drive the same flow through real key handling.
         let (_temp, repo) = test_repo();
-        let mut app = App::new(&repo, None, None).unwrap();
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
         app.move_selection(1, &repo).unwrap(); // STAGED: files and rows exist
         app.review.status = ReviewStatus::Finished;
         app.review.findings = Vec::new();
@@ -2568,7 +2614,7 @@ mod tests {
     #[test]
     fn save_report_writes_next_to_repository() {
         let (temp, repo) = test_repo();
-        let mut app = App::new(&repo, None, None).unwrap();
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
         app.review.status = ReviewStatus::Finished;
         app.review.report_markdown = "# Code Review\n".to_owned();
         app.review.report_json = r#"{"verdict":"request-changes","summary":"s","findings":[],"questions":[],"checks_not_performed":[],"metadata":{"agent":"reviewer","model":"none","config_source":null},"usage":[]}"#.to_owned();
@@ -2611,7 +2657,7 @@ mod tests {
             review_comment_counts: Default::default(),
             client: reqwest::blocking::Client::new(),
         };
-        let mut app = App::new(&repo, Some(pr), None).unwrap();
+        let mut app = App::new(&repo, Some(pr), &LaunchOptions::default()).unwrap();
         app.review.status = ReviewStatus::Finished;
         app.review.report_markdown = "# Code Review\n".to_owned();
         app.review.report_json = r#"{"verdict":"approve-merge","summary":"s","findings":[],"questions":[],"checks_not_performed":[],"metadata":{"agent":"reviewer","model":"none","config_source":null},"usage":[]}"#.to_owned();
@@ -2709,7 +2755,7 @@ mod tests {
         // The `--review` startup sequence: PR data loads, entries
         // rebuild, the cache restores, and the auto-start runs through
         // the same gated start_review — so it must confirm, not run.
-        let mut app = App::new(&repo, None, None).unwrap();
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
         app.pr = Some(pr);
         app.rebuild_entries(&repo).unwrap();
         app.restore_cached_review(&repo);
@@ -2791,7 +2837,7 @@ mod tests {
         save_review_cache(&key, &report, "# cached markdown");
 
         // A fresh app over the same HEAD restores the cached results.
-        let mut app = App::new(&repo, None, None).unwrap();
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
         app.move_selection(1, &repo).unwrap(); // STAGED: rows exist
         assert!(app.review.from_cache);
         assert!(matches!(app.review.status, ReviewStatus::Finished));
@@ -2906,7 +2952,7 @@ mod tests {
         ));
         std::fs::write(&path, report.render_shareable_markdown()).unwrap();
 
-        let mut app = App::new(&repo, None, None).unwrap();
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
         app.move_selection(1, &repo).unwrap(); // STAGED: rows exist
         app.import_report(&path).unwrap();
         assert!(matches!(app.review.status, ReviewStatus::Finished));
@@ -3001,7 +3047,7 @@ mod tests {
         // Requesting a review with a cache in place asks for
         // confirmation instead of starting.
         std::env::set_current_dir(repo.workdir().unwrap()).unwrap();
-        let mut app = App::new(&repo, None, None).unwrap();
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
         app.move_selection(1, &repo).unwrap(); // STAGED
         app.start_review(&repo);
         assert!(app.confirm_rerun_modal_open(), "confirmation modal must open");
@@ -3170,5 +3216,91 @@ mod tests {
         CACHE_HOME_OVERRIDE.lock().unwrap().take();
         let _ = std::fs::remove_dir_all(&cache_home);
         drop(temp);
+    }
+
+    #[test]
+    fn patch_target_reviews_the_patch_file_not_the_worktree() {
+        let (temp, repo) = test_repo();
+        let patch = temp.path().join("changes.diff");
+        std::fs::write(&patch, "not a unified diff\n").unwrap();
+        let mut app = App::new(
+            &repo,
+            None,
+            &LaunchOptions {
+                patch: Some(patch),
+                ..LaunchOptions::default()
+            },
+        )
+        .unwrap();
+        // The patch file is the review target: its contents fail to
+        // parse, even though the worktree itself has changes.
+        app.start_review(&repo);
+        assert!(matches!(&app.review.status, ReviewStatus::Failed(error)
+            if error.contains("could not build a diff for PATCH changes.diff")));
+
+        // A missing patch file fails the same way.
+        let mut app = App::new(
+            &repo,
+            None,
+            &LaunchOptions {
+                patch: Some(temp.path().join("missing.diff")),
+                ..LaunchOptions::default()
+            },
+        )
+        .unwrap();
+        app.start_review(&repo);
+        assert!(matches!(&app.review.status, ReviewStatus::Failed(error)
+            if error.contains("could not read patch")));
+    }
+
+    #[test]
+    fn patch_reports_are_named_after_the_patch_file() {
+        let (_temp, repo) = test_repo();
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
+        app.patch = Some(PathBuf::from("reviews/changes.diff"));
+        assert_eq!(
+            app.report_file_name(&repo),
+            "code-review-report-patch-changes.md"
+        );
+    }
+
+    #[test]
+    fn launch_options_flow_into_the_review_configuration() {
+        let (temp, repo) = test_repo();
+        let config = temp.path().join("reviewer.toml");
+        std::fs::write(&config, "[provider]\napi_key_env = \"TUI_TEST_KEY\"\n").unwrap();
+        let mut app = App::new(
+            &repo,
+            None,
+            &LaunchOptions {
+                config: Some(config),
+                base_url: Some("https://example.test/v1".to_owned()),
+                ..LaunchOptions::default()
+            },
+        )
+        .unwrap();
+        app.start_review(&repo);
+        // The explicit config file and the --base-url override are
+        // both honored: resolution fails on the missing API key (named
+        // by the file) instead of on the missing base URL.
+        assert!(matches!(&app.review.status, ReviewStatus::Failed(error)
+            if error.contains("API key environment variable TUI_TEST_KEY")));
+    }
+
+    #[test]
+    fn launch_config_errors_are_reported() {
+        let (temp, repo) = test_repo();
+        let mut app = App::new(
+            &repo,
+            None,
+            &LaunchOptions {
+                config: Some(temp.path().join("missing.toml")),
+                ..LaunchOptions::default()
+            },
+        )
+        .unwrap();
+        app.start_review(&repo);
+        assert!(matches!(&app.review.status, ReviewStatus::Failed(error)
+            if error.contains("could not load reviewer configuration")));
     }
 }

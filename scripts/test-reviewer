@@ -1,6 +1,7 @@
 #!/bin/sh
-# CLI contract tests for the reviewer binary, mirroring the assertions in
-# tests/scripts/test-review-diff (planning tree) per docs/design/003 Phase 1.
+# CLI contract tests for the taba binary's headless review mode,
+# mirroring the assertions in tests/scripts/test-review-diff (planning
+# tree) per docs/design/003 Phase 1.
 
 set -u
 
@@ -8,11 +9,11 @@ script_dir=${0%/*}
 script_dir=$(CDPATH= cd -- "$script_dir" && pwd)
 tui_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
 fixtures="$tui_dir/agent/tests/fixtures"
-bin="$tui_dir/target/debug/reviewer"
+bin="$tui_dir/target/debug/taba"
 
 cd "$tui_dir" || exit 3
-cargo build -p reviewer --offline >/dev/null 2>&1 || cargo build -p reviewer >/dev/null 2>&1 || {
-    printf '%s\n' 'Unable to build reviewer.' >&2
+cargo build -p taba --offline >/dev/null 2>&1 || cargo build -p taba >/dev/null 2>&1 || {
+    printf '%s\n' 'Unable to build taba.' >&2
     exit 3
 }
 
@@ -27,25 +28,61 @@ assert_exit() {
     }
 }
 
-# Invalid input exits 2 and never starts a review.
-assert_exit 2 review "$fixtures/empty.diff"
-assert_exit 2 review "$fixtures/malformed.diff"
-assert_exit 2 review "$fixtures/does-not-exist.diff"
-assert_exit 2 review "$fixtures/valid.diff" --repository "$fixtures/does-not-exist"
-assert_exit 2 review "$fixtures/valid.diff" --output "$fixtures/does-not-exist/review.md"
+# A repository path is required exactly once, in both modes.
 assert_exit 2
+assert_exit 2 --tui
+assert_exit 2 . extra
+assert_exit 2 --patch "$fixtures/valid.diff"
+
+# The former `review` subcommand and the removed options are gone.
+assert_exit 2 review .
+assert_exit 2 --repository . .
+assert_exit 2 --verbose .
+assert_exit 2 -v .
+assert_exit 2 -r .
+
+# --patch validation exits 2 and never starts a review.
+assert_exit 2 --patch "$fixtures/empty.diff" .
+assert_exit 2 --patch "$fixtures/malformed.diff" .
+assert_exit 2 --patch "$fixtures/does-not-exist.diff" .
+
+# Review targets are mutually exclusive and constrain each other.
+assert_exit 2 --patch "$fixtures/valid.diff" --pr 1 .
+assert_exit 2 --patch "$fixtures/valid.diff" --label bug --tui .
+assert_exit 2 --pr 1 --label bug --tui .
+assert_exit 2 --pr 1 .
+assert_exit 2 --repo owner/repo .
+assert_exit 2 --label bug .
+assert_exit 2 --tui --summary .
+assert_exit 2 --bogus
+
+# Provider checks run with explicit configurations so a local
+# reviewer.toml (or a keychain API key) cannot change the outcome.
+empty_config=$(mktemp)
+provider_config=$(mktemp)
+trap 'rm -f "$empty_config" "$provider_config"' EXIT
+: > "$empty_config"
+printf '[provider]\nbase_url = "http://127.0.0.1:1"\napi_key_env = "TABA_SCRIPT_KEY"\n' \
+    > "$provider_config"
 
 # Provider configuration is validated before any agent runs: exit 2
 # for a valid diff with no provider configured.
-assert_exit 2 review "$fixtures/valid.diff" --repository "$tui_dir"
+assert_exit 2 --patch "$fixtures/valid.diff" --config "$empty_config" .
+
+# A clean working tree has nothing to review: exit 2.
+clean_repo=$(mktemp -d)
+git -C "$clean_repo" init -q
+assert_exit 2 --config "$empty_config" "$clean_repo"
+rm -rf "$clean_repo"
 
 # Unreachable provider is a runtime failure after retries: exit 3.
-REVIEWER_BASE_URL=http://127.0.0.1:1 REVIEWER_MODEL=test \
-    "$bin" review "$fixtures/valid.diff" --repository "$tui_dir" >/dev/null 2>&1
+TABA_SCRIPT_KEY=dummy REVIEWER_MODEL=test \
+    "$bin" --patch "$fixtures/valid.diff" --config "$provider_config" \
+    "$tui_dir" >/dev/null 2>&1
 status=$?
 [ "$status" -eq 3 ] || {
     printf 'Expected exit 3 with unreachable provider, got %s\n' "$status" >&2
     exit 1
 }
 
-printf '%s\n' 'reviewer CLI contract tests passed'
+printf '%s\n' 'taba CLI contract tests passed'

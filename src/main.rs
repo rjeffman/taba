@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    env, fs,
+    fs,
     io::{self, ErrorKind, Stdout},
     path::{Path, PathBuf},
     sync::{
@@ -34,6 +34,7 @@ use serde::Deserialize;
 use similar::{ChangeTag, TextDiff};
 use syntect::{easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet};
 
+mod cli;
 mod review;
 
 #[derive(Clone, Copy)]
@@ -191,12 +192,12 @@ struct InitialConfig {
 }
 
 impl InitialConfig {
-    fn load(cli_profile: Option<String>) -> Self {
+    fn load(cli_profile: Option<String>, config: Option<&Path>) -> Self {
         let choice = match cli_profile {
             Some(name) => ProfileChoice::Named(name.clone()),
             None => ProfileChoice::Auto,
         };
-        match reviewer::Config::load(None, choice.selection()) {
+        match reviewer::Config::load(config, choice.selection()) {
             Ok(config) => Self {
                 choice,
                 available: config.available_profiles,
@@ -212,6 +213,30 @@ impl InitialConfig {
             }
         }
     }
+}
+
+/// Everything the TUI needs to know about how it was started: the
+/// review target selected on the command line, the reviewer options
+/// shared with headless mode, and the launch-time behaviors.
+#[derive(Default)]
+pub(crate) struct LaunchOptions {
+    /// `--repo OWNER/REPO` with `--pr NUM` or `--label LABEL`.
+    pub pr_spec: Option<(RepoSpec, Option<u64>, Option<String>)>,
+    /// `--review`: start the review right away (PR, patch, or current
+    /// changes) instead of waiting for `Ctrl+R`.
+    pub auto_review: bool,
+    /// `-p` / `--profile NAME`: reviewer.toml profile.
+    pub profile: Option<String>,
+    /// `-c` / `--config FILE`: explicit reviewer configuration file.
+    pub config: Option<PathBuf>,
+    /// `--base-url URL`: provider API base-URL override.
+    pub base_url: Option<String>,
+    /// `-a` / `--agents LIST`: specialist subset to run.
+    pub agents: Option<Vec<String>>,
+    /// `--patch FILE`: review this diff instead of the worktree.
+    pub patch: Option<PathBuf>,
+    /// `--report FILE`: review report to import at startup.
+    pub import_report: Option<PathBuf>,
 }
 
 
@@ -300,6 +325,7 @@ struct PrSpec {
     number: u64,
 }
 
+#[derive(Clone)]
 struct RepoSpec {
     owner: String,
     repository: String,
@@ -414,6 +440,19 @@ struct App {
     available_profiles: Vec<String>,
     /// Open profile-selector modal (`P`).
     profile_selector: Option<ProfileSelector>,
+    /// Explicit reviewer configuration file (`-c/--config`); `None`
+    /// discovers `reviewer.toml`.
+    config_path: Option<PathBuf>,
+    /// Provider API base-URL override (`--base-url`).
+    base_url: Option<String>,
+    /// Specialist subset to run (`-a/--agents`); `None` runs all
+    /// enabled agents.
+    agents: Option<Vec<String>>,
+    /// Diff file to review instead of the working tree (`--patch`).
+    patch: Option<PathBuf>,
+    /// `--review`: start the review right away, including after a
+    /// pull request is picked in the `--label` selector.
+    auto_review: bool,
     /// Screen rect of the PR header (URL line is clickable).
     pr_header_rect: Option<Rect>,
     /// Whether mouse capture is enabled; when off, the terminal's native
@@ -437,8 +476,8 @@ const MIN_PANE_HEIGHT: u16 = 7;
 const MIN_TERMINAL_HEIGHT: u16 = MIN_PANE_HEIGHT * 3 + 1;
 
 impl App {
-    fn new(repo: &Repository, pr: Option<PrData>, profile: Option<String>) -> Result<Self> {
-        let initial = InitialConfig::load(profile);
+    fn new(repo: &Repository, pr: Option<PrData>, launch: &LaunchOptions) -> Result<Self> {
+        let initial = InitialConfig::load(launch.profile.clone(), launch.config.as_deref());
         let (unstaged, staged) = load_worktree_changes(repo)?;
         let files = unstaged.clone();
         let mut entries = Vec::new();
@@ -540,12 +579,21 @@ impl App {
             profile: initial.choice,
             available_profiles: initial.available,
             profile_selector: None,
+            config_path: launch.config.clone(),
+            base_url: launch.base_url.clone(),
+            agents: launch.agents.clone(),
+            patch: launch.patch.clone(),
+            auto_review: launch.auto_review,
             review: review::ReviewState::default(),
             pr_header_rect: None,
             mouse_capture: true,
         };
         app.refresh_comparison(repo)?;
-        app.restore_cached_review(repo);
+        if app.patch.is_none() {
+            // A patch review has its own target; only worktree and PR
+            // reviews restore a cached result at startup.
+            app.restore_cached_review(repo);
+        }
         Ok(app)
     }
 
@@ -629,7 +677,14 @@ impl App {
             number: item.number,
         })?;
         self.pr = Some(pr);
-        self.rebuild_entries(repo)
+        self.rebuild_entries(repo)?;
+        self.restore_cached_review(repo);
+        // `--review` with `--label`: the picked pull request is the
+        // review target, so start it as soon as it is selected.
+        if self.auto_review {
+            self.start_review(repo);
+        }
+        Ok(())
     }
 
     fn rebuild_entries(&mut self, repo: &Repository) -> Result<()> {
@@ -1975,7 +2030,7 @@ fn parse_pr_spec(owner: &RepoSpec, value: &str) -> Result<PrSpec> {
 
 fn fetch_pull_requests_by_label(repo: &RepoSpec, label: &str) -> Result<Vec<PrSummary>> {
     let client = reqwest::blocking::Client::builder()
-        .user_agent("code-reviewer")
+        .user_agent("taba")
         .timeout(Duration::from_secs(20))
         .build()
         .context("could not initialize the GitHub API client")?;
@@ -2038,7 +2093,7 @@ fn fetch_pull_requests_by_label(repo: &RepoSpec, label: &str) -> Result<Vec<PrSu
 
 fn fetch_pr_data(spec: &PrSpec) -> Result<PrData> {
     let client = reqwest::blocking::Client::builder()
-        .user_agent("code-reviewer")
+        .user_agent("taba")
         .timeout(Duration::from_secs(20))
         .build()
         .context("could not initialize the GitHub API client")?;
@@ -3445,33 +3500,24 @@ impl Drop for TerminalSession {
     }
 }
 
-fn run(
-    repo: &Repository,
-    pr_spec: Option<(RepoSpec, Option<u64>, Option<String>)>,
-    auto_review: bool,
-    profile: Option<String>,
-    import_report: Option<PathBuf>,
-) -> Result<()> {
+fn run(repo: &Repository, launch: &LaunchOptions) -> Result<()> {
     let (_, height) = crossterm::terminal::size().context("could not determine terminal size")?;
     if height < MIN_TERMINAL_HEIGHT {
         bail!(
-            "terminal is too small ({height} rows); code-reviewer needs at least {MIN_TERMINAL_HEIGHT} rows"
+            "terminal is too small ({height} rows); taba needs at least {MIN_TERMINAL_HEIGHT} rows"
         );
     }
 
-    let mut app = App::new(repo, None, profile)?;
-    if let Some(path) = &import_report {
+    let mut app = App::new(repo, None, launch)?;
+    if let Some(path) = &launch.import_report {
         app.import_report(path)?;
     }
-    match pr_spec {
+    match launch.pr_spec.clone() {
         Some((repo_spec, Some(number), None)) => {
             let spec = parse_pr_spec(&repo_spec, &number.to_string())?;
             app.pr = Some(fetch_pr_data(&spec)?);
             app.rebuild_entries(repo)?;
             app.restore_cached_review(repo);
-            if auto_review {
-                app.start_review(repo);
-            }
         }
         Some((repo_spec, None, Some(label))) => {
             let items = fetch_pull_requests_by_label(&repo_spec, &label)?;
@@ -3480,6 +3526,17 @@ fn run(
             }
         }
         _ => {}
+    }
+    // `--review` starts the review right away for every target except
+    // `--label`, where the pull request is picked in the selector
+    // first (the review then starts on selection).
+    if launch.auto_review
+        && !matches!(
+            launch.pr_spec.as_ref(),
+            Some((_, None, Some(_))) // --label: waits for the selector
+        )
+    {
+        app.start_review(repo);
     }
 
     enable_raw_mode().context("could not enable raw terminal mode")?;
@@ -3566,183 +3623,7 @@ fn run(
 }
 
 fn main() -> Result<()> {
-    let mut args = env::args_os().skip(1);
-    let mut repo_path = None;
-    let mut repo_spec = None;
-    let mut pr_number = None;
-    let mut label = None;
-    let mut profile = None;
-    let mut auto_review = false;
-    let mut import_report: Option<PathBuf> = None;
-    while let Some(argument) = args.next() {
-        let value = argument.to_string_lossy().into_owned();
-        if matches!(value.as_ref(), "-h" | "--help") {
-            print_help();
-            return Ok(());
-        } else if value == "--repo" {
-            if repo_spec.is_some() {
-                bail!("--repo may only be specified once");
-            }
-            let repo = args.next().context("--repo requires OWNER/REPO")?;
-            repo_spec = Some(parse_repo_spec(
-                repo.to_str()
-                    .context("--repo argument must be valid UTF-8")?,
-            )?);
-        } else if let Some(repo) = value.strip_prefix("--repo=") {
-            if repo_spec.is_some() {
-                bail!("--repo may only be specified once");
-            }
-            repo_spec = Some(parse_repo_spec(repo)?);
-        } else if value == "--pr" {
-            if pr_number.is_some() {
-                bail!("--pr may only be specified once");
-            }
-            let number = args.next().context("--pr requires a number")?;
-            pr_number = Some(
-                number
-                    .to_str()
-                    .context("--pr argument must be valid UTF-8")?
-                    .parse::<u64>()
-                    .context("--pr requires a positive integer")?,
-            );
-        } else if let Some(number) = value.strip_prefix("--pr=") {
-            if pr_number.is_some() {
-                bail!("--pr may only be specified once");
-            }
-            pr_number = Some(
-                number
-                    .parse::<u64>()
-                    .context("--pr requires a positive integer")?,
-            );
-        } else if value == "--label" {
-            if label.is_some() {
-                bail!("--label may only be specified once");
-            }
-            label = Some(
-                args.next()
-                    .context("--label requires a label")?
-                    .to_str()
-                    .context("--label argument must be valid UTF-8")?
-                    .to_owned(),
-            );
-        } else if let Some(value) = value.strip_prefix("--label=") {
-            if label.is_some() {
-                bail!("--label may only be specified once");
-            }
-            label = Some(value.to_owned());
-        } else if value == "--profile" || value == "-p" {
-            if profile.is_some() {
-                bail!("--profile may only be specified once");
-            }
-            profile = Some(
-                args.next()
-                    .context("--profile requires a profile name")?
-                    .to_str()
-                    .context("--profile argument must be valid UTF-8")?
-                    .to_owned(),
-            );
-        } else if let Some(name) = value.strip_prefix("--profile=") {
-            if profile.is_some() {
-                bail!("--profile may only be specified once");
-            }
-            profile = Some(name.to_owned());
-        } else if value == "--report" {
-            if import_report.is_some() {
-                bail!("--report may only be specified once");
-            }
-            let path = args.next().context("--report requires a file path")?;
-            import_report = Some(PathBuf::from(
-                path.to_str()
-                    .context("--report argument must be valid UTF-8")?,
-            ));
-        } else if let Some(path) = value.strip_prefix("--report=") {
-            if import_report.is_some() {
-                bail!("--report may only be specified once");
-            }
-            import_report = Some(PathBuf::from(path));
-        } else if value == "--review" {
-            auto_review = true;
-        } else if value == "--" {
-            let Some(path) = args.next() else {
-                print_usage_and_exit();
-            };
-            if repo_path.replace(PathBuf::from(path)).is_some() || args.next().is_some() {
-                bail!(
-                    "expected exactly one repository path\nRun 'code-reviewer --help' for details."
-                );
-            }
-            break;
-        } else if value.starts_with('-') {
-            bail!("unknown option: {value}\nRun 'code-reviewer --help' for available options.");
-        } else if repo_path.replace(PathBuf::from(argument)).is_some() {
-            bail!("expected exactly one repository path\nRun 'code-reviewer --help' for details.");
-        }
-    }
-    let Some(repo_path) = repo_path else {
-        print_usage_and_exit();
-    };
-    if !repo_path.is_dir() {
-        bail!(
-            "repository path is not a directory: {}",
-            repo_path.display()
-        );
-    }
-
-    let repo = Repository::discover(&repo_path)
-        .with_context(|| format!("no Git repository found at {}", repo_path.display()))?;
-    if repo_spec.is_none() && (pr_number.is_some() || label.is_some()) {
-        bail!("--pr and --label require --repo OWNER/REPO");
-    }
-    if pr_number.is_some() && label.is_some() {
-        bail!("--pr and --label cannot be used together");
-    }
-    if pr_number.is_none() && label.is_none() && repo_spec.is_some() {
-        bail!("--repo requires --pr or --label");
-    }
-    if auto_review && pr_number.is_none() {
-        bail!("--review requires --pr NUM");
-    }
-    if let Some(path) = &import_report
-        && !path.is_file()
-    {
-        bail!("--report file is not readable: {}", path.display());
-    }
-    run(
-        &repo,
-        repo_spec.map(|repo| (repo, pr_number, label)),
-        auto_review,
-        profile,
-        import_report,
-    )
-}
-
-fn print_help() {
-    println!(
-        r#"Usage: code-reviewer [--repo OWNER/REPO (--pr NUM | --label LABEL)] <REPOSITORY_PATH>
-Browse a Git repository and optionally load public GitHub pull-request data.
-
-Arguments:
-  <REPOSITORY_PATH>  Repository directory (absolute or relative)
-
-Options:
-  --repo OWNER/REPO    GitHub repository used for PR review
-  --pr NUM             Review a specific pull request number
-  --label LABEL        Select an open pull request by label (case-insensitive)
-  --review             Start an AI code review once PR data is loaded (with --pr)
-  --report FILE        Load a previously saved review report (markdown with embedded JSON, or raw JSON)
-  --profile NAME       Select a reviewer.toml profile (short: -p); P opens the selector in the TUI
-  -h, --help           Print this help screen
-  --                   End options before the repository path
-"#
-    );
-}
-
-fn print_usage_and_exit() -> ! {
-    eprintln!(
-        "Usage: code-reviewer [--repo OWNER/REPO (--pr NUM | --label LABEL)] <REPOSITORY_PATH>"
-    );
-    eprintln!("       code-reviewer [-h | --help]");
-    std::process::exit(2);
+    cli::dispatch()
 }
 
 #[cfg(test)]
@@ -3758,8 +3639,8 @@ mod tests {
     use git2::{Repository, Signature};
 
     use super::{
-        App, Color, CommentSide, EntryKind, MIN_TERMINAL_HEIGHT, Pane, PrCommentAnchor, PrCommit,
-        ProfileChoice,
+        App, Color, CommentSide, EntryKind, LaunchOptions, MIN_TERMINAL_HEIGHT, Pane,
+        PrCommentAnchor, PrCommit, ProfileChoice,
         PrData, PrFile, PrReviewComment, Rect, align_file_lines, build_patch_summary,
         label_foreground, mark_pr_comments, modal_close_rect, parse_github_color, parse_pr_spec,
         parse_repo_spec, pr_file_change, pr_file_has_comment, pr_header_height,
@@ -3905,7 +3786,7 @@ mod tests {
     fn pr_mode_reserves_a_bordered_header_pane_above_the_panes() {
         let temp = TempDirectory::new();
         let repo = Repository::init(&temp.0).unwrap();
-        let app = App::new(&repo, None, None).unwrap();
+        let app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
         assert_eq!(pr_header_height(&app), 0);
         drop(app);
 
@@ -3974,7 +3855,7 @@ mod tests {
         index.write().unwrap();
         fs::write(temp.0.join("untracked.txt"), "untracked\n").unwrap();
 
-        let mut app = App::new(&repo, None, None).unwrap();
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
         assert_eq!(app.entries[0].label, "UNSTAGED");
         assert_eq!(app.entries[1].label, "STAGED");
         assert_eq!(app.entries.len(), 4);
@@ -4180,7 +4061,7 @@ mod tests {
                 )]),
                 client: reqwest::blocking::Client::new(),
             }),
-            None,
+            &LaunchOptions::default(),
         )
         .unwrap();
         assert_eq!(pr_app.entries.len(), 1);
@@ -4219,7 +4100,7 @@ mod tests {
         // cannot pick up a configuration from the working tree.
         let original_dir = std::env::current_dir().unwrap();
         std::env::set_current_dir(&temp.0).unwrap();
-        let mut app = App::new(&repo, None, None).unwrap();
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
         std::env::set_current_dir(original_dir).unwrap();
         assert_eq!(app.profile, ProfileChoice::Auto);
         assert!(app.available_profiles.is_empty());
@@ -4257,7 +4138,7 @@ mod tests {
     fn profile_selector_renders_entries_and_current_marker() {
         let temp = TempDirectory::new();
         let repo = Repository::init(&temp.0).unwrap();
-        let mut app = App::new(&repo, None, None).unwrap();
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
         app.available_profiles = vec!["fast".to_owned(), "slow".to_owned()];
         app.profile = ProfileChoice::Named("fast".to_owned());
         app.open_profile_selector();
