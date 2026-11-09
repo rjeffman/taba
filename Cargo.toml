@@ -1,8 +1,8 @@
 [package]
-name = "code-reviewer"
+name = "taba"
 version = "0.1.0"
 edition = "2024"
-description = "A terminal UI for browsing Git commits and working-tree changes"
+description = "AI code reviewer: headless review and terminal UI under one command"
 
 [workspace]
 resolver = "2"

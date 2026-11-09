@@ -8,10 +8,6 @@ description = "Multi-agent AI code reviewer with OpenAI-compatible inference"
 name = "reviewer"
 path = "src/lib.rs"
 
-[[bin]]
-name = "reviewer"
-path = "src/main.rs"
-
 [dependencies]
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
