@@ -2,7 +2,7 @@
 //! data-driven so Phase 3 only adds entries.
 
 pub mod validate;
-
+use std::collections::BTreeMap;
 use std::sync::mpsc::Sender;
 
 use serde::Serialize;
@@ -265,9 +265,19 @@ pub fn run_specialist(
     diff_text: &str,
     files: &[FileDiff],
     context: &RepoContext,
+    script_env: &BTreeMap<String, String>,
     events: Option<&Sender<ReviewEvent>>,
 ) -> anyhow::Result<AgentRunOutcome> {
-    run_specialist_inner(def, client, diff_text, files, context, &context.repository, events)
+    run_specialist_inner(
+        def,
+        client,
+        diff_text,
+        files,
+        context,
+        script_env,
+        &context.repository,
+        events,
+    )
 }
 
 /// [`run_specialist`] with the repository path broken out for tests:
@@ -278,6 +288,7 @@ pub(crate) fn run_specialist_inner(
     diff_text: &str,
     files: &[FileDiff],
     context: &RepoContext,
+    script_env: &BTreeMap<String, String>,
     repository: &std::path::Path,
     events: Option<&Sender<ReviewEvent>>,
 ) -> anyhow::Result<AgentRunOutcome> {
@@ -310,7 +321,7 @@ pub(crate) fn run_specialist_inner(
             })?;
         }
         let started = std::time::Instant::now();
-        let (output, ok) = preflight.run(&preflight.args, repository);
+        let (output, ok) = preflight.run(&preflight.args, repository, script_env);
         let seconds = started.elapsed().as_secs();
         let result = distill_preflight_result(&output);
         stats.preflight.push(PreflightStat {
@@ -340,7 +351,7 @@ pub(crate) fn run_specialist_inner(
 
     let wall_started_ms = epoch_ms();
     let (parsed, first_out, tool_calls) =
-        attempt_round(def, client, &user, repository, events)?;
+        attempt_round(def, client, &user, repository, script_env, events)?;
     let mut total_attempts = first_out.attempts;
     let mut rounds = 1u32;
     let mut latency_ms = first_out.latency.as_millis() as u64;
@@ -357,6 +368,7 @@ pub(crate) fn run_specialist_inner(
             client,
             &repair_message(&user, &errors),
             repository,
+            script_env,
             events,
         )?;
         stats.repaired = true;
@@ -521,6 +533,7 @@ fn attempt_round(
     client: &LlmClient,
     user_message: &str,
     repository: &std::path::Path,
+    script_env: &BTreeMap<String, String>,
     events: Option<&Sender<ReviewEvent>>,
 ) -> anyhow::Result<(Result<validate::RawSubAgentResult, String>, LlmOutput, u32)> {
     let retry_hook = |attempt: u32, error: &LlmError| {
@@ -602,7 +615,7 @@ fn attempt_round(
                 .iter()
                 .find(|s| s.tool_name == call.function.name)
             {
-                Some(script) => script.run(&args, repository),
+                Some(script) => script.run(&args, repository, script_env),
                 None => r#"{"error": "unknown tool"}"#.to_owned(),
             };
             messages.push(ChatMessage::tool(

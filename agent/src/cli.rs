@@ -11,7 +11,7 @@
 
 use std::path::PathBuf;
 
-use crate::{ReviewRequest, resolve_provider, run_review};
+use crate::{ReviewMode, ReviewRequest, resolve_provider, run_review};
 
 /// Exit codes per `docs/review-format.md`.
 pub const EXIT_OK: i32 = 0;
@@ -45,6 +45,9 @@ pub struct ReviewRun {
     pub manifest: Option<PathBuf>,
     /// Print a result summary to stderr (`--summary`).
     pub summary: bool,
+    /// Review mode: local working tree, or a pull request whose
+    /// base/head SHAs the diff spans. Defaults to local.
+    pub mode: ReviewMode,
 }
 
 #[derive(Debug, PartialEq)]
@@ -112,6 +115,7 @@ fn run_inner(run: &ReviewRun) -> Result<i32, CliError> {
         repository: run.repository.clone(),
         config,
         agents: run.agents.clone(),
+        mode: run.mode.clone(),
     };
     let outcome =
         run_review(&request, None).map_err(|e| CliError::Runtime(format!("Review failed: {e}")))?;

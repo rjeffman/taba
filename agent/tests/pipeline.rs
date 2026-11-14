@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 
 use common::{ScriptedTransport, Step};
 use reviewer::llm::{LlmClient, LlmConfig, LlmError};
-use reviewer::{Config, ReviewEvent, ReviewRequest, ReviewVerdict, run_review_with_clients};
+use reviewer::{
+    Config, ReviewEvent, ReviewMode, ReviewRequest, ReviewVerdict, run_review_with_clients,
+};
 
 fn fixture(name: &str) -> String {
     let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -27,6 +29,7 @@ fn request() -> ReviewRequest {
             .join("tests/fixtures/repo"),
         config: Config::default(),
         agents: None,
+        mode: reviewer::ReviewMode::Local,
     }
 }
 
@@ -1311,7 +1314,7 @@ fn preflight_runs_before_the_llm_round_and_injects_context() {
         .entry("correctness".to_owned())
         .or_default();
     agent.skill = Some("gated".to_owned());
-    agent.preflight = vec!["gate phase1".to_owned()];
+    agent.preflight.local = vec!["gate phase1".to_owned()];
     request.config.limits.preflight_timeout_secs = 60;
 
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1398,7 +1401,7 @@ fn preflight_failure_is_injected_not_fatal() {
         .entry("correctness".to_owned())
         .or_default();
     agent.skill = Some("gated".to_owned());
-    agent.preflight = vec!["gate".to_owned()];
+    agent.preflight.local = vec!["gate".to_owned()];
 
     let outcome = run_review_with_clients(&request, clients, None).expect("review runs");
     let stats = outcome
@@ -1424,6 +1427,188 @@ fn preflight_failure_is_injected_not_fatal() {
 }
 
 #[test]
+fn preflight_selects_scripts_by_review_mode() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("skills").join("gated");
+    std::fs::create_dir_all(dir.join("scripts")).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: gated\ndescription: \"Skill for testing.\"\n---\n\nbody\n",
+    )
+    .unwrap();
+    // Both gates report the environment they ran with; args ride stdin.
+    let gate_body = "#!/bin/sh\necho \"mode:$TABA_REVIEW_MODE base:$TABA_DIFF_BASE head:${TABA_DIFF_HEAD:-unset} file:$(head -1 \"$TABA_DIFF_FILE\")\"\n";
+    std::fs::write(dir.join("scripts").join("gate-local"), gate_body).unwrap();
+    std::fs::write(dir.join("scripts").join("gate-pr"), gate_body).unwrap();
+
+    let pr_mode = ReviewMode::PullRequest {
+        base: "basesha".to_owned(),
+        head: "headsha".to_owned(),
+    };
+
+    // Local mode runs the local list only.
+    let mut local_request = request();
+    local_request.mode = ReviewMode::Local;
+    local_request
+        .config
+        .skills
+        .directories
+        .push(root.path().join("skills"));
+    let agent = local_request
+        .config
+        .agents
+        .entry("correctness".to_owned())
+        .or_default();
+    agent.skill = Some("gated".to_owned());
+    agent.preflight.local = vec!["gate-local".to_owned()];
+    agent.preflight.pr = vec!["gate-pr".to_owned()];
+
+    let (mut clients, mut logs) = clients_for(&[], vec![synth_empty()]);
+    let (transport, log) = ScriptedTransport::new(vec![ok(&empty_json())]);
+    clients.insert(
+        "correctness".to_owned(),
+        LlmClient::with_transport(llm_config(), Box::new(transport)),
+    );
+    logs.insert("correctness".to_owned(), log);
+
+    let outcome =
+        run_review_with_clients(&local_request, clients, None).expect("review runs");
+    let stats = outcome
+        .manifest
+        .agents
+        .iter()
+        .find(|stats| stats.id == "correctness")
+        .unwrap();
+    assert_eq!(stats.preflight.len(), 1);
+    assert_eq!(stats.preflight[0].script, "gate-local");
+    assert!(stats.preflight[0].ok, "{}", stats.preflight[0].result);
+    let first = logs.get("correctness").unwrap().request(0);
+    let content = first["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "user")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        content.contains("mode:local base:HEAD head:unset file:diff --git a/src/example.c"),
+        "got: {content}"
+    );
+
+    // PR mode runs the pr list only, with the PR's endpoints in the
+    // environment.
+    let mut pr_request = request();
+    pr_request.mode = pr_mode.clone();
+    pr_request.config.skills.directories.push(root.path().join("skills"));
+    let agent = pr_request
+        .config
+        .agents
+        .entry("correctness".to_owned())
+        .or_default();
+    agent.skill = Some("gated".to_owned());
+    agent.preflight.local = vec!["gate-local".to_owned()];
+    agent.preflight.pr = vec!["gate-pr".to_owned()];
+
+    let (mut clients, mut logs) = clients_for(&[], vec![synth_empty()]);
+    let (transport, log) = ScriptedTransport::new(vec![ok(&empty_json())]);
+    clients.insert(
+        "correctness".to_owned(),
+        LlmClient::with_transport(llm_config(), Box::new(transport)),
+    );
+    logs.insert("correctness".to_owned(), log);
+
+    let outcome = run_review_with_clients(&pr_request, clients, None).expect("review runs");
+    let stats = outcome
+        .manifest
+        .agents
+        .iter()
+        .find(|stats| stats.id == "correctness")
+        .unwrap();
+    assert_eq!(stats.preflight.len(), 1);
+    assert_eq!(stats.preflight[0].script, "gate-pr");
+    let first = logs.get("correctness").unwrap().request(0);
+    let content = first["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "user")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        content.contains(
+            "mode:pull-request base:basesha head:headsha file:diff --git a/src/example.c",
+        ),
+        "got: {content}"
+    );
+
+    // Shared entries run in PR mode too.
+    let mut shared_request = request();
+    shared_request.mode = pr_mode.clone();
+    shared_request
+        .config
+        .skills
+        .directories
+        .push(root.path().join("skills"));
+    let agent = shared_request
+        .config
+        .agents
+        .entry("correctness".to_owned())
+        .or_default();
+    agent.skill = Some("gated".to_owned());
+    agent.preflight.shared = vec!["gate-local".to_owned()];
+
+    let (mut clients, _logs) = clients_for(&[], vec![synth_empty()]);
+    let (transport, _log) = ScriptedTransport::new(vec![ok(&empty_json())]);
+    clients.insert(
+        "correctness".to_owned(),
+        LlmClient::with_transport(llm_config(), Box::new(transport)),
+    );
+    let outcome =
+        run_review_with_clients(&shared_request, clients, None).expect("review runs");
+    let stats = outcome
+        .manifest
+        .agents
+        .iter()
+        .find(|stats| stats.id == "correctness")
+        .unwrap();
+    assert_eq!(stats.preflight.len(), 1);
+    assert_eq!(stats.preflight[0].script, "gate-local");
+
+    // No preflight configuration: nothing runs in either mode.
+    let mut bare_request = request();
+    bare_request.mode = pr_mode;
+    bare_request
+        .config
+        .skills
+        .directories
+        .push(root.path().join("skills"));
+    let agent = bare_request
+        .config
+        .agents
+        .entry("correctness".to_owned())
+        .or_default();
+    agent.skill = Some("gated".to_owned());
+
+    let (mut clients, _logs) = clients_for(&[], vec![synth_empty()]);
+    let (transport, _log) = ScriptedTransport::new(vec![ok(&empty_json())]);
+    clients.insert(
+        "correctness".to_owned(),
+        LlmClient::with_transport(llm_config(), Box::new(transport)),
+    );
+    let outcome =
+        run_review_with_clients(&bare_request, clients, None).expect("review runs");
+    let stats = outcome
+        .manifest
+        .agents
+        .iter()
+        .find(|stats| stats.id == "correctness")
+        .unwrap();
+    assert!(stats.preflight.is_empty());
+}
+
+#[test]
 fn preflight_without_a_skill_fails_loudly() {
     let mut request = request();
     request
@@ -1431,7 +1616,7 @@ fn preflight_without_a_skill_fails_loudly() {
         .agents
         .entry("correctness".to_owned())
         .or_default()
-        .preflight = vec!["gate".to_owned()];
+        .preflight.local = vec!["gate".to_owned()];
 
     let (clients, _logs) = clients_for(
         &[("correctness", vec![ok(&empty_json())])],
@@ -1457,7 +1642,7 @@ fn preflight_with_unknown_script_fails_loudly() {
         .entry("correctness".to_owned())
         .or_default();
     agent.skill = Some("gated".to_owned());
-    agent.preflight = vec!["no-such-script".to_owned()];
+    agent.preflight.local = vec!["no-such-script".to_owned()];
 
     let (clients, _logs) = clients_for(
         &[("correctness", vec![ok(&empty_json())])],

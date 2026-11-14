@@ -196,6 +196,35 @@ impl Default for LimitsConfig {
     }
 }
 
+/// Deterministic prelude per review mode: `shared` entries run in every
+/// review, `local` only for working-tree (or `--patch`) reviews, and
+/// `pr` only for pull-request reviews. The effective list for a run is
+/// `shared` plus the mode's own list; with no configuration nothing
+/// runs in either mode.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreflightConfig {
+    #[serde(default)]
+    pub shared: Vec<String>,
+    #[serde(default)]
+    pub local: Vec<String>,
+    #[serde(default)]
+    pub pr: Vec<String>,
+}
+
+impl PreflightConfig {
+    /// Entries effective for a review mode: `shared` plus the
+    /// mode's own list.
+    pub fn entries_for(&self, mode: &crate::ReviewMode) -> Vec<String> {
+        let mut entries = self.shared.clone();
+        entries.extend(match mode {
+            crate::ReviewMode::Local => self.local.clone(),
+            crate::ReviewMode::PullRequest { .. } => self.pr.clone(),
+        });
+        entries
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct AgentConfig {
@@ -218,7 +247,7 @@ pub struct AgentConfig {
     /// LLM round; their output is injected into its context as ground
     /// truth. Requires a bound skill; resolved names fail loudly.
     #[serde(default)]
-    pub preflight: Vec<String>,
+    pub preflight: PreflightConfig,
 }
 
 /// Skill discovery settings: directories scanned for skill folders
@@ -500,6 +529,7 @@ fn discover_config_file() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ReviewMode;
 
     #[test]
     fn defaults_apply_without_file() {
@@ -845,19 +875,40 @@ preflight_timeout_secs = 7200
 
 [agents.correctness]
 skill = "ci-freeipa-review"
-preflight = ["ipa-gate all", "ipa-gate build"]
+[agents.correctness.preflight]
+shared = ["ipa-gate all"]
+local = ["ipa-gate build"]
+pr = ["ipa-gate smoke"]
 "#;
         let file: ConfigFile = toml::from_str(text).unwrap();
         let config = Config::from_file(file);
         assert_eq!(config.limits.preflight_timeout_secs, 7200);
+        let preflight = &config.agents["correctness"].preflight;
         assert_eq!(
-            config.agents["correctness"].preflight,
+            preflight.entries_for(&ReviewMode::Local),
             vec!["ipa-gate all".to_owned(), "ipa-gate build".to_owned()]
+        );
+        assert_eq!(
+            preflight.entries_for(&ReviewMode::PullRequest {
+                base: "b".to_owned(),
+                head: "h".to_owned()
+            }),
+            vec!["ipa-gate all".to_owned(), "ipa-gate smoke".to_owned()]
         );
 
         // Defaults: one hour per entry, no preflight entries.
         let config = Config::from_file(ConfigFile::default());
         assert_eq!(config.limits.preflight_timeout_secs, 3600);
-        assert!(config.agents.values().all(|agent| agent.preflight.is_empty()));
+        assert!(config
+            .agents
+            .values()
+            .all(|agent| agent.preflight.entries_for(&ReviewMode::Local).is_empty()));
+        assert!(config.agents.values().all(|agent| agent
+            .preflight
+            .entries_for(&ReviewMode::PullRequest {
+                base: "b".to_owned(),
+                head: "h".to_owned()
+            })
+            .is_empty()));
     }
 }

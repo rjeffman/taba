@@ -50,15 +50,22 @@ pub struct PreflightDef {
 }
 
 impl PreflightDef {
-    /// Run via `sh <path>` with `cwd = repository`, stdin `args`, and
-    /// the configured time budget; stdout (+ stderr, exit status) is
-    /// capped like a tool result. Returns the text and whether the
-    /// script exited successfully within its budget.
-    pub fn run(&self, args: &str, repository: &Path) -> (String, bool) {
+    /// Run via `sh <path>` with `cwd = repository`, stdin `args`,
+    /// `env` added to the environment, and the configured time budget;
+    /// stdout (+ stderr, exit status) is capped like a tool result.
+    /// Returns the text and whether the script exited successfully
+    /// within its budget.
+    pub fn run(
+        &self,
+        args: &str,
+        repository: &Path,
+        env: &std::collections::BTreeMap<String, String>,
+    ) -> (String, bool) {
         let mut command = std::process::Command::new("sh");
         command
             .arg(&self.path)
             .current_dir(repository)
+            .envs(env)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -129,13 +136,20 @@ impl ScriptDef {
         }
     }
 
-    /// Run the script: cwd `repository`, stdin `args`, 30s timeout,
-    /// stdout with stderr appended after a `\n[stderr]\n` separator,
-    /// capped at 16 KiB. Returns the text fed back to the model.
-    pub fn run(&self, args: &str, repository: &Path) -> String {
+    /// Run the script: cwd `repository`, stdin `args`, `env` added to
+    /// the environment, 30s timeout, stdout with stderr appended after
+    /// a `\n[stderr]\n` separator, capped at 16 KiB. Returns the text
+    /// fed back to the model.
+    pub fn run(
+        &self,
+        args: &str,
+        repository: &Path,
+        env: &std::collections::BTreeMap<String, String>,
+    ) -> String {
         let mut command = std::process::Command::new(&self.path);
         command
             .current_dir(repository)
+            .envs(env)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -601,7 +615,7 @@ mod tests {
         );
 
         // Round trip: the script echoes stdin back.
-        let output = script.run("hello", dir.path());
+        let output = script.run("hello", dir.path(), &std::collections::BTreeMap::new());
         assert_eq!(output.trim(), "hello");
     }
 
@@ -617,7 +631,7 @@ mod tests {
             "#!/bin/sh\necho before >&2\nexit 3\n",
         );
         let skills = load_skills(&[dir.path().to_path_buf()]).unwrap();
-        let output = skills[0].scripts[0].run("x", dir.path());
+        let output = skills[0].scripts[0].run("x", dir.path(), &std::collections::BTreeMap::new());
         assert!(output.contains("[stderr]"));
         assert!(output.contains("before"));
         assert!(output.contains("[exit status: 3]"), "{output}");
@@ -652,7 +666,8 @@ mod tests {
         assert_eq!(preflight.label, "gate phase1");
         assert_eq!(preflight.args, "phase1");
         assert!(preflight.path.ends_with("gate"));
-        let (text, ok) = preflight.run(&preflight.args, dir.path());
+        let (text, ok) =
+            preflight.run(&preflight.args, dir.path(), &std::collections::BTreeMap::new());
         assert!(ok, "{text}");
         assert!(text.contains("gate:phase1"), "{text}");
 
@@ -696,14 +711,14 @@ mod tests {
         let preflight = skill
             .resolve_preflight("slow", std::time::Duration::from_secs(1))
             .unwrap();
-        let (text, ok) = preflight.run("", dir.path());
+        let (text, ok) = preflight.run("", dir.path(), &std::collections::BTreeMap::new());
         assert!(!ok);
         assert!(text.contains("exceeded the 1s time limit"), "{text}");
 
         let preflight = skill
             .resolve_preflight("bad", std::time::Duration::from_secs(10))
             .unwrap();
-        let (text, ok) = preflight.run("", dir.path());
+        let (text, ok) = preflight.run("", dir.path(), &std::collections::BTreeMap::new());
         assert!(!ok);
         assert!(text.contains("[stderr]"));
         assert!(text.contains("[exit status: 3]"), "{text}");

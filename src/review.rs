@@ -1436,6 +1436,7 @@ impl App {
             repository,
             config,
             agents: self.agents.clone(),
+            mode: reviewer::ReviewMode::Local,
         };
 
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -2253,6 +2254,7 @@ mod tests {
             repository: temp.path().to_path_buf(),
             config: reviewer::Config::default(),
             agents: None,
+            mode: reviewer::ReviewMode::Local,
         };
         let tui_outcome =
             reviewer::run_review_with_clients(&request(diff.clone()), scripted_clients(), None)

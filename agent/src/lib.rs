@@ -34,7 +34,17 @@ use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
-
+/// Which tree a review targets; selects preflight script lists and the
+/// environment skill scripts run with.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ReviewMode {
+    /// Working-tree (or `--patch`) review of the local repository.
+    #[default]
+    Local,
+    /// A pull request; `base`/`head` are the SHAs the diff spans,
+    /// as reported by GitHub.
+    PullRequest { base: String, head: String },
+}
 
 /// Input to a review run. Built by the CLI from a diff file, or by the
 /// TUI from the currently selected entry.
@@ -48,6 +58,69 @@ pub struct ReviewRequest {
     pub config: Config,
     /// Specialist subset to run (agent ids); `None` runs all enabled.
     pub agents: Option<Vec<String>>,
+    /// Selects preflight script lists and the script environment;
+    /// scripts run against `repository`.
+    pub mode: ReviewMode,
+}
+
+/// The review's diff written to a temp file for script inspection;
+/// removed when the review ends.
+struct DiffFileGuard(PathBuf);
+
+impl DiffFileGuard {
+    /// Write the diff to a uniquely named temp file. Parallel runs can
+    /// observe the same nanosecond under load; a per-process counter
+    /// keeps every file unique even then.
+    fn write(diff_text: &str) -> anyhow::Result<Self> {
+        static DIFF_FILE_SEQUENCE: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let unique = DIFF_FILE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "taba-diff-{}-{nanos}-{unique}.diff",
+            std::process::id()
+        ));
+        std::fs::write(&path, diff_text)?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for DiffFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+impl ReviewMode {
+    /// Environment every skill script (preflight and tool) runs with:
+    /// the review mode, the reviewed diff on disk, and the diff's git
+    /// endpoints. Local diffs are against the working tree, so the
+    /// base is `HEAD` and there is no head ref.
+    fn script_env(&self, diff_file: &std::path::Path) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "TABA_DIFF_FILE".to_owned(),
+            diff_file.display().to_string(),
+        );
+        match self {
+            ReviewMode::Local => {
+                env.insert("TABA_REVIEW_MODE".to_owned(), "local".to_owned());
+                env.insert("TABA_DIFF_BASE".to_owned(), "HEAD".to_owned());
+            }
+            ReviewMode::PullRequest { base, head } => {
+                env.insert("TABA_REVIEW_MODE".to_owned(), "pull-request".to_owned());
+                env.insert("TABA_DIFF_BASE".to_owned(), base.clone());
+                env.insert("TABA_DIFF_HEAD".to_owned(), head.clone());
+            }
+        }
+        env
+    }
 }
 
 /// Progress events emitted during a review. The TUI drains these from a
@@ -421,10 +494,11 @@ fn run_review_with_clients_inner(
         std::time::Duration::from_secs(request.config.limits.preflight_timeout_secs);
     for def in &mut defs {
         let agent_config = request.config.agents.get(def.id);
+        let preflight_entries = agent_config
+            .map(|agent| agent.preflight.entries_for(&request.mode))
+            .unwrap_or_default();
         let Some(skill_name) = agent_config.and_then(|agent| agent.skill.clone()) else {
-            if let Some(agent) = agent_config
-                && !agent.preflight.is_empty()
-            {
+            if !preflight_entries.is_empty() {
                 anyhow::bail!(
                     "agent {}: preflight requires a bound skill (set [agents.{}] skill)",
                     def.id,
@@ -446,13 +520,16 @@ fn run_review_with_clients_inner(
         def.scripts = skill.scripts.clone();
         // Preflight entries resolve against the bound skill's scripts;
         // unknown or path-shaped names fail loudly before any request.
-        def.preflight = agent_config
-            .map(|agent| agent.preflight.iter())
-            .into_iter()
-            .flatten()
+        def.preflight = preflight_entries
+            .iter()
             .map(|entry| skill.resolve_preflight(entry, preflight_timeout))
             .collect::<anyhow::Result<Vec<_>>>()?;
     }
+
+    // Skill scripts (preflight and tools) run with the review's mode
+    // and diff facts in their environment.
+    let diff_guard = DiffFileGuard::write(&request.diff_text)?;
+    let script_env = std::sync::Arc::new(request.mode.script_env(diff_guard.path()));
 
     // Fan out with bounded concurrency; aggregate in registry order.
     let semaphore = agents::Semaphore::new(request.config.limits.max_concurrency);
@@ -465,9 +542,9 @@ fn run_review_with_clients_inner(
                 .expect("client checked for every definition");
             let semaphore = &semaphore;
             let result_tx = result_tx.clone();
-            let events = events;
             let files = std::sync::Arc::clone(&files);
             let context = std::sync::Arc::new(context.clone());
+            let script_env = std::sync::Arc::clone(&script_env);
             scope.spawn(move || {
                 semaphore.acquire();
                 let outcome = agents::run_specialist(
@@ -476,6 +553,7 @@ fn run_review_with_clients_inner(
                     &request.diff_text,
                     &files,
                     &context,
+                    &script_env,
                     events,
                 );
                 semaphore.release();
@@ -666,6 +744,7 @@ mod tests {
             repository: PathBuf::from(env!("CARGO_MANIFEST_DIR")),
             config: Config::default(),
             agents: None,
+            mode: ReviewMode::Local,
         }
     }
 

@@ -582,6 +582,7 @@ fn run_headless(repo: &Repository, args: &TabaArgs) -> i32 {
         format: args.format.clone().unwrap_or_else(|| "md".to_owned()),
         manifest: args.manifest.clone(),
         summary: args.summary,
+        mode: reviewer::ReviewMode::Local,
     };
     headless::run(&run)
 }
