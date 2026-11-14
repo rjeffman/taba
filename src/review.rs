@@ -104,6 +104,10 @@ pub struct ReviewState {
     agent_retries: BTreeMap<String, (u32, String)>,
     /// Skill scripts executed per agent via model tool calls.
     agent_tool_calls: BTreeMap<String, u32>,
+    /// Preflight script currently running: (agent: script, started).
+    preflight_running: Option<(String, Instant)>,
+    /// Finished preflight scripts: (agent: script, ok, seconds, result).
+    preflight_done: Vec<(String, bool, u64, String)>,
     /// Agents whose current LLM round has returned and whose output is
     /// being validated/repaired. Distinguishes "waiting on the model"
     /// from "checking output" on the running line.
@@ -169,6 +173,8 @@ impl ReviewState {
         self.agent_stream_started.clear();
         self.agent_round_done.clear();
         self.agent_tool_calls.clear();
+        self.preflight_running = None;
+        self.preflight_done.clear();
         self.enabled_agents = enabled_agents;
         self.scope_files = 0;
         self.scope_hunks = 0;
@@ -243,6 +249,25 @@ impl ReviewState {
                             self.agent_round_done.remove(agent);
                             self.agent_streaming.remove(agent);
                             self.agent_stream_started.remove(agent);
+                        }
+                        ReviewEvent::PreflightStarted { agent, script } => {
+                            self.preflight_running =
+                                Some((format!("{agent}: {script}"), Instant::now()));
+                        }
+                        ReviewEvent::PreflightFinished {
+                            agent,
+                            script,
+                            ok,
+                            seconds,
+                            result,
+                        } => {
+                            self.preflight_running = None;
+                            self.preflight_done.push((
+                                format!("{agent}: {script}"),
+                                *ok,
+                                *seconds,
+                                result.clone(),
+                            ));
                         }
                         ReviewEvent::AgentStreaming {
                             agent,
@@ -414,6 +439,26 @@ impl ReviewState {
                 "✓ context          {expanded} file(s) expanded · {truncated} truncated\n\n"
             ));
         }
+        if let Some((label, started)) = &self.preflight_running {
+            out.push_str(&format!(
+                "● preflight        {label} running ({}s)…\n\n",
+                started.elapsed().as_secs()
+            ));
+        } else if !self.preflight_done.is_empty() {
+            let parts: Vec<String> = self
+                .preflight_done
+                .iter()
+                .map(|(label, ok, seconds, result)| {
+                    let mark = if *ok { "✓ " } else { "✗ " };
+                    if result.is_empty() {
+                        format!("{mark}{label} ({seconds}s)")
+                    } else {
+                        format!("{mark}{label} ({seconds}s) — {result}")
+                    }
+                })
+                .collect();
+            out.push_str(&format!("● preflight        {}\n\n", parts.join(" · ")));
+        }
         let mut total_prompt = 0;
         let mut total_completion = 0;
         let mut any_tokens = false;
@@ -559,7 +604,9 @@ impl ReviewState {
             return Vec::new();
         };
         let matches_path = |file: &str| {
-            file == path || file.ends_with(&format!("/{path}")) || path.ends_with(&format!("/{file}"))
+            file == path
+                || file.ends_with(&format!("/{path}"))
+                || path.ends_with(&format!("/{file}"))
         };
         self.entries()
             .into_iter()
@@ -567,11 +614,10 @@ impl ReviewState {
                 Entry::Finding(finding) => {
                     matches_path(&finding.file) && finding.line as usize == line
                 }
-                Entry::Question(question) => question
-                    .file
-                    .as_deref()
-                    .is_some_and(matches_path)
-                    && question.line.is_some_and(|l| l as usize == line),
+                Entry::Question(question) => {
+                    question.file.as_deref().is_some_and(matches_path)
+                        && question.line.is_some_and(|l| l as usize == line)
+                }
             })
             .collect()
     }
@@ -580,7 +626,9 @@ impl ReviewState {
     /// the 🤖 marker in the files pane.
     pub fn file_has_entries(&self, path: &str) -> bool {
         let matches_path = |file: &str| {
-            file == path || file.ends_with(&format!("/{path}")) || path.ends_with(&format!("/{file}"))
+            file == path
+                || file.ends_with(&format!("/{path}"))
+                || path.ends_with(&format!("/{file}"))
         };
         self.entries().into_iter().any(|entry| match entry {
             Entry::Finding(finding) => matches_path(&finding.file),
@@ -595,9 +643,8 @@ impl ReviewState {
     /// one is gone.
     pub fn comparison_message(&self) -> Option<String> {
         let previous = self.previous_report.as_ref()?;
-        let finding_key = |f: &Finding| {
-            format!("{}:{}:{}:{}", f.file, f.line, f.title, f.severity.as_str())
-        };
+        let finding_key =
+            |f: &Finding| format!("{}:{}:{}:{}", f.file, f.line, f.title, f.severity.as_str());
         let question_key = |q: &Question| {
             format!(
                 "{}:{}:{}:question",
@@ -1097,7 +1144,10 @@ static CACHE_HOME_OVERRIDE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex
 /// <key>/report.json`. Subdirectories per key leave room for future
 /// per-run history without a naming scheme change.
 fn review_cache_path(key: &str) -> Option<PathBuf> {
-    let path = review_cache_root()?.join(CACHE_DIR).join(key).join("report.json");
+    let path = review_cache_root()?
+        .join(CACHE_DIR)
+        .join(key)
+        .join("report.json");
     path.is_absolute().then_some(path)
 }
 
@@ -1876,10 +1926,7 @@ impl App {
                 &pr.head_sha[..7.min(pr.head_sha.len())]
             ),
             None => {
-                let Some(commit) = repo
-                    .head()
-                    .ok()
-                    .and_then(|head| head.peel_to_commit().ok())
+                let Some(commit) = repo.head().ok().and_then(|head| head.peel_to_commit().ok())
                 else {
                     return REPORT_FILE_NAME.to_owned();
                 };
@@ -2262,7 +2309,8 @@ mod tests {
 
         // Cancel path: begin a fake running review, then cancel.
         let (sender, receiver) = std::sync::mpsc::channel();
-        app.review.begin("STAGED".to_owned(), Vec::new(), None, receiver);
+        app.review
+            .begin("STAGED".to_owned(), Vec::new(), None, receiver);
         assert!(app.review.is_running());
         app.toggle_review(&repo); // running -> cancel
         assert!(matches!(app.review.status, ReviewStatus::Cancelled));
@@ -2767,7 +2815,10 @@ mod tests {
         );
         assert!(!app.review.is_running());
         let message = app.modal.as_ref().unwrap().message.clone();
-        assert!(message.contains("0 finding(s) and 0 question(s)"), "{message}");
+        assert!(
+            message.contains("0 finding(s) and 0 question(s)"),
+            "{message}"
+        );
 
         // Esc keeps the cached results; nothing runs.
         app.handle_key(KeyCode::Esc, &repo).unwrap();
@@ -2794,10 +2845,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&cache_home).unwrap();
-        CACHE_HOME_OVERRIDE
-            .lock()
-            .unwrap()
-            .replace(cache_home);
+        CACHE_HOME_OVERRIDE.lock().unwrap().replace(cache_home);
         let (temp, repo) = test_repo();
         let key = review_cache_key(&repo, None);
         let report = reviewer::Report {
@@ -2975,10 +3023,7 @@ mod tests {
         ));
         std::fs::write(&plain, "just some notes").unwrap();
         let error = app.import_report(&plain).unwrap_err().to_string();
-        assert!(
-            error.contains("no code-reviewer report found"),
-            "{error}"
-        );
+        assert!(error.contains("no code-reviewer report found"), "{error}");
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&plain);
@@ -3050,10 +3095,16 @@ mod tests {
         let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
         app.move_selection(1, &repo).unwrap(); // STAGED
         app.start_review(&repo);
-        assert!(app.confirm_rerun_modal_open(), "confirmation modal must open");
+        assert!(
+            app.confirm_rerun_modal_open(),
+            "confirmation modal must open"
+        );
         assert!(!app.review.is_running());
         let message = app.modal.as_ref().unwrap().message.clone();
-        assert!(message.contains("Re-running the review replaces"), "{message}");
+        assert!(
+            message.contains("Re-running the review replaces"),
+            "{message}"
+        );
 
         // The modal carries two buttons: re-run (focused by default)
         // and keep-cached.
@@ -3082,9 +3133,18 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(text.contains("Re-run review"), "button must render: {text}");
-        assert!(text.contains("Keep cached results"), "button must render: {text}");
-        assert!(text.contains("[ Re-run review ]"), "bracket-wrapped: {text}");
-        assert!(text.contains("[ Keep cached results ]"), "bracket-wrapped: {text}");
+        assert!(
+            text.contains("Keep cached results"),
+            "button must render: {text}"
+        );
+        assert!(
+            text.contains("[ Re-run review ]"),
+            "bracket-wrapped: {text}"
+        );
+        assert!(
+            text.contains("[ Keep cached results ]"),
+            "bracket-wrapped: {text}"
+        );
         // Styling: focused = cyan background/bright yellow text,
         // unfocused = no background/bright white text.
         let areas = crate::ui_areas(ratatui::layout::Rect::new(0, 0, 80, 24), 0);
@@ -3105,7 +3165,8 @@ mod tests {
             let unfocused_cell = &buffer[((start + first_width as isize) as u16, button_row.y)];
             assert_eq!(unfocused_cell.fg, Color::White, "unfocused fg");
             assert_eq!(
-                unfocused_cell.bg, Color::LightBlue,
+                unfocused_cell.bg,
+                Color::LightBlue,
                 "unselected button uses the dialog background"
             );
         }
@@ -3119,7 +3180,8 @@ mod tests {
             "clicking the first button must resolve to the re-run action"
         );
         assert!(
-            app.modal_button_at(areas.content, button_row.x, button_row.y).is_none(),
+            app.modal_button_at(areas.content, button_row.x, button_row.y)
+                .is_none(),
             "click left of the right-aligned buttons resolves no action"
         );
 
@@ -3188,13 +3250,11 @@ mod tests {
         assert!(app.review_comparison_modal_open());
         let comparison = app.modal.as_ref().unwrap().message.clone();
         assert!(
-            comparison
-                .contains("Findings: 1 before → 1 now (+1 new, -1 gone)"),
+            comparison.contains("Findings: 1 before → 1 now (+1 new, -1 gone)"),
             "{comparison}"
         );
         assert!(
-            comparison
-                .contains("Questions: 1 before → 1 now (+0 new, -0 gone)"),
+            comparison.contains("Questions: 1 before → 1 now (+0 new, -0 gone)"),
             "{comparison}"
         );
         assert!(

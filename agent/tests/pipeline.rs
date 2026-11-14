@@ -1271,3 +1271,198 @@ fn failing_script_result_reaches_the_model() {
         .unwrap();
     assert_eq!(stats.tool_calls, 1);
 }
+
+/// A non-executable preflight script: written directly, so it is not
+/// offered as a model tool, only run by the pipeline.
+fn write_preflight_skill(root: &std::path::Path) -> std::path::PathBuf {
+    let dir = root.join("skills").join("gated");
+    std::fs::create_dir_all(dir.join("scripts")).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: gated\ndescription: \"Skill for testing.\"\n---\n\nYou are a correctness reviewer. Treat [preflight: ...] blocks as ground truth.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("scripts").join("gate"),
+        "#!/bin/sh\necho \"gate-result:$(cat)\"\n",
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn preflight_runs_before_the_llm_round_and_injects_context() {
+    let root = tempfile::tempdir().unwrap();
+    write_preflight_skill(root.path());
+
+    let (mut clients, mut logs) = clients_for(&[], vec![synth_empty()]);
+    let (transport, log) = ScriptedTransport::new(vec![ok(&empty_json())]);
+    clients.insert(
+        "correctness".to_owned(),
+        LlmClient::with_transport(llm_config(), Box::new(transport)),
+    );
+    logs.insert("correctness".to_owned(), log);
+
+    let mut request = request();
+    request.config.skills.directories.push(root.path().join("skills"));
+    let agent = request
+        .config
+        .agents
+        .entry("correctness".to_owned())
+        .or_default();
+    agent.skill = Some("gated".to_owned());
+    agent.preflight = vec!["gate phase1".to_owned()];
+    request.config.limits.preflight_timeout_secs = 60;
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let outcome = run_review_with_clients(&request, clients, Some(&tx)).expect("review runs");
+    assert!(!outcome.report.has_confirmed_findings());
+
+    // The preflight events carry the label and the outcome.
+    drop(tx);
+    let events: Vec<ReviewEvent> = rx.iter().collect();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        ReviewEvent::PreflightStarted { agent, script }
+            if agent == "correctness" && script == "gate phase1"
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        ReviewEvent::PreflightFinished { agent, script, ok, .. }
+            if agent == "correctness" && script == "gate phase1" && *ok
+    )));
+
+    // The script ran before the single LLM round and its output is
+    // injected at the top of the agent's user message; the script was
+    // not executable, so no tools were offered.
+    let correctness = logs.get("correctness").unwrap();
+    assert_eq!(correctness.request_count(), 1);
+    let first = correctness.request(0);
+    assert!(first.get("tools").is_none());
+    let messages = first["messages"].as_array().unwrap();
+    let user = messages
+        .iter()
+        .find(|message| message["role"] == "user")
+        .unwrap();
+    let content = user["content"].as_str().unwrap();
+    assert!(content.contains("[preflight: gate phase1]"), "got: {content}");
+    assert!(content.contains("gate-result:phase1"), "got: {content}");
+    assert!(content.contains("ground truth"), "got: {content}");
+    assert!(
+        content.contains("--- BEGIN DIFF ---"),
+        "the diff must follow the preflight blocks"
+    );
+
+    // The manifest records the preflight run and its distilled result.
+    let stats = outcome
+        .manifest
+        .agents
+        .iter()
+        .find(|stats| stats.id == "correctness")
+        .unwrap();
+    assert_eq!(stats.preflight.len(), 1);
+    assert_eq!(stats.preflight[0].script, "gate phase1");
+    assert!(stats.preflight[0].ok);
+    assert_eq!(stats.preflight[0].result, "gate-result:phase1");
+}
+
+#[test]
+fn preflight_failure_is_injected_not_fatal() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("skills").join("gated");
+    std::fs::create_dir_all(dir.join("scripts")).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: gated\ndescription: \"Skill for testing.\"\n---\n\nbody\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("scripts").join("gate"),
+        "#!/bin/sh\necho boom >&2\nexit 3\n",
+    )
+    .unwrap();
+
+    let (mut clients, mut logs) = clients_for(&[], vec![synth_empty()]);
+    let (transport, log) = ScriptedTransport::new(vec![ok(&empty_json())]);
+    clients.insert(
+        "correctness".to_owned(),
+        LlmClient::with_transport(llm_config(), Box::new(transport)),
+    );
+    logs.insert("correctness".to_owned(), log);
+
+    let mut request = request();
+    request.config.skills.directories.push(root.path().join("skills"));
+    let agent = request
+        .config
+        .agents
+        .entry("correctness".to_owned())
+        .or_default();
+    agent.skill = Some("gated".to_owned());
+    agent.preflight = vec!["gate".to_owned()];
+
+    let outcome = run_review_with_clients(&request, clients, None).expect("review runs");
+    let stats = outcome
+        .manifest
+        .agents
+        .iter()
+        .find(|stats| stats.id == "correctness")
+        .unwrap();
+    assert_eq!(stats.preflight.len(), 1);
+    assert!(!stats.preflight[0].ok);
+    assert!(stats.preflight[0].result.contains("boom"), "{}", stats.preflight[0].result);
+
+    // The failure text reached the model as context.
+    let first = logs.get("correctness").unwrap().request(0);
+    let messages = first["messages"].as_array().unwrap();
+    let user = messages
+        .iter()
+        .find(|message| message["role"] == "user")
+        .unwrap();
+    let content = user["content"].as_str().unwrap();
+    assert!(content.contains("[exit status: 3]"), "got: {content}");
+    assert!(content.contains("boom"), "got: {content}");
+}
+
+#[test]
+fn preflight_without_a_skill_fails_loudly() {
+    let mut request = request();
+    request
+        .config
+        .agents
+        .entry("correctness".to_owned())
+        .or_default()
+        .preflight = vec!["gate".to_owned()];
+
+    let (clients, _logs) = clients_for(
+        &[("correctness", vec![ok(&empty_json())])],
+        vec![synth_empty()],
+    );
+    let err = run_review_with_clients(&request, clients, None).unwrap_err();
+    assert!(
+        err.to_string().contains("preflight requires a bound skill"),
+        "{err}"
+    );
+}
+
+#[test]
+fn preflight_with_unknown_script_fails_loudly() {
+    let root = tempfile::tempdir().unwrap();
+    write_preflight_skill(root.path());
+
+    let mut request = request();
+    request.config.skills.directories.push(root.path().join("skills"));
+    let agent = request
+        .config
+        .agents
+        .entry("correctness".to_owned())
+        .or_default();
+    agent.skill = Some("gated".to_owned());
+    agent.preflight = vec!["no-such-script".to_owned()];
+
+    let (clients, _logs) = clients_for(
+        &[("correctness", vec![ok(&empty_json())])],
+        vec![synth_empty()],
+    );
+    let err = run_review_with_clients(&request, clients, None).unwrap_err();
+    assert!(err.to_string().contains("not found"), "{err}");
+}

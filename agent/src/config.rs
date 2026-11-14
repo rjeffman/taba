@@ -173,6 +173,9 @@ pub struct LimitsConfig {
     #[serde(deserialize_with = "de_token_count")]
     pub max_output_tokens: Option<u32>,
     pub context_expansion_lines: usize,
+    /// Time budget per `[agents.<id>] preflight` entry. Gates that build
+    /// and test real packages need hours, not the 30 s tool-call limit.
+    pub preflight_timeout_secs: u64,
 }
 
 impl Default for LimitsConfig {
@@ -188,6 +191,7 @@ impl Default for LimitsConfig {
             // runaway generation ever hits it.
             max_output_tokens: Some(16_384),
             context_expansion_lines: 5,
+            preflight_timeout_secs: 3600,
         }
     }
 }
@@ -209,6 +213,12 @@ pub struct AgentConfig {
     /// Name of a loaded skill whose instructions replace this agent's
     /// built-in system prompt (and whose scripts become tools).
     pub skill: Option<String>,
+    /// Deterministic prelude: skill scripts (`name [args]`, e.g.
+    /// `"ipa-gate all"`) run to completion before this agent's first
+    /// LLM round; their output is injected into its context as ground
+    /// truth. Requires a bound skill; resolved names fail loudly.
+    #[serde(default)]
+    pub preflight: Vec<String>,
 }
 
 /// Skill discovery settings: directories scanned for skill folders
@@ -825,5 +835,29 @@ skill = "rust-correctness"
         let config = Config::from_file(ConfigFile::default());
         assert!(config.skills.directories.is_empty());
         assert!(!config.agents.contains_key("correctness"));
+    }
+
+    #[test]
+    fn agent_preflight_and_timeout_are_parsed() {
+        let text = r#"
+[limits]
+preflight_timeout_secs = 7200
+
+[agents.correctness]
+skill = "ci-freeipa-review"
+preflight = ["ipa-gate all", "ipa-gate build"]
+"#;
+        let file: ConfigFile = toml::from_str(text).unwrap();
+        let config = Config::from_file(file);
+        assert_eq!(config.limits.preflight_timeout_secs, 7200);
+        assert_eq!(
+            config.agents["correctness"].preflight,
+            vec!["ipa-gate all".to_owned(), "ipa-gate build".to_owned()]
+        );
+
+        // Defaults: one hour per entry, no preflight entries.
+        let config = Config::from_file(ConfigFile::default());
+        assert_eq!(config.limits.preflight_timeout_secs, 3600);
+        assert!(config.agents.values().all(|agent| agent.preflight.is_empty()));
     }
 }

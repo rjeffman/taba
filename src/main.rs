@@ -240,8 +240,6 @@ pub(crate) struct LaunchOptions {
     pub import_report: Option<PathBuf>,
 }
 
-
-
 struct HighlightResult {
     generation: u64,
     original_tokens: Vec<Vec<CodeToken>>,
@@ -1334,59 +1332,59 @@ impl App {
         self.last_commit_click = None;
         self.last_code_click = None;
         if self.modal.is_some() {
-        if self.confirm_rerun_modal_open() {
-            match code {
-                KeyCode::Left | KeyCode::BackTab => self.move_modal_button_selection(-1),
-                KeyCode::Right | KeyCode::Tab => self.move_modal_button_selection(1),
-                KeyCode::Enter => {
-                    let action = self
-                        .modal
-                        .as_ref()
-                        .and_then(|modal| {
-                            modal
-                                .buttons
-                                .get(modal.button_selection)
-                                .map(|button| button.action)
-                        })
-                        .unwrap_or(crate::ModalAction::ConfirmRerun);
-                    self.modal = None;
-                    if action == ModalAction::ConfirmRerun {
-                        self.begin_review_confirmed(repo);
+            if self.confirm_rerun_modal_open() {
+                match code {
+                    KeyCode::Left | KeyCode::BackTab => self.move_modal_button_selection(-1),
+                    KeyCode::Right | KeyCode::Tab => self.move_modal_button_selection(1),
+                    KeyCode::Enter => {
+                        let action = self
+                            .modal
+                            .as_ref()
+                            .and_then(|modal| {
+                                modal
+                                    .buttons
+                                    .get(modal.button_selection)
+                                    .map(|button| button.action)
+                            })
+                            .unwrap_or(crate::ModalAction::ConfirmRerun);
+                        self.modal = None;
+                        if action == ModalAction::ConfirmRerun {
+                            self.begin_review_confirmed(repo);
+                        }
                     }
+                    KeyCode::Esc => self.modal = None,
+                    _ => {}
                 }
-                KeyCode::Esc => self.modal = None,
-                _ => {}
+                return Ok(false);
             }
-            return Ok(false);
-        }
-        if self.review_comparison_modal_open() {
-            match code {
-                KeyCode::Esc => self.modal = None,
-                KeyCode::Char('r') => self.open_findings_modal(),
-                KeyCode::Up => {
-                    if let Some(modal) = &mut self.modal {
-                        modal.scroll = modal.scroll.saturating_sub(1);
+            if self.review_comparison_modal_open() {
+                match code {
+                    KeyCode::Esc => self.modal = None,
+                    KeyCode::Char('r') => self.open_findings_modal(),
+                    KeyCode::Up => {
+                        if let Some(modal) = &mut self.modal {
+                            modal.scroll = modal.scroll.saturating_sub(1);
+                        }
                     }
-                }
-                KeyCode::Down => {
-                    if let Some(modal) = &mut self.modal {
-                        modal.scroll = modal.scroll.saturating_add(1);
+                    KeyCode::Down => {
+                        if let Some(modal) = &mut self.modal {
+                            modal.scroll = modal.scroll.saturating_add(1);
+                        }
                     }
-                }
-                KeyCode::PageUp => {
-                    if let Some(modal) = &mut self.modal {
-                        modal.scroll = modal.scroll.saturating_sub(10);
+                    KeyCode::PageUp => {
+                        if let Some(modal) = &mut self.modal {
+                            modal.scroll = modal.scroll.saturating_sub(10);
+                        }
                     }
-                }
-                KeyCode::PageDown => {
-                    if let Some(modal) = &mut self.modal {
-                        modal.scroll = modal.scroll.saturating_add(10);
+                    KeyCode::PageDown => {
+                        if let Some(modal) = &mut self.modal {
+                            modal.scroll = modal.scroll.saturating_add(10);
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
+                return Ok(false);
             }
-            return Ok(false);
-        }
             if self.failure_modal_open() {
                 match code {
                     KeyCode::Esc => self.modal = None,
@@ -1620,13 +1618,12 @@ impl App {
             return Ok(());
         }
 
-        let button_action = if self.modal.is_some()
-            && mouse.kind == MouseEventKind::Down(MouseButton::Left)
-        {
-            self.modal_button_at(areas.content, x, y)
-        } else {
-            None
-        };
+        let button_action =
+            if self.modal.is_some() && mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                self.modal_button_at(areas.content, x, y)
+            } else {
+                None
+            };
         if let Some(modal) = &mut self.modal {
             if matches!(
                 mouse.kind,
@@ -3763,6 +3760,7 @@ mod tests {
         collections::HashMap,
         fs,
         path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
         time::{SystemTime, UNIX_EPOCH},
     };
 
@@ -3771,23 +3769,30 @@ mod tests {
 
     use super::{
         App, Color, CommentSide, EntryKind, LaunchOptions, MIN_TERMINAL_HEIGHT, Pane,
-        PrCommentAnchor, PrCommit, ProfileChoice,
-        PrData, PrFile, PrReviewComment, Rect, align_file_lines, build_patch_summary,
-        label_foreground, mark_pr_comments, modal_close_rect, parse_github_color, parse_pr_spec,
-        parse_repo_spec, pr_file_change, pr_file_has_comment, pr_header_height,
-        review_thread_for_row, sanitize_terminal_text, ui_areas, wrap::WrapMode,
+        PrCommentAnchor, PrCommit, PrData, PrFile, PrReviewComment, ProfileChoice, Rect,
+        align_file_lines, build_patch_summary, label_foreground, mark_pr_comments,
+        modal_close_rect, parse_github_color, parse_pr_spec, parse_repo_spec, pr_file_change,
+        pr_file_has_comment, pr_header_height, review_thread_for_row, sanitize_terminal_text,
+        ui_areas, wrap::WrapMode,
     };
 
     struct TempDirectory(PathBuf);
 
     impl TempDirectory {
         fn new() -> Self {
-            let unique = SystemTime::now()
+            // Parallel test threads can observe the same nanosecond
+            // under load; a per-process counter keeps every directory
+            // unique even then.
+            static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+            let unique = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let path =
-                std::env::temp_dir().join(format!("code-reviewer-{}-{unique}", std::process::id()));
+            let path = std::env::temp_dir().join(format!(
+                "code-reviewer-{}-{nanos}-{unique}",
+                std::process::id()
+            ));
             fs::create_dir(&path).unwrap();
             Self(path)
         }
@@ -3856,7 +3861,10 @@ mod tests {
         mark_pr_comments(&mut rows, "src/file.rs", "head", &pr);
         assert!(rows[0].original_has_comment);
         assert!(rows[0].modified_has_comment);
-        assert!(build_patch_summary(&rows, "src/file.rs", &crate::review::ReviewState::default())[1].commented);
+        assert!(
+            build_patch_summary(&rows, "src/file.rs", &crate::review::ReviewState::default())[1]
+                .commented
+        );
     }
 
     #[test]

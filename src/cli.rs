@@ -502,7 +502,10 @@ fn run_tui(repo: &Repository, args: &TabaArgs) -> Result<()> {
     if let Some(path) = &args.import_report
         && !path.is_file()
     {
-        exit_invalid_input(&format!("--report file is not readable: {}", path.display()));
+        exit_invalid_input(&format!(
+            "--report file is not readable: {}",
+            path.display()
+        ));
     }
     let launch = LaunchOptions {
         pr_spec: args
@@ -601,7 +604,9 @@ fn headless_diff(repo: &Repository, args: &TabaArgs) -> Result<String, HeadlessF
         return pr_unified_diff(&pr).map_err(|err| HeadlessFailure::invalid(format!("{err:#}")));
     }
     let text = worktree_unified_diff(repo).map_err(|err| {
-        HeadlessFailure::runtime(format!("could not build a diff for the working tree: {err:#}"))
+        HeadlessFailure::runtime(format!(
+            "could not build a diff for the working tree: {err:#}"
+        ))
     })?;
     if text.trim().is_empty() {
         return Err(HeadlessFailure::invalid(
@@ -609,7 +614,9 @@ fn headless_diff(repo: &Repository, args: &TabaArgs) -> Result<String, HeadlessF
         ));
     }
     let files = reviewer::parse_unified_diff(&text).map_err(|err| {
-        HeadlessFailure::runtime(format!("could not build a diff for the working tree: {err}"))
+        HeadlessFailure::runtime(format!(
+            "could not build a diff for the working tree: {err}"
+        ))
     })?;
     if files.iter().all(|file| file.changed_line_count() == 0) {
         return Err(HeadlessFailure::invalid(
@@ -816,10 +823,7 @@ mod tests {
 
     #[test]
     fn tui_options_require_the_tui_flag() {
-        for case in [
-            &["--label", "bug"][..],
-            &["--report", "report.md"][..],
-        ] {
+        for case in [&["--label", "bug"][..], &["--report", "report.md"][..]] {
             let message = err(case);
             assert!(message.contains("requires --tui"), "{case:?}: {message}");
         }
@@ -866,10 +870,7 @@ mod tests {
             assert_eq!(parsed.base_url.as_deref(), Some("https://example"));
             assert_eq!(
                 parsed.agents,
-                Some(vec![
-                    "correctness".to_owned(),
-                    "security".to_owned()
-                ])
+                Some(vec!["correctness".to_owned(), "security".to_owned()])
             );
             assert_eq!(parsed.patch, Some(PathBuf::from("changes.diff")));
             assert!(parsed.auto_review);
@@ -904,8 +905,14 @@ mod tests {
 
     #[test]
     fn format_is_validated() {
-        assert_eq!(args(&["--format", "json", "/tmp/repo"]).format.as_deref(), Some("json"));
-        assert_eq!(args(&["--format=json", "/tmp/repo"]).format.as_deref(), Some("json"));
+        assert_eq!(
+            args(&["--format", "json", "/tmp/repo"]).format.as_deref(),
+            Some("json")
+        );
+        assert_eq!(
+            args(&["--format=json", "/tmp/repo"]).format.as_deref(),
+            Some("json")
+        );
         assert!(err(&["--format", "yaml", "/tmp/repo"]).contains("unsupported format"));
     }
 
@@ -950,28 +957,38 @@ mod tests {
             Some("owner")
         );
         assert_eq!(parsed.pr_number, Some(42));
-        assert!(err(&["--tui", "--repo", "owner/repo", "--repo", "a/b"])
-            .contains("--repo may only be specified once"));
+        assert!(
+            err(&["--tui", "--repo", "owner/repo", "--repo", "a/b"])
+                .contains("--repo may only be specified once")
+        );
         assert!(err(&["--tui", "--pr", "abc"]).contains("--pr requires a positive integer"));
         assert!(err(&["--tui", "--repo", "owner"]).contains("OWNER/REPO"));
     }
 
     fn fixture(name: &str) -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("agent/tests/fixtures").join(name)
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("agent/tests/fixtures")
+            .join(name)
     }
 
     #[test]
     fn patch_files_are_validated_like_the_old_cli() {
         let text = load_patch(&fixture("valid.diff")).expect("valid fixture");
         assert!(text.contains("@@"));
-        assert!(load_patch(&fixture("does-not-exist.diff"))
-            .unwrap_err()
-            .contains("not a regular file"));
-        assert!(load_patch(&fixture("empty.diff"))
-            .unwrap_err()
-            .contains("Diff file is empty"));
-        assert!(load_patch(&fixture("malformed.diff"))
-            .unwrap_err()
-            .contains("not a unified diff"));
+        assert!(
+            load_patch(&fixture("does-not-exist.diff"))
+                .unwrap_err()
+                .contains("not a regular file")
+        );
+        assert!(
+            load_patch(&fixture("empty.diff"))
+                .unwrap_err()
+                .contains("Diff file is empty")
+        );
+        assert!(
+            load_patch(&fixture("malformed.diff"))
+                .unwrap_err()
+                .contains("not a unified diff")
+        );
     }
 }

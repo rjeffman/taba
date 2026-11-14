@@ -26,6 +26,78 @@ pub struct Skill {
     /// built-in system prompt when bound.
     pub instructions: String,
     pub scripts: Vec<ScriptDef>,
+    /// The skill's own directory; preflight scripts are resolved
+    /// against `dir/scripts/` (any regular file, not only the
+    /// executable ones exposed as tools).
+    pub dir: PathBuf,
+}
+
+/// One `[agents.<id>] preflight` entry, resolved against a skill:
+/// a script run to completion before the agent's first LLM round,
+/// with its output injected into the agent's context. Unlike
+/// [`ScriptDef`] the file need not be executable (the runner uses
+/// `sh`), so preflight-only orchestrators never appear as tools.
+#[derive(Debug, Clone)]
+pub struct PreflightDef {
+    /// Full entry as configured, e.g. `ipa-gate all`.
+    pub label: String,
+    /// Script file under `<skill>/scripts/`.
+    pub path: PathBuf,
+    /// Arguments passed to the script on stdin.
+    pub args: String,
+    /// Time budget for this entry (`limits.preflight_timeout_secs`).
+    pub timeout: std::time::Duration,
+}
+
+impl PreflightDef {
+    /// Run via `sh <path>` with `cwd = repository`, stdin `args`, and
+    /// the configured time budget; stdout (+ stderr, exit status) is
+    /// capped like a tool result. Returns the text and whether the
+    /// script exited successfully within its budget.
+    pub fn run(&self, args: &str, repository: &Path) -> (String, bool) {
+        let mut command = std::process::Command::new("sh");
+        command
+            .arg(&self.path)
+            .current_dir(repository)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let outcome = run_process(command, args, self.timeout);
+        match outcome {
+            ProcessOutcome::SpawnFailed(err) => (
+                format!("error: could not run preflight script: {err}"),
+                false,
+            ),
+            ProcessOutcome::WaitFailed(err) => (
+                format!("error: could not wait for preflight script: {err}"),
+                false,
+            ),
+            ProcessOutcome::TimedOut => (
+                format!(
+                    "error: preflight script exceeded the {}s time limit",
+                    self.timeout.as_secs()
+                ),
+                false,
+            ),
+            ProcessOutcome::Finished(output) => {
+                let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+                let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+                if !stderr.trim().is_empty() {
+                    text.push_str("\n[stderr]\n");
+                    text.push_str(&stderr);
+                }
+                let ok = output.status.success();
+                if !ok {
+                    text.push_str(&format!(
+                        "\n[exit status: {}]",
+                        output.status.code().unwrap_or(-1)
+                    ));
+                }
+                truncate_utf8(&mut text, SCRIPT_OUTPUT_CAP);
+                (text, ok)
+            }
+        }
+    }
 }
 
 /// One executable script under `<skill>/scripts/`, exposed to the
@@ -67,40 +139,68 @@ impl ScriptDef {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        let mut child = match command.spawn() {
-            Ok(child) => child,
-            Err(err) => return format!("error: could not run script: {err}"),
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            // A closed stdin on script exit must not fail the write.
-            let _ = stdin.write_all(args.as_bytes());
-        }
-        let outcome = match wait_with_timeout(&mut child, SCRIPT_TIMEOUT) {
-            Ok(output) => output,
-            Err(err) => return format!("error: could not wait for script: {err}"),
-        };
-        let Some(output) = outcome else {
-            // Timed out and killed: report the limit.
-            return format!(
+        match run_process(command, args, SCRIPT_TIMEOUT) {
+            ProcessOutcome::SpawnFailed(err) => {
+                format!("error: could not run script: {err}")
+            }
+            ProcessOutcome::WaitFailed(err) => {
+                format!("error: could not wait for script: {err}")
+            }
+            ProcessOutcome::TimedOut => format!(
                 "error: script exceeded the {}s time limit",
                 SCRIPT_TIMEOUT.as_secs()
-            );
-        };
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        let mut text = stdout;
-        if !stderr.trim().is_empty() {
-            text.push_str("\n[stderr]\n");
-            text.push_str(&stderr);
+            ),
+            ProcessOutcome::Finished(output) => {
+                let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+                let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+                let mut text = stdout;
+                if !stderr.trim().is_empty() {
+                    text.push_str("\n[stderr]\n");
+                    text.push_str(&stderr);
+                }
+                if !output.status.success() {
+                    text.push_str(&format!(
+                        "\n[exit status: {}]",
+                        output.status.code().unwrap_or(-1)
+                    ));
+                }
+                truncate_utf8(&mut text, SCRIPT_OUTPUT_CAP);
+                text
+            }
         }
-        if !output.status.success() {
-            text.push_str(&format!(
-                "\n[exit status: {}]",
-                output.status.code().unwrap_or(-1)
-            ));
-        }
-        truncate_utf8(&mut text, SCRIPT_OUTPUT_CAP);
-        text
+    }
+}
+
+/// Result of spawning and waiting for a script process.
+enum ProcessOutcome {
+    SpawnFailed(std::io::Error),
+    WaitFailed(std::io::Error),
+    TimedOut,
+    Finished(std::process::Output),
+}
+
+/// Spawn `command` with `args` written to its stdin and wait up to
+/// `timeout` (killing the child at the deadline). Captures stdout and
+/// stderr.
+fn run_process(
+    mut command: std::process::Command,
+    args: &str,
+    timeout: std::time::Duration,
+) -> ProcessOutcome {
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(err) => return ProcessOutcome::SpawnFailed(err),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        // A closed stdin on script exit must not fail the write.
+        let _ = stdin.write_all(args.as_bytes());
+    }
+    match wait_with_timeout(&mut child, timeout) {
+        Ok(output) => match output {
+            Some(output) => ProcessOutcome::Finished(output),
+            None => ProcessOutcome::TimedOut,
+        },
+        Err(err) => ProcessOutcome::WaitFailed(err),
     }
 }
 
@@ -154,6 +254,72 @@ fn truncate_utf8(text: &mut String, max_bytes: usize) {
     text.push_str("…[truncated]");
 }
 
+impl Skill {
+    /// Resolve one `[agents.<id>] preflight` entry (`name [args]`)
+    /// against this skill's `scripts/` directory. Any regular file
+    /// matches — executable or not — by file name or file stem, so
+    /// preflight-only orchestrators need no executable bit (and thus
+    /// are never exposed as model tools). Fails loudly on unknown or
+    /// path-shaped names.
+    pub fn resolve_preflight(
+        &self,
+        entry: &str,
+        timeout: std::time::Duration,
+    ) -> anyhow::Result<PreflightDef> {
+        let entry = entry.trim();
+        let (name, args) = match entry.split_once(char::is_whitespace) {
+            Some((name, args)) => (name, args.trim()),
+            None => (entry, ""),
+        };
+        if name.is_empty() {
+            anyhow::bail!("skill '{}': empty preflight entry", self.name);
+        }
+        if name.contains('/') || name.contains('\\') || name.contains("..") {
+            anyhow::bail!(
+                "skill '{}': preflight entry {:?} must be a plain script name, not a path",
+                self.name,
+                entry
+            );
+        }
+        let scripts_dir = self.dir.join("scripts");
+        // A skill without a scripts/ directory simply has no preflight
+        // scripts; report the entry as not found.
+        let candidates = match std::fs::read_dir(&scripts_dir) {
+            Ok(candidates) => candidates,
+            Err(_) => {
+                anyhow::bail!(
+                    "skill '{}': preflight script '{}' not found under {}",
+                    self.name,
+                    name,
+                    scripts_dir.display()
+                );
+            }
+        };
+        for candidate in candidates {
+            let path = candidate?.path();
+            if !path.is_file() {
+                continue;
+            }
+            let matches = path.file_name().and_then(|n| n.to_str()) == Some(name)
+                || path.file_stem().and_then(|s| s.to_str()) == Some(name);
+            if matches {
+                return Ok(PreflightDef {
+                    label: entry.to_owned(),
+                    path,
+                    args: args.to_owned(),
+                    timeout,
+                });
+            }
+        }
+        anyhow::bail!(
+            "skill '{}': preflight script '{}' not found under {}",
+            self.name,
+            name,
+            scripts_dir.display()
+        );
+    }
+}
+
 /// Load skills from the given directories. Each subdirectory with a
 /// `SKILL.md` becomes a skill; subdirectories without one are skipped
 /// silently. Malformed skills fail loudly with the file path.
@@ -175,6 +341,11 @@ pub fn load_skills(dirs: &[PathBuf]) -> anyhow::Result<Vec<Skill>> {
                 // Not a skill folder (e.g. references/); skip silently.
                 continue;
             }
+            // Canonicalize so script paths stay valid regardless of the
+            // process working directory: scripts execute with the
+            // repository under review as cwd, which is usually not the
+            // directory the skill was discovered from.
+            let path = path.canonicalize().unwrap_or(path);
             skills.push(parse_skill(&path, &skill_md)?);
         }
     }
@@ -226,6 +397,7 @@ fn parse_skill(dir: &Path, skill_md: &Path) -> anyhow::Result<Skill> {
         description: description.to_owned(),
         instructions: instructions.trim_start_matches('\n').to_owned(),
         scripts,
+        dir: dir.to_owned(),
     })
 }
 
@@ -449,6 +621,92 @@ mod tests {
         assert!(output.contains("[stderr]"));
         assert!(output.contains("before"));
         assert!(output.contains("[exit status: 3]"), "{output}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_resolves_any_script_file_and_runs_via_sh() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill_dir = write_skill(dir.path(), "gated", "body");
+        let scripts_dir = skill_dir.join("scripts");
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+        // A non-executable orchestrator: resolvable as a preflight but
+        // never exposed as a model tool.
+        std::fs::write(
+            scripts_dir.join("gate"),
+            "#!/bin/sh\necho \"gate:$(cat)\"\n",
+        )
+        .unwrap();
+        make_executable(&scripts_dir.join("probe.sh"), "#!/bin/sh\ncat\n");
+
+        let skills = load_skills(&[dir.path().to_path_buf()]).unwrap();
+        let skill = &skills[0];
+        // Only the executable file became a tool.
+        assert_eq!(skill.scripts.len(), 1);
+        assert_eq!(skill.scripts[0].tool_name, "run_gated_probe");
+
+        // Plain name resolves the non-executable file; args ride stdin.
+        let preflight = skill
+            .resolve_preflight("gate phase1", std::time::Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(preflight.label, "gate phase1");
+        assert_eq!(preflight.args, "phase1");
+        assert!(preflight.path.ends_with("gate"));
+        let (text, ok) = preflight.run(&preflight.args, dir.path());
+        assert!(ok, "{text}");
+        assert!(text.contains("gate:phase1"), "{text}");
+
+        // Stem matching resolves executable files too.
+        let preflight = skill
+            .resolve_preflight("probe", std::time::Duration::from_secs(60))
+            .unwrap();
+        assert!(preflight.path.ends_with("probe.sh"));
+    }
+
+    #[test]
+    fn preflight_resolution_rejects_unknown_and_path_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        write_skill(dir.path(), "gated", "body");
+        let skills = load_skills(&[dir.path().to_path_buf()]).unwrap();
+        let skill = &skills[0];
+        let timeout = std::time::Duration::from_secs(60);
+
+        let err = skill.resolve_preflight("no-such-script", timeout).unwrap_err();
+        assert!(err.to_string().contains("not found"), "{err}");
+
+        let err = skill.resolve_preflight("../etc/passwd", timeout).unwrap_err();
+        assert!(err.to_string().contains("plain script name"), "{err}");
+
+        let err = skill.resolve_preflight("", timeout).unwrap_err();
+        assert!(err.to_string().contains("empty"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_timeout_and_failure_report_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill_dir = write_skill(dir.path(), "gated", "body");
+        let scripts_dir = skill_dir.join("scripts");
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+        std::fs::write(scripts_dir.join("slow"), "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::write(scripts_dir.join("bad"), "#!/bin/sh\necho boom >&2\nexit 3\n").unwrap();
+        let skills = load_skills(&[dir.path().to_path_buf()]).unwrap();
+        let skill = &skills[0];
+
+        let preflight = skill
+            .resolve_preflight("slow", std::time::Duration::from_secs(1))
+            .unwrap();
+        let (text, ok) = preflight.run("", dir.path());
+        assert!(!ok);
+        assert!(text.contains("exceeded the 1s time limit"), "{text}");
+
+        let preflight = skill
+            .resolve_preflight("bad", std::time::Duration::from_secs(10))
+            .unwrap();
+        let (text, ok) = preflight.run("", dir.path());
+        assert!(!ok);
+        assert!(text.contains("[stderr]"));
+        assert!(text.contains("[exit status: 3]"), "{text}");
     }
 
     #[test]

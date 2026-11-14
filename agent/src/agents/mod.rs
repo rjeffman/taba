@@ -33,6 +33,10 @@ pub struct AgentDefinition {
     /// Skill scripts exposed as tools for this agent; empty when no
     /// skill with scripts is bound.
     pub scripts: Vec<crate::skills::ScriptDef>,
+    /// Skill scripts run to completion before the first LLM round
+    /// (`[agents.<id>] preflight`); their output is injected into the
+    /// agent's context.
+    pub preflight: Vec<crate::skills::PreflightDef>,
 }
 
 pub fn correctness() -> AgentDefinition {
@@ -41,6 +45,7 @@ pub fn correctness() -> AgentDefinition {
         system_prompt: include_str!("../../prompts/correctness.md").to_owned(),
         max_findings: 10,
         scripts: Vec::new(),
+        preflight: Vec::new(),
     }
 }
 
@@ -59,6 +64,7 @@ pub fn registry() -> Vec<AgentDefinition> {
         .to_owned(),
         max_findings,
         scripts: Vec::new(),
+        preflight: Vec::new(),
     };
     vec![
         correctness(),
@@ -124,6 +130,78 @@ pub struct AgentStats {
     pub repaired: bool,
     /// Number of skill scripts executed via model tool calls.
     pub tool_calls: u32,
+    /// Preflight scripts run before the first LLM round.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub preflight: Vec<PreflightStat>,
+}
+
+/// One `[agents.<id>] preflight` entry's outcome for the manifest.
+#[derive(Debug, Clone, Serialize)]
+pub struct PreflightStat {
+    /// The configured entry, e.g. `ipa-gate all`.
+    pub script: String,
+    /// Exited zero within the time budget.
+    pub ok: bool,
+    /// Wall-clock duration in seconds.
+    pub seconds: u64,
+    /// One-line distillation of the script's output — the reason a
+    /// short run ended the way it did (first `error:` line, or the
+    /// terminal `state:` verdict with its stage).
+    pub result: String,
+}
+
+/// Distill a preflight output to one line: the first `error:` line
+/// (the gate could not run, or a phase refused), otherwise the first
+/// `state: failed` verdict with the stage it failed at, otherwise the
+/// last `state:` line, otherwise the first content line.
+fn distill_preflight_result(output: &str) -> String {
+    let lines: Vec<&str> = output.lines().map(str::trim).collect();
+    for (index, line) in lines.iter().enumerate() {
+        if line.starts_with("error:") {
+            return truncate_line(line);
+        }
+        if *line == "state: failed" {
+            let stage = lines[index..]
+                .iter()
+                .take(5)
+                .find(|l| l.starts_with("stage:"))
+                .map(|l| format!(" ({l})"))
+                .unwrap_or_default();
+            return truncate_line(&format!("{line}{stage}"));
+        }
+    }
+    let mut state = String::new();
+    let mut fallback = String::new();
+    for line in &lines {
+        if line.starts_with("state:") {
+            state = (*line).to_owned();
+        }
+        if fallback.is_empty()
+            && !line.is_empty()
+            && !line.starts_with("===")
+            && *line != "[stderr]"
+        {
+            fallback = (*line).to_owned();
+        }
+    }
+    if !state.is_empty() {
+        truncate_line(&state)
+    } else {
+        truncate_line(&fallback)
+    }
+}
+
+fn truncate_line(line: &str) -> String {
+    const MAX: usize = 200;
+    if line.len() <= MAX {
+        line.to_owned()
+    } else {
+        let mut cut = MAX;
+        while !line.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!("{}…", &line[..cut])
+    }
 }
 
 /// Outcome of one specialist run: schema-valid findings and questions.
@@ -159,6 +237,26 @@ fn repair_message(original: &str, errors: &[String]) -> String {
     )
 }
 
+/// Frame the preflight script outputs injected ahead of the diff:
+/// machine-produced facts, not the model's own work.
+fn preflight_context(blocks: &[String]) -> String {
+    let mut text = String::from(
+        "The review pipeline ran the verification scripts below \
+         deterministically, before your round; you did not run them and cannot \
+         re-run them. Their output is machine-produced ground truth: trust it \
+         over any assumption about whether the patch builds or passes tests. \
+         A block reporting a failure is evidence for a finding, as the system \
+         prompt describes; a block that itself starts with an `error:` line \
+         means the gate could not run in this environment (not a patch \
+         defect).\n\n",
+    );
+    for block in blocks {
+        text.push_str(block);
+        text.push_str("\n\n");
+    }
+    text
+}
+
 /// Run one specialist: LLM call, JSON extraction, schema validation with
 /// a single repair round-trip, then evidence and line checks.
 pub fn run_specialist(
@@ -189,7 +287,6 @@ pub(crate) fn run_specialist_inner(
         })?;
     }
 
-    let user = build_user_message(diff_text, context);
     let mut stats = AgentStats {
         id: def.id.to_owned(),
         model: client
@@ -198,6 +295,47 @@ pub(crate) fn run_specialist_inner(
             .clone()
             .unwrap_or_else(|| DEFAULT_MODEL_LABEL.to_owned()),
         ..Default::default()
+    };
+
+    // Preflight: run the agent's gate scripts to completion before any
+    // LLM round and collect their output as injected context. A script
+    // that fails or times out does not abort the review — its error
+    // text becomes context the agent can report.
+    let mut preflight_blocks: Vec<String> = Vec::new();
+    for preflight in &def.preflight {
+        if let Some(tx) = events {
+            tx.send(ReviewEvent::PreflightStarted {
+                agent: def.id.to_owned(),
+                script: preflight.label.clone(),
+            })?;
+        }
+        let started = std::time::Instant::now();
+        let (output, ok) = preflight.run(&preflight.args, repository);
+        let seconds = started.elapsed().as_secs();
+        let result = distill_preflight_result(&output);
+        stats.preflight.push(PreflightStat {
+            script: preflight.label.clone(),
+            ok,
+            seconds,
+            result: result.clone(),
+        });
+        if let Some(tx) = events {
+            tx.send(ReviewEvent::PreflightFinished {
+                agent: def.id.to_owned(),
+                script: preflight.label.clone(),
+                ok,
+                seconds,
+                result,
+            })?;
+        }
+        preflight_blocks.push(format!("[preflight: {}]\n{}", preflight.label, output));
+    }
+
+    let user = build_user_message(diff_text, context);
+    let user = if preflight_blocks.is_empty() {
+        user
+    } else {
+        format!("{}{}", preflight_context(&preflight_blocks), user)
     };
 
     let wall_started_ms = epoch_ms();

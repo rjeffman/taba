@@ -139,6 +139,27 @@ fn run_inner(run: &ReviewRun) -> Result<i32, CliError> {
             outcome.report.findings.len(),
             outcome.report.questions.len()
         );
+        // Preflight visibility: which gate scripts ran, how they ended,
+        // and — in one line — why, so a zero-second run is explained
+        // instead of silently reported as "ok".
+        let preflight: Vec<String> = outcome
+            .manifest
+            .agents
+            .iter()
+            .flat_map(|stats| {
+                stats.preflight.iter().map(|run| {
+                    let verdict = if run.ok { "ok" } else { "failed" };
+                    if run.result.is_empty() {
+                        format!("{} {} ({}s)", run.script, verdict, run.seconds)
+                    } else {
+                        format!("{} {} ({}s) — {}", run.script, verdict, run.seconds, run.result)
+                    }
+                })
+            })
+            .collect();
+        if !preflight.is_empty() {
+            eprintln!("taba: preflight: {}", preflight.join(", "));
+        }
     }
     Ok(if outcome.report.has_confirmed_findings() {
         EXIT_FINDINGS

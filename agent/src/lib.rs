@@ -34,6 +34,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
+
+
 /// Input to a review run. Built by the CLI from a diff file, or by the
 /// TUI from the currently selected entry.
 #[derive(Debug, Clone)]
@@ -92,6 +94,23 @@ pub enum ReviewEvent {
         agent: String,
         tool: String,
         args: String,
+    },
+    /// A preflight script (`[agents.<id>] preflight`) started running
+    /// before the agent's first LLM round.
+    PreflightStarted {
+        agent: String,
+        script: String,
+    },
+    /// A preflight script finished; `ok` is true when it exited zero
+    /// within its time budget, and `result` is the one-line
+    /// distillation of its output. The full output is injected into
+    /// the agent's context, not carried in the event.
+    PreflightFinished {
+        agent: String,
+        script: String,
+        ok: bool,
+        seconds: u64,
+        result: String,
     },
     /// A specialist agent finished; counts are post-validation, and
     /// token usage is the cumulative total across all of its rounds.
@@ -398,13 +417,20 @@ fn run_review_with_clients_inner(
     // agent's system prompt and contributes its scripts as tools.
     // Unknown names fail loudly before any request is sent.
     let skills = skills::load_skills(&request.config.skills.directories)?;
+    let preflight_timeout =
+        std::time::Duration::from_secs(request.config.limits.preflight_timeout_secs);
     for def in &mut defs {
-        let Some(skill_name) = request
-            .config
-            .agents
-            .get(def.id)
-            .and_then(|agent| agent.skill.clone())
-        else {
+        let agent_config = request.config.agents.get(def.id);
+        let Some(skill_name) = agent_config.and_then(|agent| agent.skill.clone()) else {
+            if let Some(agent) = agent_config
+                && !agent.preflight.is_empty()
+            {
+                anyhow::bail!(
+                    "agent {}: preflight requires a bound skill (set [agents.{}] skill)",
+                    def.id,
+                    def.id
+                );
+            }
             continue;
         };
         let skill = skills
@@ -418,6 +444,14 @@ fn run_review_with_clients_inner(
             })?;
         def.system_prompt = skill.instructions.clone();
         def.scripts = skill.scripts.clone();
+        // Preflight entries resolve against the bound skill's scripts;
+        // unknown or path-shaped names fail loudly before any request.
+        def.preflight = agent_config
+            .map(|agent| agent.preflight.iter())
+            .into_iter()
+            .flatten()
+            .map(|entry| skill.resolve_preflight(entry, preflight_timeout))
+            .collect::<anyhow::Result<Vec<_>>>()?;
     }
 
     // Fan out with bounded concurrency; aggregate in registry order.
