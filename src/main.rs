@@ -645,6 +645,23 @@ impl App {
         self.profile_selector = Some(ProfileSelector { entries, selected });
     }
 
+/// Open the keyboard-shortcuts modal (`h`).
+fn open_help_modal(&mut self) {
+    if self.review.is_running() || self.selector.is_some() {
+        return;
+    }
+    self.modal = Some(Modal {
+        title: "Keyboard shortcuts".to_owned(),
+        message: keyboard_shortcuts_help(),
+        scroll: 0,
+        close_button: true,
+        no_scroll: false,
+        labels: Vec::new(),
+        buttons: Vec::new(),
+        button_selection: 0,
+    });
+}
+
     fn move_profile_selection(&mut self, offset: isize) {
         if let Some(selector) = &mut self.profile_selector {
             selector.selected = (selector.selected as isize + offset)
@@ -1470,6 +1487,8 @@ impl App {
             }
             match code {
                 KeyCode::Esc => self.modal = None,
+                // `h` toggles the shortcuts modal closed again.
+                KeyCode::Char('h') if help_modal_open(self) => self.modal = None,
                 KeyCode::Up if !modal_no_scroll(self) => {
                     if let Some(modal) = &mut self.modal {
                         modal.scroll = modal.scroll.saturating_sub(1);
@@ -1505,6 +1524,7 @@ impl App {
                 self.code_layout = None;
                 self.update_code_scroll();
             }
+            KeyCode::Char('h') => self.open_help_modal(),
             KeyCode::Char('r') if self.has_review_failure_diagnostics() => {
                 self.open_review_failure_modal();
             }
@@ -2863,6 +2883,46 @@ fn open_in_browser(url: &str) {
 
 fn modal_no_scroll(app: &App) -> bool {
     app.modal.as_ref().is_some_and(|modal| modal.no_scroll)
+}
+
+/// The shortcuts listed by the `h` help modal. Sections follow the
+/// README's Keys list; mouse capture and PR selection are modes the
+/// modal opens on top of, so they are noted instead of listed.
+fn keyboard_shortcuts_help() -> String {
+    [
+        "Navigation",
+        "  Tab / Shift+Tab      cycle pane focus forward / backward",
+        "  ↑/↓                  move through lists; code pane: move the selected line",
+        "  ←/→                  horizontal scroll (code panes, no-break mode only)",
+        "  Page Up/Page Down    five hunks in the patch summary; ten lines in panes and modals",
+        "  Home/End             first/last item of the active list",
+        "",
+        "Commits, files, and code",
+        "  Enter                commit list: open details · patch summary: jump to hunk",
+        "                       source pane: open the line's review-comment thread",
+        "  w                    toggle soft line-break mode (break on space / no-break)",
+        "",
+        "Review",
+        "  Ctrl+R               start (or cancel) an AI review of the full change set",
+        "  r                    reopen the findings modal or failure diagnostics",
+        "  s                    in the findings modal: save the Markdown report",
+        "  Enter                in the findings list: open the entry's detail view",
+        "",
+        "Configuration and mode",
+        "  P                    open the configuration-profile selector",
+        "  m                    toggle mouse capture (off: native text selection works)",
+        "  h                    toggle this shortcuts modal",
+        "",
+        "q quits · Esc dismisses the modal, or quits when no modal is open",
+    ]
+    .join("\n")
+}
+
+/// Whether the keyboard-shortcuts modal is open.
+fn help_modal_open(app: &App) -> bool {
+    app.modal
+        .as_ref()
+        .is_some_and(|modal| modal.title == "Keyboard shortcuts")
 }
 
 fn modal_rect(area: Rect) -> Rect {
@@ -4277,6 +4337,38 @@ mod tests {
         app.handle_key(KeyCode::Home, &repo).unwrap();
         app.handle_key(KeyCode::Enter, &repo).unwrap();
         assert_eq!(app.profile, ProfileChoice::Base);
+    }
+
+    #[test]
+    fn help_modal_opens_scrolls_and_closes() {
+        let temp = TempDirectory::new();
+        let repo = Repository::init(&temp.0).unwrap();
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
+
+        // `h` opens the shortcuts modal with every section present.
+        app.handle_key(KeyCode::Char('h'), &repo).unwrap();
+        let modal = app.modal.as_ref().expect("help modal open");
+        assert_eq!(modal.title, "Keyboard shortcuts");
+        assert!(modal.message.contains("Ctrl+R"), "{}", modal.message);
+        assert!(modal.message.contains("Tab / Shift+Tab"));
+        assert!(modal.message.contains('P'));
+        assert!(modal.close_button);
+
+        // While open, keys only scroll the modal; `h` re-toggles it
+        // closed the same way Esc does.
+        let modal = app.modal.as_mut().unwrap();
+        let scroll_before = modal.scroll;
+        drop(modal);
+        app.handle_key(KeyCode::PageDown, &repo).unwrap();
+        assert!(app.modal.as_ref().unwrap().scroll > scroll_before);
+        app.handle_key(KeyCode::Char('h'), &repo).unwrap();
+        assert!(app.modal.is_none());
+
+        // Esc closes it too.
+        app.handle_key(KeyCode::Char('h'), &repo).unwrap();
+        assert!(app.modal.is_some());
+        app.handle_key(KeyCode::Esc, &repo).unwrap();
+        assert!(app.modal.is_none());
     }
 
     #[test]
