@@ -28,8 +28,8 @@ use git2::Repository;
 use reviewer::cli as headless;
 
 use crate::{
-    LaunchOptions, PrSpec, RepoSpec, fetch_pr_data, parse_repo_spec,
-    review::{pr_unified_diff, worktree_unified_diff},
+    LaunchOptions, PrData, PrSpec, RepoSpec, fetch_pr_data, parse_repo_spec,
+    review::{materialize_pr_checkout, pr_unified_diff, worktree_unified_diff},
     run,
 };
 
@@ -556,18 +556,45 @@ fn run_headless(repo: &Repository, args: &TabaArgs) -> i32 {
     if args.pr_number.is_none() && args.repo_spec.is_some() {
         exit_invalid_input("--repo requires --pr");
     }
-    let repository = repo
-        .workdir()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| repo.path().to_path_buf());
-    let diff_text = match headless_diff(repo, args) {
-        Ok(text) => text,
+    let target = match headless_target(repo, args) {
+        Ok(target) => target,
         Err(failure) => {
             eprintln!("{}", failure.message);
             if failure.code == headless::EXIT_INVALID_INPUT {
                 eprintln!("Try 'taba --help' for more information.");
             }
             return failure.code;
+        }
+    };
+    let (diff_text, repository, mode) = match target {
+        HeadlessTarget::Local(diff_text) => {
+            let repository = repo
+                .workdir()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| repo.path().to_path_buf());
+            (diff_text, repository, reviewer::ReviewMode::Local)
+        }
+        HeadlessTarget::PullRequest { diff_text, pr } => {
+            let repository = materialize_pr_checkout(&pr, repo).map_err(|err| {
+                HeadlessFailure::runtime(format!(
+                    "could not prepare the pull-request tree: {err:#}"
+                ))
+            });
+            let repository = match repository {
+                Ok(path) => path,
+                Err(failure) => {
+                    eprintln!("{}", failure.message);
+                    return failure.code;
+                }
+            };
+            (
+                diff_text,
+                repository,
+                reviewer::ReviewMode::PullRequest {
+                    base: pr.base_sha.clone(),
+                    head: pr.head_sha.clone(),
+                },
+            )
         }
     };
     let run = headless::ReviewRun {
@@ -582,16 +609,25 @@ fn run_headless(repo: &Repository, args: &TabaArgs) -> i32 {
         format: args.format.clone().unwrap_or_else(|| "md".to_owned()),
         manifest: args.manifest.clone(),
         summary: args.summary,
-        mode: reviewer::ReviewMode::Local,
+        mode,
     };
     headless::run(&run)
 }
 
-/// Build the diff for a headless review: the `--patch` file, the
-/// `--repo`/`--pr` pull request, or the repository's current changes.
-fn headless_diff(repo: &Repository, args: &TabaArgs) -> Result<String, HeadlessFailure> {
+/// The target a headless review runs against: the `--patch` file, the
+/// repository's current changes, or a `--repo`/`--pr` pull request.
+enum HeadlessTarget {
+    /// Diff text for a working-tree or `--patch` review.
+    Local(String),
+    /// Diff text plus the fetched pull request.
+    PullRequest { diff_text: String, pr: PrData },
+}
+
+fn headless_target(repo: &Repository, args: &TabaArgs) -> Result<HeadlessTarget, HeadlessFailure> {
     if let Some(patch) = &args.patch {
-        return load_patch(patch).map_err(HeadlessFailure::invalid);
+        return load_patch(patch)
+            .map(HeadlessTarget::Local)
+            .map_err(HeadlessFailure::invalid);
     }
     if let (Some(spec), Some(number)) = (&args.repo_spec, args.pr_number) {
         let pr = fetch_pr_data(&PrSpec {
@@ -602,7 +638,9 @@ fn headless_diff(repo: &Repository, args: &TabaArgs) -> Result<String, HeadlessF
         .map_err(|err| {
             HeadlessFailure::runtime(format!("could not fetch pull request #{number}: {err:#}"))
         })?;
-        return pr_unified_diff(&pr).map_err(|err| HeadlessFailure::invalid(format!("{err:#}")));
+        return pr_unified_diff(&pr)
+            .map(|diff_text| HeadlessTarget::PullRequest { diff_text, pr })
+            .map_err(|err| HeadlessFailure::invalid(format!("{err:#}")));
     }
     let text = worktree_unified_diff(repo).map_err(|err| {
         HeadlessFailure::runtime(format!(
@@ -624,7 +662,7 @@ fn headless_diff(repo: &Repository, args: &TabaArgs) -> Result<String, HeadlessF
             "no changes to review in the working tree".to_owned(),
         ));
     }
-    Ok(text)
+    Ok(HeadlessTarget::Local(text))
 }
 
 /// Read and validate a `--patch` diff file. Messages and exit codes

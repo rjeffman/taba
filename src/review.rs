@@ -1102,6 +1102,144 @@ fn diff_to_text(diff: &git2::Diff<'_>) -> Result<String> {
     Ok(out)
 }
 
+/// Everything needed to materialize a PR-head checkout.
+pub(crate) struct CheckoutSpec {
+    /// Git URL the PR refs are fetched from (the upstream repository).
+    pub fetch_url: String,
+    pub number: u64,
+    pub base_branch: Option<String>,
+    pub head_sha: String,
+}
+
+impl CheckoutSpec {
+    fn from_pr(pr: &PrData) -> Self {
+        Self {
+            fetch_url: format!("https://github.com/{}/{}.git", pr.owner, pr.repository),
+            number: pr.number,
+            base_branch: pr.base_branch.clone(),
+            head_sha: pr.head_sha.clone(),
+        }
+    }
+}
+
+/// Materialize a checkout of the pull request's head tree under the
+/// review cache directory, reusing a cached checkout while the head
+/// SHA matches. Preflight scripts and context expansion run against
+/// it in PR mode.
+pub(crate) fn materialize_pr_checkout(pr: &PrData, source: &Repository) -> Result<PathBuf> {
+    let root = review_cache_root()
+        .unwrap_or_else(std::env::temp_dir)
+        .join(CACHE_DIR)
+        .join("checkouts");
+    materialize_checkout(&CheckoutSpec::from_pr(pr), source, &root)
+}
+
+fn materialize_checkout(spec: &CheckoutSpec, source: &Repository, root: &Path) -> Result<PathBuf> {
+    let sha12 = &spec.head_sha[..spec.head_sha.len().min(12)];
+    let path = root.join(format!("pr-{}-{}", spec.number, sha12));
+    let staging = root.join(format!(".staging-pr-{}-{}", spec.number, sha12));
+    let marker = path.join(".taba-checkout-sha");
+
+    // Cache hit: the marker names the head this tree already holds.
+    // Reset tracked files a previous script run may have dirtied and
+    // keep untracked build artifacts — that is the point of reuse.
+    if marker_matches(&marker, &spec.head_sha)
+        && reset_cached_checkout(&path, &spec.head_sha).is_ok()
+    {
+        return Ok(path);
+    }
+
+    // Build in staging and rename into place: an interrupted run never
+    // leaves a half-built checkout that a later run could mistake for
+    // a cache hit (the marker is written last, inside staging).
+    let _ = std::fs::remove_dir_all(&path);
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging).with_context(|| {
+        format!("could not create the checkout staging directory {}", staging.display())
+    })?;
+
+    // Local clone of the user's repository: cheap (usually hardlinked)
+    // and it carries the local history, which usually already contains
+    // the base commit.
+    let cloned = Repository::clone(source.path().to_str().unwrap_or_default(), &staging)
+        .with_context(|| "could not clone the local repository")?;
+    let head_oid = git2::Oid::from_str(&spec.head_sha)
+        .with_context(|| format!("invalid pull-request head SHA '{}'", spec.head_sha))?;
+
+    // Fetch the PR head from the upstream repository. Offline, or when
+    // the upstream is unreachable, the local clone may already contain
+    // the head commit (the user has the PR checked out); only a missing
+    // commit after a successful fetch is fatal.
+    let mut fetch_error = None;
+    if let Err(err) = fetch_ref(&cloned, &spec.fetch_url, &format!("refs/pull/{}/head", spec.number))
+    {
+        fetch_error = Some(err);
+    }
+    if cloned.find_commit(head_oid).is_err() {
+        if let Some(err) = fetch_error {
+            return Err(anyhow::anyhow!(
+                "could not fetch pull request #{} from {}: {err}",
+                spec.number,
+                spec.fetch_url
+            ));
+        }
+        return Err(anyhow::anyhow!(
+            "pull request #{} head {sha12} not found after fetching; \
+             the pull request may have been updated, restart the review",
+            spec.number
+        ));
+    }
+
+    // Best effort: place the base commit in the object store (the
+    // branch may be gone, and the local clone may already have it) so
+    // scripts can diff `base..head`.
+    if let Some(branch) = &spec.base_branch {
+        let _ = fetch_ref(&cloned, &spec.fetch_url, &format!("refs/heads/{branch}"));
+    }
+
+    cloned
+        .set_head_detached(head_oid)
+        .with_context(|| "could not check out the pull-request head")?;
+    cloned
+        .checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
+        .with_context(|| "could not check out the pull-request head")?;
+    std::fs::write(&staging.join(".taba-checkout-sha"), &spec.head_sha).with_context(|| {
+        format!("could not write the checkout marker {}", staging.display())
+    })?;
+    std::fs::rename(&staging, &path).with_context(|| {
+        format!("could not move the checkout into place at {}", path.display())
+    })?;
+    Ok(path)
+}
+
+/// Whether the marker file names the given head SHA.
+fn marker_matches(marker: &Path, head_sha: &str) -> bool {
+    std::fs::read_to_string(marker)
+        .map(|content| content == head_sha)
+        .unwrap_or(false)
+}
+
+/// Open a cached checkout and reset it to the head SHA: detached HEAD
+/// plus a forced checkout restores tracked files without discarding
+/// untracked build artifacts.
+fn reset_cached_checkout(path: &Path, head_sha: &str) -> Result<()> {
+    let repo = Repository::open(path)?;
+    let head_oid = git2::Oid::from_str(head_sha)?;
+    repo.set_head_detached(head_oid)?;
+    repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))?;
+    Ok(())
+}
+
+/// Fetch one refspec from `url` into the repository's object store,
+/// downloading no tags.
+fn fetch_ref(repo: &Repository, url: &str, refspec: &str) -> Result<()> {
+    let mut remote = repo.remote_anonymous(url)?;
+    let mut options = git2::FetchOptions::new();
+    options.download_tags(git2::AutotagOption::None);
+    remote.fetch(&[refspec], Some(&mut options), None)?;
+    Ok(())
+}
+
 fn sanitized_endpoint(endpoint: &str) -> String {
     let Ok(mut url) = reqwest::Url::parse(endpoint) else {
         return "<unparseable endpoint; value redacted>".to_owned();
@@ -1427,16 +1565,29 @@ impl App {
             })
             .map(|def| def.id.to_owned())
             .collect();
-        let repository = repo
-            .workdir()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| repo.path().to_path_buf());
+        let (repository, mode) = if let Some(pr) = self.pr.as_ref() {
+            (
+                materialize_pr_checkout(pr, repo)
+                    .with_context(|| "could not prepare the pull-request tree")?,
+                reviewer::ReviewMode::PullRequest {
+                    base: pr.base_sha.clone(),
+                    head: pr.head_sha.clone(),
+                },
+            )
+        } else {
+            (
+                repo.workdir()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| repo.path().to_path_buf()),
+                reviewer::ReviewMode::Local,
+            )
+        };
         let request = ReviewRequest {
             diff_text,
             repository,
             config,
             agents: self.agents.clone(),
-            mode: reviewer::ReviewMode::Local,
+            mode,
         };
 
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -2695,6 +2846,7 @@ mod tests {
             number: 42,
             head_sha: "abcdefabcdefabcdefabcdefabcdefabcdefabcd".to_owned(),
             base_sha: "b".to_owned(),
+            base_branch: None,
             title: "T".to_owned(),
             author: "a".to_owned(),
             created_at: "2026-01-01".to_owned(),
@@ -2726,6 +2878,7 @@ mod tests {
             number: 1,
             head_sha: "h".to_owned(),
             base_sha: "b".to_owned(),
+            base_branch: None,
             title: "T".to_owned(),
             author: "a".to_owned(),
             created_at: "2026-01-01".to_owned(),
@@ -2743,6 +2896,156 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, "src/a.c");
         assert_eq!(files[0].changed_line_count(), 2);
+    }
+
+    /// Upstream fixture with a two-commit history: `main` at commit A
+    /// (`file.txt = "base"`), `refs/pull/7/head` at commit B
+    /// (`file.txt = "head"`). Returned with (A, B) full SHAs.
+    fn upstream_pr_repo() -> (TempRepo, Repository, String, String) {
+        let temp = TempRepo::new();
+        let repo = Repository::init(temp.path()).unwrap();
+        let signature = git2::Signature::now("t", "t@t").unwrap();
+        let mut index = repo.index().unwrap();
+
+        std::fs::write(temp.path().join("file.txt"), "base\n").unwrap();
+        index.add_path(std::path::Path::new("file.txt")).unwrap();
+        index.write().unwrap();
+        let base_tree = index.write_tree().unwrap();
+        let base_tree = repo.find_tree(base_tree).unwrap();
+        let base = repo
+            .commit(Some("HEAD"), &signature, &signature, "base", &base_tree, &[])
+            .unwrap();
+        repo.reference("refs/heads/main", base, true, "test").unwrap();
+        drop(base_tree);
+
+        std::fs::write(temp.path().join("file.txt"), "head\n").unwrap();
+        index.add_path(std::path::Path::new("file.txt")).unwrap();
+        index.write().unwrap();
+        let head_tree = index.write_tree().unwrap();
+        let head_tree = repo.find_tree(head_tree).unwrap();
+        let parent = repo.find_commit(base).unwrap();
+        let head = repo
+            .commit(None, &signature, &signature, "head", &head_tree, &[&parent])
+            .unwrap();
+        drop(parent);
+        repo.reference("refs/pull/7/head", head, true, "test").unwrap();
+        drop(head_tree);
+
+        (temp, repo, base.to_string(), head.to_string())
+    }
+
+    /// Cache-home guard pointing the checkout root at a temp dir.
+    fn checkout_cache_home() -> PathBuf {
+        let home = std::env::temp_dir().join(format!(
+            "cr-tui-checkout-home-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    #[test]
+    fn materialize_checkout_fetches_pr_head_and_base() {
+        let _global = GLOBAL_STATE.lock().unwrap();
+        let (temp, _repo, base, head) = upstream_pr_repo();
+        let cache_home = checkout_cache_home();
+        CACHE_HOME_OVERRIDE.lock().unwrap().replace(cache_home.clone());
+
+        // An unrelated local repository as the clone source (kept
+        // alive: its Drop removes the directory).
+        let (_work_temp, work_repo) = test_repo();
+
+        let spec = CheckoutSpec {
+            fetch_url: temp.path().to_str().unwrap().to_owned(),
+            number: 7,
+            base_branch: Some("main".to_owned()),
+            head_sha: head.clone(),
+        };
+        let path = materialize_checkout(&spec, &work_repo, &cache_home).unwrap();
+
+        assert_eq!(std::fs::read_to_string(path.join("file.txt")).unwrap(), "head\n");
+        assert_eq!(
+            std::fs::read_to_string(path.join(".taba-checkout-sha")).unwrap(),
+            head
+        );
+        let checkout = Repository::open(&path).unwrap();
+        // Detached HEAD: the reference is not a branch.
+        let head_ref = checkout.head().unwrap();
+        assert!(!head_ref.is_branch());
+        assert_eq!(head_ref.target().unwrap().to_string(), head);
+        drop(head_ref);
+        assert!(checkout.revparse_single(&base).is_ok());
+        let _ = std::fs::remove_dir_all(&cache_home);
+    }
+
+    #[test]
+    fn materialize_checkout_reuses_and_resets_cached_tree() {
+        let _global = GLOBAL_STATE.lock().unwrap();
+        let (temp, repo, _base, head) = upstream_pr_repo();
+        drop(repo);
+        let cache_home = checkout_cache_home();
+        CACHE_HOME_OVERRIDE.lock().unwrap().replace(cache_home.clone());
+
+        let (_work_temp, work_repo) = test_repo();
+
+        let spec = CheckoutSpec {
+            fetch_url: temp.path().to_str().unwrap().to_owned(),
+            number: 7,
+            base_branch: None,
+            head_sha: head.clone(),
+        };
+        let first = materialize_checkout(&spec, &work_repo, &cache_home).unwrap();
+
+        // Reuse: the same path without re-materialization.
+        std::fs::write(first.join("untracked-artifact.txt"), "keep me\n").unwrap();
+        let second = materialize_checkout(&spec, &work_repo, &cache_home).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(
+            std::fs::read_to_string(first.join("untracked-artifact.txt")).unwrap(),
+            "keep me\n"
+        );
+
+        // A dirtied tracked file is reset to the head state.
+        let mut dirtied = std::fs::read_to_string(first.join("file.txt")).unwrap();
+        dirtied.push_str("junk\n");
+        std::fs::write(first.join("file.txt"), dirtied).unwrap();
+        let third = materialize_checkout(&spec, &work_repo, &cache_home).unwrap();
+        assert_eq!(third, first);
+        assert_eq!(std::fs::read_to_string(first.join("file.txt")).unwrap(), "head\n");
+        let _ = std::fs::remove_dir_all(&cache_home);
+    }
+
+    #[test]
+    fn checkout_spec_from_pr_builds_github_url() {
+        let client = reqwest::blocking::Client::new();
+        let pr = PrData {
+            owner: "o".to_owned(),
+            repository: "r".to_owned(),
+            number: 42,
+            head_sha: "abcdefabcdefabcdefabcdefabcdefabcdefabcd".to_owned(),
+            base_sha: "b".to_owned(),
+            base_branch: Some("main".to_owned()),
+            title: "T".to_owned(),
+            author: "a".to_owned(),
+            created_at: "2026-01-01".to_owned(),
+            url: "https://github.com/o/r/pull/42".to_owned(),
+            commits: Vec::new(),
+            files: Vec::new(),
+            labels: Vec::new(),
+            comments: Default::default(),
+            review_comments: Default::default(),
+            review_comment_counts: Default::default(),
+            client,
+        };
+        let spec = CheckoutSpec::from_pr(&pr);
+        assert_eq!(spec.fetch_url, "https://github.com/o/r.git");
+        assert_eq!(spec.number, 42);
+        assert_eq!(spec.base_branch.as_deref(), Some("main"));
+        assert_eq!(spec.head_sha, pr.head_sha);
     }
 
     #[test]
@@ -2770,6 +3073,7 @@ mod tests {
             number: 7,
             head_sha: "abcdefabcdefabcdefabcdefabcdefabcdefabcd".to_owned(),
             base_sha: "b".to_owned(),
+            base_branch: None,
             title: "T".to_owned(),
             author: "a".to_owned(),
             created_at: "2026-01-01".to_owned(),

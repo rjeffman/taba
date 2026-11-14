@@ -278,9 +278,11 @@ struct PrData {
     owner: String,
     repository: String,
     /// PR number on GitHub; used to tag saved report file names.
-    number: u64,
+    pub(crate) number: u64,
     head_sha: String,
     base_sha: String,
+    /// The branch the PR targets (`base.ref`), when GitHub reports it.
+    base_branch: Option<String>,
     title: String,
     author: String,
     created_at: String,
@@ -356,6 +358,7 @@ struct GithubPullRequestSummary {
 #[derive(Deserialize)]
 struct GithubBranch {
     sha: String,
+    r#ref: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2262,6 +2265,7 @@ fn fetch_pr_data(spec: &PrSpec) -> Result<PrData> {
         number: spec.number,
         head_sha: pull.head.sha,
         base_sha: pull.base.sha,
+        base_branch: pull.base.r#ref.clone(),
         title: sanitize_terminal_text(&pull.title),
         author: sanitize_terminal_text(
             &pull
@@ -3846,6 +3850,7 @@ mod tests {
             number: 1,
             head_sha: "head".to_owned(),
             base_sha: "base".to_owned(),
+            base_branch: None,
             title: "PR title".to_owned(),
             author: "author".to_owned(),
             created_at: "2026-01-01".to_owned(),
@@ -4164,6 +4169,7 @@ mod tests {
                 repository: "hello-world".to_owned(),
                 head_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
                 base_sha: "fedcba9876543210fedcba9876543210fedcba98".to_owned(),
+                base_branch: None,
                 title: "Test PR".to_owned(),
                 author: "octocat".to_owned(),
                 created_at: "2026-10-27".to_owned(),
