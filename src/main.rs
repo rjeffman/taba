@@ -36,6 +36,7 @@ use syntect::{easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet};
 
 mod cli;
 mod review;
+mod wrap;
 
 #[derive(Clone, Copy)]
 enum ChangeGroup {
@@ -431,6 +432,15 @@ struct App {
     code_viewport_height: usize,
     diff_vertical: u16,
     diff_horizontal: u16,
+    /// Soft line-break mode of the code panes (`w`).
+    wrap_mode: wrap::WrapMode,
+    /// Content width available to code lines in the panes; synced by
+    /// `draw` like `code_viewport_height` and `0` before the first
+    /// frame (wrapping then degenerates to one line per row).
+    code_wrap_width: usize,
+    /// Rendered-line layout of `diff_rows` under `wrap_mode`; `None`
+    /// when stale (rows, tokens, mode, or width changed).
+    code_layout: Option<wrap::CodeLayout>,
     review: review::ReviewState,
     /// Reviewer configuration profile choice (`-p/--profile`, or the
     /// TUI profile selector).
@@ -576,6 +586,9 @@ impl App {
             code_viewport_height: 5,
             diff_vertical: 0,
             diff_horizontal: 0,
+            wrap_mode: wrap::WrapMode::default(),
+            code_wrap_width: 0,
+            code_layout: None,
             profile: initial.choice,
             available_profiles: initial.available,
             profile_selector: None,
@@ -944,6 +957,7 @@ impl App {
         let versions = self.file_versions(repo)?;
         let Some(FileVersions { original, modified }) = versions else {
             self.diff_rows.clear();
+            self.code_layout = None;
             self.original_note = Some("Select a changed file to review.".to_owned());
             self.modified_note = self.original_note.clone();
             self.patch_lines = vec![PatchLine {
@@ -964,6 +978,7 @@ impl App {
         let (original_text, original_note) = content_for_review(original);
         let (modified_text, modified_note) = content_for_review(modified);
         self.diff_rows = align_file_lines(&original_text, &modified_text);
+        self.code_layout = None;
         let pr_comment_context = match (&self.pr, &self.selected_entry().kind) {
             (Some(pr), EntryKind::Commit { .. }) => Some(pr),
             _ => None,
@@ -1173,12 +1188,41 @@ impl App {
     }
 
     fn update_code_scroll(&mut self) {
-        let max_scroll = self
-            .diff_rows
-            .len()
+        self.ensure_code_layout();
+        let Some(layout) = self.code_layout.as_ref() else {
+            return;
+        };
+        let max_scroll = layout
+            .total_lines
             .saturating_sub(self.code_viewport_height.max(1));
-        let desired_scroll = self.selected_code_row.saturating_sub(2).min(max_scroll);
+        // Keep roughly two rendered lines of context above the
+        // selection; in no-break mode this is the row-based formula.
+        let first_line = layout
+            .row_starts
+            .get(self.selected_code_row)
+            .copied()
+            .unwrap_or(0);
+        let desired_scroll = first_line.saturating_sub(2).min(max_scroll);
         self.diff_vertical = desired_scroll.min(u16::MAX as usize) as u16;
+    }
+
+    /// Compute the rendered-line layout of the current rows if stale.
+    fn ensure_code_layout(&mut self) {
+        if self.code_layout.is_none() {
+            self.code_layout = Some(wrap::layout_rows(
+                &self.diff_rows,
+                self.code_wrap_width,
+                self.wrap_mode,
+            ));
+        }
+    }
+
+    /// Logical row occupying a rendered line index of the code panes.
+    fn code_row_for_line(&mut self, line: usize) -> usize {
+        self.ensure_code_layout();
+        self.code_layout
+            .as_ref()
+            .map_or(0, |layout| layout.row_at(line))
     }
 
     fn cancel_highlighting(&mut self) {
@@ -1247,6 +1291,9 @@ impl App {
                             row.modified_tokens = modified_tokens.next().unwrap_or_default();
                         }
                     }
+                    // Tokens can split lines differently than the plain
+                    // text fallback; the layout must follow the tokens.
+                    self.code_layout = None;
                 }
                 self.highlight_cancel = None;
             }
@@ -1449,6 +1496,14 @@ impl App {
 
         match code {
             KeyCode::Char('P') => self.open_profile_selector(),
+            KeyCode::Char('w') => {
+                // Cycle the code panes' soft line-break mode; breaking
+                // makes horizontal scrolling meaningless.
+                self.wrap_mode = self.wrap_mode.next();
+                self.diff_horizontal = 0;
+                self.code_layout = None;
+                self.update_code_scroll();
+            }
             KeyCode::Char('r') if self.has_review_failure_diagnostics() => {
                 self.open_review_failure_modal();
             }
@@ -1502,10 +1557,10 @@ impl App {
                 Pane::Patch => self.move_patch_selection(1),
                 Pane::Code => self.move_code_selection(1),
             },
-            KeyCode::Left if self.active_pane == Pane::Code => {
+            KeyCode::Left if self.active_pane == Pane::Code && !self.wrap_mode.breaks() => {
                 self.diff_horizontal = self.diff_horizontal.saturating_sub(1);
             }
-            KeyCode::Right if self.active_pane == Pane::Code => {
+            KeyCode::Right if self.active_pane == Pane::Code && !self.wrap_mode.breaks() => {
                 self.diff_horizontal = self.diff_horizontal.saturating_add(1);
             }
             KeyCode::PageUp if self.active_pane == Pane::Patch => {
@@ -1702,7 +1757,10 @@ impl App {
                     };
                     if y > area.y && y < area.y.saturating_add(area.height).saturating_sub(1) {
                         let row_in_view = usize::from(y - area.y - 1);
-                        let row = usize::from(self.diff_vertical) + row_in_view;
+                        // Wrapped rows occupy several rendered lines;
+                        // map the clicked line back to its row.
+                        let rendered_line = usize::from(self.diff_vertical) + row_in_view;
+                        let row = self.code_row_for_line(rendered_line);
                         let now = Instant::now();
                         let previous_click = self.last_code_click.take();
                         let has_marker = |row: &Self, index: usize| {
@@ -2878,6 +2936,14 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &mut App) {
         app.code_viewport_height = viewport_height;
         app.update_code_scroll();
     }
+    let wrap_width =
+        usize::from(areas.original.width.saturating_sub(2)).saturating_sub(wrap::GUTTER_WIDTH);
+    if app.code_wrap_width != wrap_width {
+        app.code_wrap_width = wrap_width;
+        app.code_layout = None;
+        app.update_code_scroll();
+    }
+    app.ensure_code_layout();
 
     if header_height > 0 {
         draw_pr_header(frame, app, areas.header);
@@ -2991,8 +3057,22 @@ fn draw_status_line(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
             Pane::Patch => {
                 "↑/↓ select hunk and jump · Page Up/Down ±5 hunks · Enter review · Tab next · Shift+Tab previous · q/Esc quit".into()
             }
+            Pane::Code if app.wrap_mode.breaks() => {
+                format!(
+                    "↑/↓ move line · click select · Enter comments · wheel moves both views · \
+                     w wrap: {} · Page Up/Down page · Tab next · Shift+Tab previous · q/Esc quit",
+                    app.wrap_mode.label()
+                )
+                .into()
+            }
             Pane::Code => {
-                "↑/↓ move line · click select · Enter comments · wheel moves both views · ←/→ horizontal · Page Up/Down page · Tab next · Shift+Tab previous · q/Esc quit".into()
+                format!(
+                    "↑/↓ move line · click select · Enter comments · wheel moves both views · \
+                     ←/→ horizontal · w wrap: {} · Page Up/Down page · Tab next · \
+                     Shift+Tab previous · q/Esc quit",
+                    app.wrap_mode.label()
+                )
+                .into()
             }
         }
     };
@@ -3072,12 +3152,37 @@ fn draw_code_pane(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect, origina
         .title(format!(" {title} · {path}{note_suffix} "));
 
     let lines: Vec<Line<'static>> = if app.diff_rows.is_empty() {
-        vec![Line::from(note.unwrap_or("(empty file)").to_owned())]
+        let text = note.unwrap_or("(empty file)");
+        if app.wrap_mode.breaks() && app.code_wrap_width > 0 {
+            wrap::wrap_tokens(
+                &[CodeToken {
+                    text: text.to_owned(),
+                    color: Color::White,
+                }],
+                app.code_wrap_width,
+                app.wrap_mode,
+            )
+            .into_iter()
+            .map(|segment| {
+                Line::from(
+                    segment
+                        .iter()
+                        .map(|token| {
+                            Span::styled(token.text.clone(), Style::default().fg(token.color))
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect()
+        } else {
+            vec![Line::from(text.to_owned())]
+        }
     } else {
+        let inner_width = usize::from(area.width.saturating_sub(2));
         app.diff_rows
             .iter()
             .enumerate()
-            .map(|(row_index, row)| {
+            .flat_map(|(row_index, row)| {
                 let (number, text, tokens, changed) = if original {
                     (
                         row.original_number,
@@ -3104,75 +3209,101 @@ fn draw_code_pane(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect, origina
                         (_, false) => Color::Reset,
                     }
                 };
-                let mut spans = vec![
-                    Span::styled(number, Style::default().fg(Color::DarkGray).bg(background)),
-                    Span::styled(" │ ", Style::default().fg(Color::DarkGray).bg(background)),
-                ];
-                if tokens.is_empty() && !text.is_empty() {
-                    spans.push(Span::styled(
-                        text.to_owned(),
-                        Style::default().fg(Color::White).bg(background),
-                    ));
-                } else {
-                    spans.extend(tokens.iter().map(|token| {
-                        Span::styled(
-                            token.text.clone(),
-                            Style::default().fg(token.color).bg(background),
-                        )
-                    }));
-                }
                 let has_comment = if original {
                     row.original_has_comment
                 } else {
                     row.modified_has_comment
                 };
-                if has_comment {
-                    spans.push(Span::styled(
-                        " 💬",
-                        Style::default().fg(Color::Yellow).bg(background),
-                    ));
-                }
                 // Review findings cite new-file lines: mark them on the
                 // modified side, colored by severity.
-                if !original {
-                    if let Some(severity) = app.review.finding_severity(path, row.modified_number) {
-                        spans.push(Span::styled(
-                            " ⚠",
-                            Style::default()
-                                .fg(review::severity_color(severity))
-                                .bg(background),
-                        ));
-                    }
-                }
+                let finding_severity = if !original {
+                    app.review.finding_severity(path, row.modified_number)
+                } else {
+                    None
+                };
                 // Cached review results mark their lines with a robot;
                 // clicking (or Enter) opens the review entry.
-                if !original
-                    && !app
-                        .review
-                        .entries_at(path, row.modified_number)
-                        .is_empty()
-                {
-                    spans.push(Span::styled(
-                        " 🤖",
-                        Style::default().fg(Color::Cyan).bg(background),
-                    ));
+                let has_review_entries =
+                    !original && !app.review.entries_at(path, row.modified_number).is_empty();
+
+                let mut segments = wrap::wrap_tokens(
+                    &wrap::row_content(tokens, text),
+                    app.code_wrap_width,
+                    app.wrap_mode,
+                );
+                // Markers belong to the logical end of the line, and
+                // both panes pad to the taller side of the row so the
+                // sides stay aligned under the shared vertical scroll.
+                let marker_segment = segments.len().saturating_sub(1);
+                let row_height = app.code_layout.as_ref().map_or(segments.len(), |layout| {
+                    layout.row_height(row_index).max(segments.len())
+                });
+                while segments.len() < row_height {
+                    segments.push(Vec::new());
                 }
-                if selected {
-                    spans.push(Span::styled(
-                        " ".repeat(
-                            usize::from(area.width.saturating_sub(2))
-                                + usize::from(app.diff_horizontal),
+
+                let gutter_style = Style::default().fg(Color::DarkGray).bg(background);
+                let mut row_lines = Vec::with_capacity(row_height);
+                for (segment_index, segment) in segments.into_iter().enumerate() {
+                    let mut spans = vec![
+                        Span::styled(
+                            if segment_index == 0 {
+                                number.clone()
+                            } else {
+                                "     ".to_owned()
+                            },
+                            gutter_style,
                         ),
-                        Style::default().bg(background),
-                    ));
+                        Span::styled(" │ ", gutter_style),
+                    ];
+                    spans.extend(segment.iter().map(|token| {
+                        Span::styled(
+                            token.text.clone(),
+                            Style::default().fg(token.color).bg(background),
+                        )
+                    }));
+                    if segment_index == marker_segment {
+                        if has_comment {
+                            spans.push(Span::styled(
+                                " 💬",
+                                Style::default().fg(Color::Yellow).bg(background),
+                            ));
+                        }
+                        if let Some(severity) = finding_severity {
+                            spans.push(Span::styled(
+                                " ⚠",
+                                Style::default()
+                                    .fg(review::severity_color(severity))
+                                    .bg(background),
+                            ));
+                        }
+                        if has_review_entries {
+                            spans.push(Span::styled(
+                                " 🤖",
+                                Style::default().fg(Color::Cyan).bg(background),
+                            ));
+                        }
+                    }
+                    if selected {
+                        spans.push(Span::styled(
+                            " ".repeat(inner_width + usize::from(app.diff_horizontal)),
+                            Style::default().bg(background),
+                        ));
+                    }
+                    row_lines.push(Line::from(spans).style(Style::default().bg(background)));
                 }
-                Line::from(spans).style(Style::default().bg(background))
+                row_lines
             })
             .collect()
     };
-    let code = Paragraph::new(lines)
-        .block(block)
-        .scroll((app.diff_vertical, app.diff_horizontal));
+    let code = Paragraph::new(lines).block(block).scroll((
+        app.diff_vertical,
+        if app.wrap_mode.breaks() {
+            0
+        } else {
+            app.diff_horizontal
+        },
+    ));
     frame.render_widget(code, area);
 }
 
@@ -3644,7 +3775,7 @@ mod tests {
         PrData, PrFile, PrReviewComment, Rect, align_file_lines, build_patch_summary,
         label_foreground, mark_pr_comments, modal_close_rect, parse_github_color, parse_pr_spec,
         parse_repo_spec, pr_file_change, pr_file_has_comment, pr_header_height,
-        review_thread_for_row, sanitize_terminal_text, ui_areas,
+        review_thread_for_row, sanitize_terminal_text, ui_areas, wrap::WrapMode,
     };
 
     struct TempDirectory(PathBuf);
@@ -4160,5 +4291,150 @@ mod tests {
         assert!(text.contains("select profile · Enter apply · Esc cancel"));
         // The active profile is marked with a bullet.
         assert_eq!(text.match_indices("● fast").count(), 1);
+    }
+
+    /// Repository with one tracked file whose worktree (unstaged)
+    /// version extends the third line well past the test wrap width:
+    /// rows 0, 1, 3, 4 stay single lines, row 2 wraps.
+    fn repo_with_wrap_candidate() -> (TempDirectory, Repository) {
+        let temp = TempDirectory::new();
+        let repo = Repository::init(&temp.0).unwrap();
+        fs::write(
+            temp.0.join("long.txt"),
+            "line 1\nline 2\naaaa bbbb cccc dddd\nline 4\nline 5\n",
+        )
+        .unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(std::path::Path::new("long.txt")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let signature = Signature::now("TUI Test", "tui@example.com").unwrap();
+        {
+            let tree = repo.find_tree(tree_id).unwrap();
+            repo.commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                "Initial commit",
+                &tree,
+                &[],
+            )
+            .unwrap();
+        }
+        fs::write(
+            temp.0.join("long.txt"),
+            "line 1\nline 2\naaaa bbbb cccc dddd eeee ffff\nline 4\nline 5\n",
+        )
+        .unwrap();
+        (temp, repo)
+    }
+
+    #[test]
+    fn wrap_mode_key_cycles_and_resets_horizontal_scroll() {
+        let (_temp, repo) = repo_with_wrap_candidate();
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
+        app.active_pane = Pane::Code;
+        app.diff_horizontal = 7;
+
+        app.handle_key(KeyCode::Char('w'), &repo).unwrap();
+        assert_eq!(app.wrap_mode, WrapMode::BreakWord);
+        assert_eq!(app.diff_horizontal, 0);
+        // Horizontal scrolling is ignored while lines break.
+        app.handle_key(KeyCode::Right, &repo).unwrap();
+        assert_eq!(app.diff_horizontal, 0);
+        // ...and works again once breaking is off.
+        app.handle_key(KeyCode::Char('w'), &repo).unwrap();
+        assert_eq!(app.wrap_mode, WrapMode::NoBreak);
+        app.handle_key(KeyCode::Right, &repo).unwrap();
+        assert_eq!(app.diff_horizontal, 1);
+    }
+
+    #[test]
+    fn wrapped_rows_scroll_by_rendered_lines() {
+        let (_temp, repo) = repo_with_wrap_candidate();
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
+        // Simulate draw having synced the pane geometry: at width 15
+        // row 2 wraps into two original and three modified segments.
+        app.code_wrap_width = 15;
+        app.code_viewport_height = 3;
+        app.wrap_mode = WrapMode::BreakWord;
+        app.code_layout = None;
+        app.ensure_code_layout();
+        let layout = app.code_layout.as_ref().unwrap();
+        assert_eq!(layout.row_height(2), 3);
+        assert_eq!(layout.row_starts, [0, 1, 2, 5, 6]);
+        assert_eq!(layout.total_lines, 7);
+
+        app.select_code_row(4, false);
+        // Without wrapping the scroll would be row 4 - 2 = 2; with the
+        // wrapped row above it, row 4 starts at rendered line 6 and the
+        // scroll keeps two rendered lines of context above it.
+        assert_eq!(app.diff_vertical, 4);
+    }
+
+    #[test]
+    fn clicking_a_continuation_line_selects_its_row() {
+        let (_temp, repo) = repo_with_wrap_candidate();
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
+        let areas = ui_areas(Rect::new(0, 0, 120, MIN_TERMINAL_HEIGHT), 0);
+        app.code_viewport_height = usize::from(areas.original.height.saturating_sub(2));
+        app.wrap_mode = WrapMode::BreakWord;
+        app.code_wrap_width = 15;
+        app.code_layout = None;
+        app.diff_vertical = 0;
+
+        // Row 2 occupies rendered lines 2-4 (three segments on the
+        // modified side); click its middle continuation line.
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: areas.original.x + 1,
+            row: areas.original.y + 1 + 3,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_mouse(click, &areas, &repo).unwrap();
+        assert_eq!(app.active_pane, Pane::Code);
+        assert_eq!(app.selected_code_row, 2);
+    }
+
+    #[test]
+    fn code_panes_render_soft_breaks_with_the_return_glyph() {
+        let (_temp, repo) = repo_with_wrap_candidate();
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
+        app.active_pane = Pane::Code;
+        app.wrap_mode = WrapMode::BreakWord;
+        app.code_layout = None;
+
+        // 48 columns: each code pane is 24 wide, 22 of content, 14 of
+        // it usable after the gutter, so the changed line soft-breaks.
+        let backend = ratatui::backend::TestBackend::new(48, MIN_TERMINAL_HEIGHT);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let text: String = buffer
+            .content
+            .iter()
+            .map(|cell| cell.symbol().to_owned())
+            .collect();
+
+        // The wrapped row is split at its spaces...
+        assert!(text.contains("aaaa bbbb"));
+        assert!(text.contains("cccc dddd"));
+        assert!(text.contains("eeee ffff"));
+        // ...every continued segment carries the return glyph (one on
+        // the original side, two on the modified side).
+        assert_eq!(text.match_indices("↵").count(), 3);
+
+        // The status line names the active mode (needs a wider
+        // terminal to fit the whole hint).
+        let backend = ratatui::backend::TestBackend::new(120, MIN_TERMINAL_HEIGHT);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let text: String = buffer
+            .content
+            .iter()
+            .map(|cell| cell.symbol().to_owned())
+            .collect();
+        assert!(text.contains("w wrap: break on space"));
     }
 }
