@@ -469,6 +469,9 @@ struct App {
     /// Whether mouse capture is enabled; when off, the terminal's native
     /// text selection works.
     mouse_capture: bool,
+    /// Absolute path of the reviewed repository's working tree (or the
+    /// git dir for bare repositories); shown on the status line.
+    repo_root: PathBuf,
 }
 
 #[derive(Clone, Copy)]
@@ -598,6 +601,10 @@ impl App {
             agents: launch.agents.clone(),
             patch: launch.patch.clone(),
             auto_review: launch.auto_review,
+            repo_root: repo
+                .workdir()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| repo.path().to_path_buf()),
             review: review::ReviewState::default(),
             pr_header_rect: None,
             mouse_capture: true,
@@ -3088,55 +3095,13 @@ fn draw_pr_header(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
 }
 
 fn draw_status_line(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
-    let navigation: std::borrow::Cow<'static, str> = if app.profile_selector.is_some() {
-        "↑/↓ select profile · Enter apply · Esc cancel".into()
-    } else if app.selector.is_some() {
-        "↑/↓ select PR · Enter review · Esc cancel".into()
-    } else if app.confirm_rerun_modal_open() {
-        "←/→ select button · Enter press · Esc cancel · Ctrl+C quit".into()
-    } else if !app.mouse_capture {
-        "terminal selection mode · drag to select, copy as usual · m re-enable mouse · Ctrl+C quit"
-            .into()
-    } else if app.review_modal_open() {
-        if app.review.detail_open {
-            "↑/↓ scroll · Enter jump · Page Up/Down page · Esc back to list · Ctrl+C quit".into()
-        } else {
-            "↑/↓ select entry · Enter details · s save report · Page Up/Down page · Esc dismiss · Ctrl+C quit".into()
-        }
-    } else if let Some(review_status) = app.review.status_line() {
-        std::borrow::Cow::Owned(review_status)
-    } else if app.modal.is_some() {
-        "↑/↓ scroll · Page Up/Down page · Esc dismiss · Ctrl+C quit".into()
-    } else {
-        match app.active_pane {
-            Pane::Commits => {
-                "↑/↓ select commit · Enter show details · Tab next · Shift+Tab previous · q/Esc quit".into()
-            }
-            Pane::Files => {
-                "↑/↓ select file · Home/End first/last · Tab next · Shift+Tab previous · q/Esc quit".into()
-            }
-            Pane::Patch => {
-                "↑/↓ select hunk and jump · Page Up/Down ±5 hunks · Enter review · Tab next · Shift+Tab previous · q/Esc quit".into()
-            }
-            Pane::Code if app.wrap_mode.breaks() => {
-                format!(
-                    "↑/↓ move line · click select · Enter comments · wheel moves both views · \
-                     w wrap: {} · Page Up/Down page · Tab next · Shift+Tab previous · q/Esc quit",
-                    app.wrap_mode.label()
-                )
-                .into()
-            }
-            Pane::Code => {
-                format!(
-                    "↑/↓ move line · click select · Enter comments · wheel moves both views · \
-                     ←/→ horizontal · w wrap: {} · Page Up/Down page · Tab next · \
-                     Shift+Tab previous · q/Esc quit",
-                    app.wrap_mode.label()
-                )
-                .into()
-            }
-        }
-    };
+    // One short line: what is reviewed (repository, PR when in PR
+    // mode), how the review is doing, and the two keys every screen
+    // shares. Per-pane and per-modal key hints live in the `h` help
+    // modal instead of this line.
+    let segments: Vec<String> = build_status_segments(app);
+    let line = fit_status_line(segments);
+
     let style = if matches!(app.review.status, review::ReviewStatus::Failed(_)) {
         Style::default().fg(Color::LightYellow).bg(Color::LightRed)
     } else {
@@ -3152,7 +3117,7 @@ fn draw_status_line(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
                 Constraint::Length(indicator_width),
             ])
             .split(area);
-        frame.render_widget(Paragraph::new(navigation).style(style), regions[0]);
+        frame.render_widget(Paragraph::new(line).style(style), regions[0]);
         frame.render_widget(
             Paragraph::new(indicator)
                 .alignment(Alignment::Right)
@@ -3160,8 +3125,72 @@ fn draw_status_line(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
             regions[1],
         );
     } else {
-        frame.render_widget(Paragraph::new(navigation).style(style), area);
+        frame.render_widget(Paragraph::new(line).style(style), area);
     }
+}
+
+/// The status line's segments: repository path (shortened), PR
+/// number/repo when in PR mode, the compact review state, and the
+/// fixed help/quit suffix.
+fn build_status_segments(app: &App) -> Vec<String> {
+    let mut segments = vec![shorten_path(&app.repo_root.display().to_string(), 32)];
+    if let Some(pr) = &app.pr {
+        segments.push(format!("PR {} · {}/{}", pr.number, pr.owner, pr.repository));
+    }
+    if let Some(review_status) = app.review.status_line() {
+        segments.push(review_status);
+    }
+    segments.push("h help".to_owned());
+    segments.push("q/Esc quit".to_owned());
+    segments
+}
+
+/// Join the segments into at most 80 columns: drop the repository
+/// segment first (the PR segment names the target too), then
+/// hard-truncate with an ellipsis.
+fn fit_status_line(segments: Vec<String>) -> String {
+    const MAX: usize = 80;
+    let line = segments.join(" · ");
+    if line.chars().count() <= MAX {
+        return line;
+    }
+    let line = if segments.len() > 2 {
+        segments[1..].join(" · ")
+    } else {
+        line
+    };
+    if line.chars().count() <= MAX {
+        return line;
+    }
+    let mut text: String = line.chars().take(MAX - 1).collect();
+    text.push('…');
+    text
+}
+
+/// Shorten a path for the status line: a leading `$HOME` becomes `~`,
+/// then keep the tail (the most specific part) and mark any further
+/// cut with an ellipsis.
+fn shorten_path(path: &str, max_chars: usize) -> String {
+    // The home directory renders as `~` (its literal tail would only
+    // obscure the interesting part of the path).
+    let path = std::env::var_os("HOME").map_or_else(
+        || path.to_owned(),
+        |home| match path.strip_prefix(home.to_string_lossy().as_ref()) {
+            Some("") => "~".to_owned(),
+            Some(rest) => format!("~{rest}"),
+            None => path.to_owned(),
+        },
+    );
+    let path = path.as_str();
+    let count = path.chars().count();
+    if count <= max_chars {
+        return path.to_owned();
+    }
+    let tail: String = path
+        .chars()
+        .skip(count.saturating_sub(max_chars - 1))
+        .collect();
+    format!("…{tail}")
 }
 
 fn draw_history(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
@@ -4356,9 +4385,7 @@ mod tests {
 
         // While open, keys only scroll the modal; `h` re-toggles it
         // closed the same way Esc does.
-        let modal = app.modal.as_mut().unwrap();
-        let scroll_before = modal.scroll;
-        drop(modal);
+        let scroll_before = app.modal.as_ref().unwrap().scroll;
         app.handle_key(KeyCode::PageDown, &repo).unwrap();
         assert!(app.modal.as_ref().unwrap().scroll > scroll_before);
         app.handle_key(KeyCode::Char('h'), &repo).unwrap();
@@ -4393,8 +4420,9 @@ mod tests {
         assert!(text.contains("(base configuration)"));
         assert!(text.contains("fast"));
         assert!(text.contains("slow"));
-        // Status line adapts to the selector.
-        assert!(text.contains("select profile · Enter apply · Esc cancel"));
+        // The status line keeps its fixed short form with the
+        // selector open.
+        assert!(text.contains("h help · q/Esc quit"));
         // The active profile is marked with a bullet.
         assert_eq!(text.match_indices("● fast").count(), 1);
     }
@@ -4533,8 +4561,8 @@ mod tests {
         // the original side, two on the modified side).
         assert_eq!(text.match_indices("↵").count(), 3);
 
-        // The status line names the active mode (needs a wider
-        // terminal to fit the whole hint).
+        // The status line stays short: repository, review state, and
+        // the fixed help/quit suffix.
         let backend = ratatui::backend::TestBackend::new(120, MIN_TERMINAL_HEIGHT);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
@@ -4544,6 +4572,93 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol().to_owned())
             .collect();
-        assert!(text.contains("w wrap: break on space"));
+        assert!(text.contains("h help · q/Esc quit"));
+        let status_row: String = buffer
+            .content
+            .iter()
+            .skip((buffer.area.width * (buffer.area.height - 1)) as usize)
+            .map(|cell| cell.symbol().to_owned())
+            .collect();
+        let status_text = status_row
+            .split("[ Rendering... ]")
+            .next()
+            .unwrap_or(status_row.as_str())
+            .trim_end();
+        assert!(status_text.chars().count() <= 80, "{status_text}");
+    }
+
+    #[test]
+    fn status_line_segments_fit_80_columns() {
+        // Compose a genuinely short case: path, PR, state, suffix.
+        let segments = vec![
+            "/tmp/repo".to_owned(),
+            "PR 7 · o/r".to_owned(),
+            "review done: 1 finding(s)".to_owned(),
+            "h help".to_owned(),
+            "q/Esc quit".to_owned(),
+        ];
+        let line = super::fit_status_line(segments);
+        assert!(line.chars().count() <= 80, "{line}");
+        assert!(line.starts_with("/tmp/repo · PR 7 · o/r"), "{line}");
+        assert!(line.ends_with("h help · q/Esc quit"), "{line}");
+
+        // A path + PR + state that overflow drops the repository
+        // segment first; the fixed suffix survives when it still
+        // fits.
+        let segments = vec![
+            "/Users/someone/Developer/code-reviewer/tui".to_owned(),
+            "PR 42 · o/r".to_owned(),
+            "review done: 1 finding(s), 0 question(s)".to_owned(),
+            "h help".to_owned(),
+            "q/Esc quit".to_owned(),
+        ];
+        let line = super::fit_status_line(segments);
+        assert!(line.chars().count() <= 80, "{line}");
+        assert!(line.starts_with("PR 42 · o/r"), "{line}");
+        assert!(line.ends_with("h help · q/Esc quit"), "{line}");
+
+        // A long repository segment is dropped before truncating.
+        let segments = vec![
+            "…ome/very/long/path/to/a/repository/deep/in/the/tree".to_owned(),
+            "review failed: something went wrong while reviewing".to_owned(),
+            "h help".to_owned(),
+            "q/Esc quit".to_owned(),
+        ];
+        let line = super::fit_status_line(segments);
+        assert!(line.chars().count() <= 80, "{line}");
+        assert!(!line.contains("long/path"), "{line}");
+        assert!(line.starts_with("review failed:"), "{line}");
+
+        // Even without a droppable segment the line truncates with an
+        // ellipsis.
+        let segments = vec!["a".repeat(100), "h help".to_owned()];
+        let line = super::fit_status_line(segments);
+        assert_eq!(line.chars().count(), 80);
+        assert!(line.ends_with('…'), "{line}");
+    }
+
+    #[test]
+    fn shorten_path_keeps_the_tail() {
+        assert_eq!(super::shorten_path("/short/path", 32), "/short/path");
+        let long = "/Users/someone/Developer/code-reviewer/tui";
+        let shortened = super::shorten_path(long, 20);
+        assert_eq!(shortened.chars().count(), 20);
+        assert!(shortened.starts_with('…'));
+        assert!(shortened.ends_with("reviewer/tui"), "{shortened}");
+
+        // A leading `$HOME` becomes `~`; without HOME set the path is
+        // kept as-is. Built from the live `$HOME` so the assertion
+        // holds in any environment (the sandbox's temp HOME included).
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = home.to_string_lossy();
+            let under_home = format!("{}/Developer/tui", home);
+            assert_eq!(
+                super::shorten_path(&under_home, 32),
+                "~/Developer/tui"
+            );
+            assert_eq!(super::shorten_path(home.as_ref(), 32), "~");
+        }
+        let outside_home = "/opt/other/repository";
+        assert_eq!(super::shorten_path(outside_home, 32), outside_home);
     }
 }

@@ -46,13 +46,6 @@ impl WrapMode {
         !matches!(self, WrapMode::NoBreak)
     }
 
-    /// Status-line label for the mode.
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            WrapMode::NoBreak => "no-break",
-            WrapMode::BreakWord => "break on space",
-        }
-    }
 }
 
 /// Columns used by the line-number gutter (`{n:>5} │ `).

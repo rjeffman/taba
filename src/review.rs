@@ -791,6 +791,8 @@ impl ReviewState {
         Some(format!("retrying: {}", parts.join(", ")))
     }
 
+    /// Compact status-line segment for the current review state;
+    /// key hints live on the status line's fixed suffix instead.
     pub fn status_line(&self) -> Option<String> {
         match &self.status {
             ReviewStatus::Idle => None,
@@ -800,19 +802,15 @@ impl ReviewState {
                 let elapsed = self
                     .started_at
                     .map_or(0, |started| started.elapsed().as_secs());
-                let mut text = format!(
-                    "reviewing {} · {done}/{total} agents · {elapsed}s",
-                    self.scope
-                );
+                let mut text = format!("review running {done}/{total} · {elapsed}s");
                 if let Some(retries) = self.retry_summary() {
                     text.push_str(&format!(" · {retries}"));
                 }
-                text.push_str(" · Ctrl+R cancel");
                 Some(text)
             }
             ReviewStatus::Finished => {
                 let mut text = format!(
-                    "review done · {} finding(s), {} question(s) · r results · Ctrl+R re-run",
+                    "review done: {} finding(s), {} question(s)",
                     self.findings.len(),
                     self.questions.len()
                 );
@@ -821,21 +819,17 @@ impl ReviewState {
                 } else if self.imported {
                     text.push_str(" (imported)");
                 }
-                if let Some(path) = &self.saved_to {
-                    text.push_str(&format!(" · report saved: {path}"));
-                }
                 Some(text)
             }
             ReviewStatus::Failed(error) => {
                 let mut short = error.clone();
-                if short.len() > 90 {
-                    truncate_utf8(&mut short, 90);
+                if short.len() > 60 {
+                    truncate_utf8(&mut short, 60);
+                    short.push('…');
                 }
-                Some(format!(
-                    "review failed · {short} · r details · Ctrl+R retry"
-                ))
+                Some(format!("review failed: {short}"))
             }
-            ReviewStatus::Cancelled => Some("review cancelled · Ctrl+R restart".to_owned()),
+            ReviewStatus::Cancelled => Some("review cancelled".to_owned()),
         }
     }
 
@@ -908,6 +902,9 @@ impl ReviewState {
                     }
                 }
             }
+        }
+        if let Some(path) = &self.saved_to {
+            out.push_str(&format!("\nReport saved to: {path}"));
         }
         out.push_str("\n↑/↓ select · Enter details · s save report · Esc close");
         out
@@ -2449,7 +2446,11 @@ mod tests {
         assert!(
             matches!(&app.review.status, ReviewStatus::Failed(error) if error.contains("base URL"))
         );
-        assert!(app.review.status_line().unwrap().contains("r details"));
+        assert!(app
+            .review
+            .status_line()
+            .unwrap()
+            .starts_with("review failed:"));
         assert!(app.failure_modal_open());
         assert!(
             app.modal
@@ -2637,10 +2638,12 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        // The modal shows only the first screenful; Rationale and the
-        // footer are within it, later sections require scrolling.
-        assert!(detail_text.contains("Rationale"));
-        assert!(detail_text.contains("Esc back to list"));
+        // The modal shows only the first screenful (Rationale is the
+        // last visible section); the status line carries the fixed
+        // help/quit suffix.
+        assert!(detail_text.contains("Rationale"), "detail: {detail_text}");
+        assert!(detail_text.contains("h help"), "detail: {detail_text}");
+        assert!(detail_text.contains("q/Esc quit"), "detail: {detail_text}");
         app.close_review_detail();
 
         // Marker: the finding's line shows a severity marker in the code pane.
