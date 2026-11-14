@@ -23,12 +23,12 @@ use crate::{AlignedRow, CodeToken};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum WrapMode {
     /// One rendered line per row; overflow is reachable through
-    /// horizontal scrolling (the original behavior).
-    #[default]
+    /// horizontal scrolling.
     NoBreak,
     /// Wrap after the last space or break character that fits; a word
     /// without a break character that is longer than the width is
     /// hard-cut so no content is hidden.
+    #[default]
     BreakWord,
 }
 

@@ -4347,20 +4347,23 @@ mod tests {
     fn wrap_mode_key_cycles_and_resets_horizontal_scroll() {
         let (_temp, repo) = repo_with_wrap_candidate();
         let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
+        // Word wrap is on from the start.
+        assert_eq!(app.wrap_mode, WrapMode::BreakWord);
         app.active_pane = Pane::Code;
-        app.diff_horizontal = 7;
 
+        // Toggling off enables horizontal scrolling again.
+        app.handle_key(KeyCode::Char('w'), &repo).unwrap();
+        assert_eq!(app.wrap_mode, WrapMode::NoBreak);
+        app.diff_horizontal = 7;
+        app.handle_key(KeyCode::Right, &repo).unwrap();
+        assert_eq!(app.diff_horizontal, 8);
+        // Toggling back on resets the horizontal scroll...
         app.handle_key(KeyCode::Char('w'), &repo).unwrap();
         assert_eq!(app.wrap_mode, WrapMode::BreakWord);
         assert_eq!(app.diff_horizontal, 0);
-        // Horizontal scrolling is ignored while lines break.
+        // ...and horizontal scrolling is ignored while lines break.
         app.handle_key(KeyCode::Right, &repo).unwrap();
         assert_eq!(app.diff_horizontal, 0);
-        // ...and works again once breaking is off.
-        app.handle_key(KeyCode::Char('w'), &repo).unwrap();
-        assert_eq!(app.wrap_mode, WrapMode::NoBreak);
-        app.handle_key(KeyCode::Right, &repo).unwrap();
-        assert_eq!(app.diff_horizontal, 1);
     }
 
     #[test]

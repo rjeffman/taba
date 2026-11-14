@@ -39,7 +39,7 @@ The terminal must be at least 22 lines high to keep five content rows available 
 - `Enter` in the patch summary: focus the combined source pane at the selected hunk
 - `Enter` in the source pane: open the selected line's review-comment thread when available
 - `←` / `→`: horizontal scroll in the code panes; original and modified scroll together (only in `no-break` mode)
-- `w`: toggle the code panes' soft line-break mode: `no-break` (long lines overflow and are reached with `←`/`→`) or `break on space` (wrap after the last space or break character that fits; a word longer than the pane is hard-cut so nothing is hidden). In the breaking mode every wrapped line that continues on the next row ends with a `↵` glyph, with extra room before the marker when the break falls inside a word so it reads apart from the code; both panes pad wrapped rows to the same height so the sides stay aligned, and horizontal scrolling is disabled
+- `w`: toggle the code panes' soft line-break mode: `break on space` (the default — wrap after the last space or break character that fits; a word longer than the pane is hard-cut so nothing is hidden) or `no-break` (long lines overflow and are reached with `←`/`→`). In the breaking mode every wrapped line that continues on the next row ends with a `↵` glyph, with extra room before the marker when the break falls inside a word so it reads apart from the code; both panes pad wrapped rows to the same height so the sides stay aligned, and horizontal scrolling is disabled
 - `Page Up` / `Page Down`: move five hunks in the patch summary, or scroll a code pane / modal by ten lines
 - `Home` / `End`: select the first / last item in the active list
 - `q`: quit; `Esc`: dismiss the modal, or quit when no modal is open
