@@ -1,56 +1,142 @@
 # taba
 
-AI code review with a terminal UI for browsing a Git repository's current changes and commit history — one command for both.
+AI code review with a terminal UI for browsing a Git repository's
+current changes and commit history — one command for both. Run it
+headless for an automated review with CI-friendly exit codes, or in
+the TUI to browse local changes, diff files, or GitHub pull requests.
 
-## Run
+## What it does
+
+- Headless AI code review with exit codes made for CI (`0` no
+  findings, `1` findings, `2` invalid input, `3` runtime failure);
+  markdown or JSON reports, run manifests, and a stderr summary.
+- A terminal UI for browsing changes and history: side-by-side
+  original/modified panes with syntax highlighting, patch summaries,
+  and comment threads.
+- GitHub pull-request review without authentication: commits, files,
+  patches, labels, and review comments, fetched straight from the
+  public API.
+- Six review angles: correctness, security, tests, api-compat,
+  performance, maintainability — each with its own model and
+  settings.
+- Customizable agents: Agent Skills replace an angle's prompt, skill
+  scripts run as model tools, and preflight gates run deterministically
+  before the model ever answers.
+- Review caching keyed by the reviewed target, shareable markdown
+  reports with embedded JSON, and configuration profiles.
+
+## Install
 
 ```sh
-cargo run --bin taba -- <REPOSITORY_PATH>                              # review the current changes
-cargo run --bin taba -- --patch DIFF_FILE <REPOSITORY_PATH>            # review a diff file
-cargo run --bin taba -- --repo OWNER/REPO --pr NUM <REPOSITORY_PATH>   # review a pull request
-cargo run --bin taba -- --tui <REPOSITORY_PATH>                        # terminal UI
-cargo run --bin taba -- --tui --repo OWNER/REPO --pr NUM <REPOSITORY_PATH>
-cargo run --bin taba -- --tui --repo OWNER/REPO --label LABEL <REPOSITORY_PATH>
-cargo run --bin taba -- --help
+cargo install --path . --locked          # install taba into ~/.cargo/bin
+taba --help
+taba <REPOSITORY_PATH>                   # review the current changes
+taba --patch DIFF_FILE <REPOSITORY_PATH>
+taba --repo OWNER/REPO --pr NUM <REPOSITORY_PATH>
+taba --tui <REPOSITORY_PATH>
+taba --tui --repo OWNER/REPO --pr NUM <REPOSITORY_PATH>
+taba --tui --repo OWNER/REPO --label LABEL <REPOSITORY_PATH>
 ```
 
-`taba` wraps the former `reviewer` and `code-reviewer` commands: without `--tui` it runs an AI code review without any user interaction, and with `--tui` it starts the terminal UI. `REPOSITORY_PATH` is required in both modes and may be absolute or relative. The review target is selected by `--patch DIFF_FILE`, `--repo OWNER/REPO` with `--pr NUM` (both modes) or `--label LABEL` (a TUI selector), or — with no target option — the repository's current changes (staged, unstaged, and untracked). `--patch`, `--pr`, and `--label` are mutually exclusive. `--review` starts the review right away in the TUI instead of waiting for `Ctrl+R`: the `--pr` pull request once its data is loaded, the `--patch` diff, the pull request picked in the `--label` selector, or the current changes; headless mode always reviews, so `--review` is a no-op there.
+`cargo install --path . --locked` builds the release binary from this clone and installs it as `~/.cargo/bin/taba` (`--locked` uses the committed `Cargo.lock`, keeping versions reproducible). After installing, `taba` runs from any directory and needs no files from this repository; the binary requires `$HOME/.cargo/bin` on `PATH` (rustup adds it by default; with a Homebrew Rust, add it to your shell profile if `taba` is not found). Configuration is discovered as before: `./reviewer.toml` in the working directory where you invoke `taba`, else `~/.config/reviewer/reviewer.toml`; skills directories and the review cache/PR checkouts are likewise per-user under `$HOME`, never inside the source clone. To rebuild after source changes, re-run the same install command (it overwrites the installed binary). No other distribution channel (remote, crates.io, packaging) is covered; `cargo install --path` from a clone is the supported flow.
 
-Options shared by both modes: `-p`/`--profile`, `-c`/`--config`, `--base-url`, `-a`/`--agents`, `--repo`, `--pr`, `--patch`, `--review`, and `-h`/`--help`. TUI-only options (`--label`, `--report`) require `--tui`, and headless-only options (`--output`, `--format`, `--model`, `--manifest`, `--summary`) are rejected with `--tui`; both kinds of misuse exit `2`.
+## Quick start
 
-The headless review writes its report to stdout, or to `--output FILE`, as markdown (`--format md`, the default) or machine-readable JSON (`--format json`); `--summary` prints a one-line verdict to stderr. Headless exit codes: `0` no findings, `1` findings, `2` invalid input (including a clean working tree), `3` runtime failure.
+### Automated review
 
-`-p NAME` / `--profile NAME` selects a `reviewer.toml` `[profiles.<name>]` entry at startup; `-c FILE` / `--config FILE` reads the configuration from an explicit file in both modes. Inside the TUI, `P` opens a selector modal for the profile choice (see Keys).
+`taba` needs an OpenAI-compatible chat-completions endpoint. A
+minimal `reviewer.toml`:
 
-`--report FILE` loads a previously saved review report — either one of the target-tagged `code-review-report-*.md` files written by `s` (markdown with the machine-readable JSON embedded behind a marker comment) or a raw JSON report from the headless `taba --format json` output — into the TUI without re-running the review: findings and questions restore, reviewed lines get the robot (`🤖`) markers where file paths match, `r` opens the findings modal, and the status line notes `(imported)`. An imported report does not touch the local cache; `Ctrl+R` starts a fresh review.
+```toml
+[provider]
+base_url = "https://api.example.com/v1"
+default_model = "my-model"
+api_key_env = "MY_PROVIDER_API_KEY"
+```
 
-In TUI mode, `--repo OWNER/REPO --pr NUM` loads public pull-request commits, files, patches, labels, review comments, and base/head file contents from GitHub without authentication or external commands. In PR mode a bordered information pane titled "AI Assisted Review" sits above the other panes (light gray frame and title, never focusable) showing the PR title, author, creation date, labels, and URL in bright text colors; a fourth line summarizes the whole PR with the number of commits, files changed, and total additions/deletions. The URL line is clickable. `--repo OWNER/REPO --label LABEL` displays a selector of open pull requests with a case-insensitive matching label; selecting one starts PR review (and, with `--review`, its AI code review), while cancelling starts regular repository review. `--review` starts an AI code review right away: of the `--pr` pull request as soon as its data is loaded, of the `--patch` diff, or of the current changes. In PR mode the commit list shows PR commits instead of local history, with each commit's review-comment count; `UNSTAGED` and `STAGED` still reflect the local repository. Files, lines, and hunks with comments are marked with `💬`. Labels appear as colored badges in commit-message modals. Press `Enter` or double-click a marked source line to open its review-comment thread.
+Place it at `~/.config/reviewer/reviewer.toml` or as
+`./reviewer.toml` in the directory where you invoke `taba`, export
+the key, and run:
 
-The top pane always starts with `UNSTAGED` and `STAGED`, followed by local commits or PR commits from newest to oldest. The next row places the changed-file list beside a patch summary for the selected file. The patch summary shows hunk line ranges and added/deleted line counts, without patch contents. Below it, `Original` and `Modified` panes show the selected file side by side with syntax highlighting and synchronized scrolling. On commit or file selection, source text appears immediately and syntax highlighting updates in the background. Changed lines have dark red/green backgrounds. Press `Enter` in the commit list to show the selected commit message in a centered, scrollable modal; press `Esc` to dismiss it. The bottom status line is a single short line (never wider than 80 columns): the repository path (shortened with an ellipsis when long), the PR number and repository in PR mode, the review state (`review running m/n · time`, `review done: findings/questions` with `(cached)`/`(imported)`, `review failed: …`, or `review cancelled`) when one exists, then `h help` and `q/Esc quit`. Per-pane and per-modal key hints live in the `h` shortcuts modal.
+```sh
+export MY_PROVIDER_API_KEY=...
+taba /path/to/repository
+```
 
-The terminal must be at least 22 lines high to keep five content rows available in every pane. Pane heights otherwise stay as close as possible to their current proportions.
+The markdown report goes to stdout; the process exits `0` (no
+findings) or `1` (findings). Every configuration key, default, and
+env-var override is documented in
+[`docs/reviewer.toml.example`](docs/reviewer.toml.example); the full
+command-line reference — targets, output formats, exit codes — is in
+[`docs/guides/headless-cli.md`](docs/guides/headless-cli.md).
+
+### Review with a customized agent
+
+Each review angle is tunable per agent:
+
+```toml
+[agents.performance]
+enabled = true
+model = "fast-model"
+max_findings = 5
+reasoning_effort = "high"
+# skill = "my-performance-skill"
+```
+
+`max_findings` caps that angle's accepted findings (default 10);
+`skill` binds an Agent Skill that replaces the built-in prompt and
+can carry scripts the model runs during the review. The full flow —
+skills, script tools, preflight gates, the `-a/--agents` filter —
+is in [`docs/guides/customizing-agents.md`](docs/guides/customizing-agents.md).
 
 ## Keys
 
-- `Tab`: cycle focus between commits, changed files, patch summary, and the combined original/modified code pane
-- `Shift` + `Tab`: cycle focus to the previous pane
-- `↑` / `↓`: move through lists; in the code pane, move the selected line, keeping it third from the top when possible
-- `Enter` in the commit list: open the selected entry's details modal
-- `Enter` in the patch summary: focus the combined source pane at the selected hunk
-- `Enter` in the source pane: open the selected line's review-comment thread when available
-- `←` / `→`: horizontal scroll in the code panes; original and modified scroll together (only in `no-break` mode)
-- `w`: toggle the code panes' soft line-break mode: `break on space` (the default — wrap after the last space or break character that fits; a word longer than the pane is hard-cut so nothing is hidden) or `no-break` (long lines overflow and are reached with `←`/`→`). In the breaking mode every wrapped line that continues on the next row ends with a `↵` glyph, with extra room before the marker when the break falls inside a word so it reads apart from the code; both panes pad wrapped rows to the same height so the sides stay aligned, and horizontal scrolling is disabled
-- `Page Up` / `Page Down`: move five hunks in the patch summary, or scroll a code pane / modal by ten lines
-- `Home` / `End`: select the first / last item in the active list
-- `q`: quit; `Esc`: dismiss the modal, or quit when no modal is open
-- `h`: toggle the keyboard-shortcuts modal — a scrolling reference of every key above, grouped by navigation, code, review, and configuration, with `Esc` or `h` again closing it
-- `Ctrl+R`: start an AI review of the full change set — the entire pull request in PR mode, or all local changes (staged and unstaged, including untracked files) otherwise. In PR mode the review, including its preflight scripts, runs against a cached checkout of the pull-request head (see Agent Skills below). While a review runs, a progress modal shows per-agent stats (queued/running with elapsed time/finished with findings, questions, token usage, latency, and retry count), the repository-context build phase, per-agent and total token usage, scope size, and elapsed time; the modal never scrolls and only lists agents enabled in `reviewer.toml`. `Ctrl+R` cancels a running review, `Esc` hides the modal while the review continues in the status line, findings open automatically on success, and a diagnostics modal opens on failure
-  Finished reviews are cached under `~/.cache/code-reviewer/` keyed by the reviewed target (the PR head SHA, or the local `HEAD` commit for working-tree reviews): when the same target is opened again, the previous review's findings and questions are restored without re-running, and their lines are marked with a robot (`🤖`) in the modified code pane — click (or double-click) a marked line, or press `Enter` on it, to open the review comment in a modal like the GitHub comment threads. Files with review results carry the robot next to their name in the changed-file list, and patch-summary hunks containing reviewed lines show it too; the status line notes `(cached)`. Starting a review (`Ctrl+R`, or the `--review` option) for a target with cached results first opens a dialog with two buttons — Re-run review and Keep cached results — selectable with `←`/`→` (or click), confirmed with `Enter`, cancelled with `Esc`; after a confirmed re-run, a comparison modal highlights the differences against the previous review — findings and questions added (`+`) or removed (`-`), matched by file, line, title, and severity, with totals per category — and `r` there opens the full findings modal. The cache is overwritten by the new run.
-- `r`: reopen the findings modal after it was dismissed, or reopen failure diagnostics. Every review result starts with a "Result:" verdict badge indicating what to do: "Approve Merge" (green, no findings), "Request Changes" (red, confirmed findings), or "Clarifying Questions" (orange, open questions but no findings); the same line leads the Markdown report and the `verdict` field of the JSON report. The modal lists every issue and question in one selectable list (`↑`/`↓` move the selection, `Page Up`/`Page Down` move ten entries); `Enter` opens the selected entry's detail view with its problem, impact, evidence, recommendation, and patch snippet — `↑`/`↓` scroll the detail text when it exceeds the frame, `Enter` jumps the code pane to its file and line, and `Esc` always returns to the list, from which a second `Esc` closes the modal. `s` saves the Markdown report next to the repository, named after the reviewed target so reports for different PRs or local changes never overwrite each other: `code-review-report-pr<NUMBER>-<short head SHA>.md` in PR mode, `code-review-report-<short HEAD SHA>.md` for working-tree reviews — the file embeds the machine-readable JSON report behind a marker comment so other sessions can import it with `--report` — or saves failure diagnostics as `code-review-diagnostics.md` next to the repository. The list also reports agent usage statistics grouped per model: total rounds, total input/output tokens, total real time (the span from the first round's start to the last round's end across all agents on the model — concurrent agents are not summed), mean output tok/s over that span, and — when the model is priced in `reviewer.toml` under `[pricing."<model>"]` with `input`/`output` USD per million tokens — the estimated cost and its total
-- Reviewed lines with findings are marked `⚠` in the modified pane, colored by severity. The reviewer is configured through `reviewer.toml` (see `agent/`); without provider configuration the status line shows the error and the TUI keeps working. A model is optional for single-model servers, but multi-model gateways such as EnMaaS need `provider.default_model` or a per-role model so they can route each request. The API key is read from the environment variable named by `provider.api_key_env`, or — when that variable is not set — from the system keyring entry named by `provider.api_key_keyring` (service) and `provider.api_key_keyring_account` (account, default `"api_key"`), supporting the macOS Keychain and the Linux Secret Service. Output tokens per LLM round are capped by `limits.max_output_tokens` (default 16,384; `0` disables the cap; per-angle override via `[agents.<id>] max_output_tokens`); hitting the cap fails the round with a clear error (`output token limit reached`) rather than truncating the review. Token-count settings (`max_output_tokens`, `max_diff_tokens`) accept plain integers or strings with binary unit suffixes — `10K` = 10,240 and `2M` = 2,097,152 tokens. Reasoning models accept a thinking depth via `reasoning_effort` (`"minimal"`, `"low"`, `"medium"`, `"high"`, or `"xhigh"`), set globally with `provider.reasoning_effort` for every role or per angle with `[agents.<id>] reasoning_effort`; angles without their own key keep the global value, and with neither set the field is omitted so the provider default applies
-  Agent Skills customize a reviewer angle's instructions: a skill is a folder with a `SKILL.md` (YAML frontmatter `name`/`description` plus markdown instructions) discovered from the directories listed in `[skills]` in `reviewer.toml`, and `[agents.<id>] skill = "name"` binds it so the skill's instructions replace that agent's built-in prompt. Executable files under the skill's `scripts/` folder run on request via model tool calls when the provider supports them — the agent decides when to call them during the review; providers without tool support simply run output-only and no script ever executes. For gates that must not depend on the model's willingness to call tools, `[agents.<id>.preflight]` lists skill scripts (`"name [args]"`, e.g. `"ipa-gate all"`) that run to completion deterministically before the agent's first LLM round (via `sh`, so preflight-only scripts need no executable bit and never appear as tools) and inject their output into the agent's context as machine-produced ground truth. Preflight lists are selected by review mode: `shared = [...]` runs in every review, `local = [...]` only when reviewing local changes (working tree or `--patch`), and `pr = [...]` only when reviewing a pull request; the effective list is `shared` plus the mode's own, and with no `[agents.<id>.preflight]` section nothing runs in either mode (a `shared`-only section behaves identically in both). Each entry is bounded by `limits.preflight_timeout_secs` (default 3600), and a script that fails or times out is injected as an error block rather than aborting the review. The TUI progress modal and headless `--summary` show what ran and how it ended, and the run manifest records every entry.
-  In PR mode the review runs against a cached checkout of the pull-request head, materialized under `~/.cache/code-reviewer/checkouts/pr-<number>-<short head SHA>/` (reused while the head SHA matches; a dirtied tracked file is reset on reuse, untracked build artifacts persist) and fetched from the upstream repository into a local clone of yours. Skill scripts — preflight and model tools alike — run with that checkout (or the repository itself for local reviews) as their working directory, plus `TABA_REVIEW_MODE` (`local` or `pull-request`), `TABA_DIFF_FILE` (the reviewed diff on disk), `TABA_DIFF_BASE`, and — in PR mode only — `TABA_DIFF_HEAD` (both SHAs, so `git diff $TABA_DIFF_BASE..$TABA_DIFF_HEAD` works in the checkout); local reviews set `TABA_DIFF_BASE=HEAD` and no head variable.
-- `m`: toggle mouse capture. While the app captures the mouse, the terminal's native text selection is disabled; press `m` to release the mouse (drag to select and copy any on-screen text, e.g. the PR title or URL, into other tools), press `m` again to re-enable clicks and scrolling
-- `P`: open the configuration-profile selector — a modal menu listing the base `reviewer.toml` configuration and every `[profiles.<name>]` entry, with the active one marked `●`. `↑`/`↓` (and Page Up/Down, Home/End) move, `Enter` applies the selection to the next review (`Ctrl+R` reloads `reviewer.toml` with it), `Esc` cancels. Profiles can also be chosen at startup with `--profile NAME` (short `-p`), via the `REVIEWER_PROFILE` environment variable, or as the configuration default with the file-level `profile = "name"` key in `reviewer.toml`; a profile's `[provider]`/`[roles]` values merge field-by-field over the base configuration (profile values win, unset fields inherit) while limits, agents, and pricing stay shared. An unknown profile name fails the review with an error listing the available profiles.
-- Mouse: click commits, files, patch hunks, or source lines to select; double-click a commit to open its message or a commented line to open its thread; click `[Close]` to dismiss; in PR mode, click the URL line in the header to open the pull request in the system browser
-- Scroll wheel over either code pane: scroll both panes one line at a time
+TUI mode (`taba --tui`):
+
+- `Tab` / `Shift+Tab`: cycle focus forward/backward between the
+  commits, files, patch-summary, and code panes
+- `↑` / `↓`: move through lists; in the code pane, move the selected
+  line (kept third from the top when possible)
+- `Enter`: commit list — open the commit's details modal; patch
+  summary — focus the code pane at the selected hunk; source pane —
+  open the selected line's review-comment thread when available
+- `←` / `→`: horizontal scroll in the code panes (both together,
+  `no-break` mode only)
+- `w`: toggle soft line-break mode — `break on space` (default;
+  wrapped rows end with `↵`, horizontal scrolling disabled) vs
+  `no-break` (long lines reached with `←`/`→`)
+- `Page Up` / `Page Down`: five hunks in the patch summary; ten
+  lines in code panes and modals
+- `Home` / `End`: first / last item of the active list
+- `Ctrl+R`: start an AI review of the full change set (the whole PR
+  in PR mode, else all local changes); cancel a running review
+- `r`: reopen the findings modal (or failure diagnostics)
+- `s`: in the findings modal or detail view, save the report as
+  markdown with embedded JSON
+- `P`: open the configuration-profile selector
+- `h`: toggle the keyboard-shortcuts modal
+- `m`: toggle mouse capture (release it for native terminal text
+  selection)
+- `q` / `Esc`: quit (`Esc` dismisses a modal first)
+- Mouse: click to select; double-click a commit for its message or
+  a commented line for its thread; scroll wheel scrolls both code
+  panes; in PR mode the header URL opens the browser
+
+## Documentation
+
+- [`docs/guides/headless-cli.md`](docs/guides/headless-cli.md) —
+  headless review: options, exit codes, formats, CI usage
+- [`docs/guides/tui.md`](docs/guides/tui.md) — the terminal UI:
+  layout, keys, review flow, cache, profiles
+- [`docs/guides/pr-review.md`](docs/guides/pr-review.md) — GitHub
+  pull-request review
+- [`docs/guides/customizing-agents.md`](docs/guides/customizing-agents.md) —
+  tuning agents, Agent Skills, scripts, preflight gates
+- [`docs/reviewer.toml.example`](docs/reviewer.toml.example) — every
+  configuration key with defaults
+- [`docs/design/`](docs/design/) — design docs: the review pipeline
+  ([001](docs/design/001-review-pipeline.md)), agent skills
+  ([002](docs/design/002-agent-skills.md)), the TUI
+  ([003](docs/design/003-tui.md)), GitHub PR integration
+  ([004](docs/design/004-github-pr-integration.md)), cache and
+  reports ([005](docs/design/005-cache-and-reports.md))

@@ -1,0 +1,201 @@
+# taba / reviewer configuration — reference example.
+#
+# Copy to `./reviewer.toml` (the working directory where you invoke
+# `taba`) or `~/.config/reviewer/reviewer.toml`, then edit. Every key
+# below is optional unless marked otherwise; every section shows its
+# default. Unknown keys are rejected: the config schema uses
+# `deny_unknown_fields`, so a typo is a load error, never a silent
+# no-op.
+#
+# Discovery: `./reviewer.toml` in the working directory where `taba`
+# is invoked, else `~/.config/reviewer/reviewer.toml`. `--config FILE`
+# (`-c`) reads an explicit file instead.
+#
+# Precedence, highest first:
+#   CLI flags (`--profile`, `--config`, `--base-url`, `--model`)
+#   > environment (`REVIEWER_*`)
+#   > this file
+#   > built-in defaults.
+#
+# Environment variables:
+#   REVIEWER_PROFILE         default profile when `--profile` is absent
+#   REVIEWER_BASE_URL        provider API base URL
+#   REVIEWER_MODEL           model for every agent (specialist and
+#                            synthesizer)
+#   REVIEWER_API_KEY_ENV     name of the env var holding the API key
+#   REVIEWER_API_KEY_KEYRING keyring service name for the API key
+#   REVIEWER_API_KEY_ACCOUNT keyring account name for the API key
+#
+# This file must keep `profile = "local"` matching a
+# `[profiles.<name>]` entry below: the file-level `profile` key must
+# name a defined profile, or loading fails.
+
+# Default profile for every run; `--profile NAME` (short `-p`) and the
+# REVIEWER_PROFILE environment variable override it.
+profile = "local"
+
+[provider]
+# OpenAI-compatible API endpoint, including the `/v1` suffix.
+base_url = "http://localhost:8081/v1"
+# Model for every role that does not name its own. Required for
+# multi-model gateways (EnMaaS and the like); single-model local
+# servers (llama.cpp /v1, LM Studio) work without it.
+default_model = "local-model"
+# Default thinking depth for reasoning models:
+# "minimal" | "low" | "medium" | "high" | "xhigh"; forwarded
+# verbatim as the `reasoning_effort` request field. Per-agent
+# [agents.<id>] reasoning_effort overrides it.
+# (default: unset — the request omits the field)
+# reasoning_effort = "medium"
+# Request JSON-mode responses (`response_format:
+# {"type": "json_object"}`). Default true. Set false for
+# guided-decoding gateways (vLLM, EnMaaS) where grammar-constrained
+# JSON is several times slower; the pipeline repairs free-form
+# replies itself.
+# json_mode = true
+# Name of the environment variable holding the API key (the key
+# itself is never stored in config). Read at review time; an empty
+# value is an error.
+# api_key_env = "REVIEWER_API_KEY"
+# System keyring service to read the API key from when the env var
+# above is unset: macOS Keychain or the Linux Secret Service.
+# api_key_keyring = "my-service/api_key"
+# Keyring account (user) name for api_key_keyring. Default "api_key".
+# api_key_keyring_account = "api_key"
+
+# Per-role model overrides; each wins over provider.default_model.
+# `planner` is accepted but reserved: no pipeline stage consumes it
+# today.
+# [roles]
+# specialist  = { model = "specialist-model" }
+# synthesizer = { model = "synthesizer-model" }
+# planner     = { model = "planner-model" }
+
+[limits]
+# All optional; these are the defaults.
+# Specialist agents running concurrently.
+max_concurrency = 4
+# Per-HTTP-request timeout, in seconds.
+request_timeout_secs = 120
+# Retries per LLM round for retryable failures (network errors,
+# timeouts, HTTP 429, HTTP >= 500); exponential backoff.
+max_retries = 3
+# First backoff delay in milliseconds; doubles per attempt.
+retry_base_delay_ms = 500
+# Maximum tokens of diff context. Plain integer or a string with a
+# binary unit suffix ("10K", "2M"). Token counts use a chars/4
+# heuristic. The budget caps context expansion — the diff itself is
+# never truncated.
+max_diff_tokens = 60000
+# Output token cap per LLM round. Plain integer or K/M string; 0 =
+# unlimited. Hitting the cap fails the round.
+max_output_tokens = 16384
+# Context lines read around each hunk from the working tree.
+context_expansion_lines = 5
+# Time budget in seconds per [agents.<id>.preflight] entry. Gates
+# that build and test real packages need hours, not the 30 s
+# tool-call limit.
+preflight_timeout_secs = 3600
+
+# ---------------------------------------------------------------------------
+# Per-agent tuning. The six ids below are the built-in review angles;
+# every key is optional. `correctness` is shown fully populated; the
+# other five follow the same pattern.
+# ---------------------------------------------------------------------------
+
+[agents.correctness]
+# Run this agent at all. Default true. The `-a/--agents LIST` CLI
+# filter narrows the enabled set further; an agent disabled here
+# never runs even when named in `-a`.
+enabled = true
+# Model for this angle. Precedence:
+# [agents.<id>] model > [roles] specialist.model >
+# provider.default_model.
+# model = "fast-model"
+# Maximum accepted findings from this agent. Default 10 (the registry
+# default); the config value wins when set.
+max_findings = 10
+# Output token cap for this angle's LLM rounds, overriding
+# limits.max_output_tokens. Plain integer or K/M string; 0 =
+# unlimited.
+# max_output_tokens = 16384
+# Thinking depth for this angle's model, overriding
+# provider.reasoning_effort ("minimal"|"low"|"medium"|"high"|
+# "xhigh").
+# reasoning_effort = "high"
+# Bind a skill: the named skill's SKILL.md instructions replace this
+# agent's built-in prompt and its scripts become tools/preflight
+# targets. Unknown names fail the review before any request.
+# skill = "ci-freeipa-review"
+
+# Preflight gate: skill scripts run to completion before this agent's
+# first LLM round, with their output injected as ground truth. A
+# TABLE, not a list — the array form is rejected by the schema.
+# Entries are `"script-name [args]"` strings resolved against the
+# bound skill's scripts/ by file name or stem (any regular file; no
+# executable bit needed — they run via sh). `shared` runs in every
+# review, `local` only for working-tree/--patch reviews, `pr` only
+# for pull-request reviews; the effective list is `shared` plus the
+# mode's own.
+# [agents.correctness.preflight]
+# shared = ["ipa-gate build", "ipa-gate tests"]
+# local = ["ipa-gate fresh"]
+# pr = ["ipa-gate upgrade"]
+
+# The other five angles — same keys, same defaults:
+[agents.security]
+enabled = true
+
+[agents.tests]
+enabled = true
+
+[agents.api-compat]
+enabled = true
+
+[agents.performance]
+enabled = true
+
+[agents.maintainability]
+enabled = true
+
+# ---------------------------------------------------------------------------
+# Agent Skills
+# ---------------------------------------------------------------------------
+
+# Directories scanned for skill folders (each a subdirectory with a
+# SKILL.md; subdirectories without one are skipped silently).
+# [skills]
+# directories = ["~/skills", "./freeipa"]
+
+# ---------------------------------------------------------------------------
+# Profiles
+# ---------------------------------------------------------------------------
+
+# Named provider/roles overlays selected with `--profile NAME`,
+# REVIEWER_PROFILE, or the file-level `profile` key. A profile's
+# provider/roles values merge field-by-field over the base ones
+# (profile values win, unset fields inherit); limits, agents, pricing,
+# and skills stay shared.
+[profiles.local.provider]
+base_url = "http://localhost:8081/v1"
+default_model = "local-model"
+
+# [profiles.enmaas.provider]
+# base_url = "https://api.enmaas.devshift.net/v1"
+# default_model = "rits/zai-org/glm-5-3"
+# api_key_keyring = "redhat/api_key"
+# api_key_keyring_account = "enmaas"
+
+# [profiles.openai]
+# provider = { base_url = "https://api.openai.com/v1", default_model = "gpt-5" }
+
+# ---------------------------------------------------------------------------
+# Pricing
+# ---------------------------------------------------------------------------
+
+# Per-model prices in USD per million tokens, used to estimate the
+# review cost in reports and the findings modal. `input` matches
+# prompt tokens, `output` matches completion tokens.
+# [pricing."local-model"]
+# input = 0.50
+# output = 1.25

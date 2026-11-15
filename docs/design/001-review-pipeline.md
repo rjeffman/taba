@@ -1,0 +1,107 @@
+# 001 — Review pipeline
+
+The review engine (`agent/src/`, crate `reviewer`): one diff in, a
+validated report out. Entry points: `run_review` (default HTTP
+clients; `agent/src/lib.rs`) and `run_review_with_clients`
+(injected transports, used by tests and embedders) — both converge
+on `run_review_with_clients_inner`.
+
+## Stage order
+
+1. **Diff parse** — `diff::parse_unified_diff` rejects malformed
+   input before any work.
+2. **Repository context** — `context::RepoContext::build`: toolchain
+   detection from marker files (e.g. `Cargo.toml` → rust),
+   heuristic triage notes, and hunk expansion reading ±
+   `limits.context_expansion_lines` around each hunk from the
+   working tree within `limits.max_diff_tokens` (a chars/4 token
+   heuristic). Lockfiles, generated paths (`dist/`, `vendor/`,
+   `build/`, `node_modules/`, `target/`), binary, and deleted files
+   are never expanded (recorded under *Checks Not Performed*). The
+   budget degrades to "no expansion", never truncating the diff
+   itself: the review scope is the diff.
+3. **Skill binding / preflight resolution** — the `for def in &mut
+   defs` loop in `run_review_with_clients_inner`: each agent's
+   `[agents.<id>]` entry applies `max_findings`, `skill` (replaces
+   the system prompt, contributes scripts), and `preflight`
+   (entries resolved against the bound skill's `scripts/`;
+   unknown names fail loudly before any request). The reviewed
+   diff is written to a temp file (`DiffFileGuard`) and
+   `ReviewMode::script_env` builds the `TABA_*` script
+   environment.
+4. **Specialist fan-out** — one thread per agent bounded by a
+   counting `Semaphore(limits.max_concurrency)`; results aggregate
+   through an mpsc channel in registry order. Each specialist
+   (`agents::run_specialist`): runs its preflight scripts to
+   completion (output injected as ground truth; failure is not
+   fatal), then LLM rounds. With skill scripts bound, the round
+   runs as a tool-call loop (see design 002); without scripts it is
+   a single streaming request with JSON mode. Replies are parsed
+   and schema-validated (`agents::validate`); an invalid reply gets
+   exactly one repair round carrying the validation errors, and a
+   still-invalid reply fails the agent. Schema-valid findings then
+   pass evidence matching (the quoted evidence must appear in the
+   diff or expanded context) and line-in-hunk checks; a finding
+   that fails either is demoted to a question with the reason
+   recorded, not dropped. Findings beyond `max_findings` are
+   dropped.
+5. **Deterministic pre-merge** — `synthesis::pre_merge`: findings
+   citing the same file within ±3 lines with equal
+   (whitespace-normalized) evidence or a title Jaccard similarity
+   ≥ 0.5 merge into one finding with the union of sources, the
+   highest severity, and the strongest confidence.
+6. **Synthesizer** — `synthesis::run_synthesis`: one LLM call (plus
+   one repair round on invalid output) that merges duplicates and
+   writes the summary. It may not invent, promote, or upgrade:
+   post-synthesis validation (`finalize_synthesis`) requires every
+   output finding to map to an input finding (same file, line
+   within ±3), never exceed the input severity, and re-verify its
+   evidence against the diff — failures demote to questions with a
+   `demoted after synthesis` marker. An invented finding fails the
+   synthesis.
+7. **Report and verdict** — `ReviewVerdict::from_report`
+   (`report.rs`): any confirmed finding → Request Changes; else any
+   question → Clarifying Questions; else Approve Merge. The report
+   carries findings, questions, `checks_not_performed` (diff-only
+   disclaimer, context truncation/skips, and every registry agent
+   that did not run), metadata, and per-model usage.
+8. **Manifest** — `manifest::Manifest`: provider summary (no API
+   key material), context summary, per-agent stats (rounds,
+   attempts, latency, wall-clock span, tokens, findings
+   accepted/demoted, repairs, tool calls, preflight outcomes).
+   Usage aggregation groups stats by model; total real time spans
+   the earliest start to the latest end across that model's agents
+   (concurrency is not summed), and `[pricing]` turns token counts
+   into a cost estimate.
+
+## Retry and budget policy
+
+`llm::LlmClient` retries retryable failures per round — network
+errors, timeouts, HTTP 429, HTTP ≥ 500 — with exponential backoff
+from `limits.retry_base_delay_ms`, up to `limits.max_retries`.
+`limits.request_timeout_secs` bounds each HTTP request;
+`limits.max_output_tokens` caps each round's output (0 = disabled)
+and hitting the cap fails the round. Per-agent
+`[agents.<id>] max_output_tokens` and `reasoning_effort` override
+the global values via `specialist_config`.
+
+## Agent selection
+
+`run_review_default` filters the registry by `[agents.<id>]
+enabled` (default true) intersected with the request's agent
+subset (`-a/--agents`); an empty selection fails before any client
+is built. The `[roles] specialist`/`synthesizer` models and
+`provider.default_model` set per-client models. The `planner` role
+key is reserved: no pipeline stage consumes it today.
+
+## JSON mode and tools
+
+Without skill scripts, specialist and synthesizer requests stream
+and request `response_format: {"type": "json_object"}` when
+`provider.json_mode` is true (default). With scripts bound, the
+tool-call loop runs non-streaming without `response_format` — many
+providers reject the combination — and providers without tool
+support simply answer plain content (the loop ends immediately).
+The pipeline tolerates non-JSON replies everywhere: extraction,
+schema validation, and one repair round, so guided-decoding
+gateways can run with `json_mode = false`.
