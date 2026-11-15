@@ -494,6 +494,11 @@ fn run_review_with_clients_inner(
         std::time::Duration::from_secs(request.config.limits.preflight_timeout_secs);
     for def in &mut defs {
         let agent_config = request.config.agents.get(def.id);
+        // Config caps override the registry default; the key is only
+        // applied when set ([agents.<id>] max_findings > default 10).
+        if let Some(max) = agent_config.and_then(|agent| agent.max_findings) {
+            def.max_findings = max;
+        }
         let preflight_entries = agent_config
             .map(|agent| agent.preflight.entries_for(&request.mode))
             .unwrap_or_default();

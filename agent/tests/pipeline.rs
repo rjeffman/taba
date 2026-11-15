@@ -1651,3 +1651,35 @@ fn preflight_with_unknown_script_fails_loudly() {
     let err = run_review_with_clients(&request, clients, None).unwrap_err();
     assert!(err.to_string().contains("not found"), "{err}");
 }
+
+#[test]
+fn config_max_findings_caps_specialist_output() {
+    // Two schema-valid findings citing different files (a single file
+    // would let pre_merge hide the cap); the second file is added to
+    // the diff so both cite files that exist.
+    let body = r#"{"agent":"correctness","findings":[{"title":"Subtraction replaces addition","severity":"high","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","rationale":"r","problem":"p","impact":"i","evidence":"return left - right;","recommendation":"Restore the addition operator."},{"title":"Doubled helper result","severity":"medium","confidence":"high","file":"src/helper.c","line":2,"category":"caused-by-patch","rationale":"r","problem":"p","impact":"i","evidence":"return x + x;","recommendation":"Restore the single addition."}]}"#;
+    let second_file = "diff --git a/src/helper.c b/src/helper.c\nindex 1111111..2222222 100644\n--- a/src/helper.c\n+++ b/src/helper.c\n@@ -1,3 +1,3 @@\n int twice(int x) {\n-    return x;\n+    return x + x;\n }\n";
+    let mut request = request();
+    request.diff_text = format!(
+        "{}\n{}",
+        request.diff_text.trim_end_matches('\n'),
+        second_file
+    );
+    request
+        .config
+        .agents
+        .entry("correctness".to_owned())
+        .or_default()
+        .max_findings = Some(1);
+
+    let (clients, _logs) = clients_for(&[("correctness", vec![ok(body)])], vec![synth_empty()]);
+    let outcome = run_review_with_clients(&request, clients, None).expect("review runs");
+
+    let stats = outcome
+        .manifest
+        .agents
+        .iter()
+        .find(|stats| stats.id == "correctness")
+        .unwrap();
+    assert_eq!(stats.findings_accepted, 1);
+}
