@@ -743,7 +743,7 @@
             .id()
             .to_string()[..7];
         let file_name = format!("code-review-report-{short_head}.md");
-        let path = temp.path().join(&file_name);
+        let path = temp.path().canonicalize().unwrap().join(&file_name);
         assert!(path.is_file());
         assert_eq!(app.review.saved_to.as_deref(), Some(path.to_str().unwrap()));
         let saved = std::fs::read_to_string(&path).unwrap();
@@ -778,7 +778,11 @@
         app.review.report_markdown = "# Code Review\n".to_owned();
         app.review.report_json = r#"{"verdict":"approve-merge","summary":"s","findings":[],"questions":[],"checks_not_performed":[],"metadata":{"agent":"reviewer","model":"none","config_source":null},"usage":[]}"#.to_owned();
         app.save_review_report(&repo).unwrap();
-        let path = temp.path().join("code-review-report-pr42-abcdefa.md");
+        let path = temp
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("code-review-report-pr42-abcdefa.md");
         assert!(path.is_file(), "{} missing", path.display());
         assert_eq!(app.review.saved_to.as_deref(), Some(path.to_str().unwrap()));
     }
