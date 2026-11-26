@@ -66,7 +66,7 @@ pub fn pre_merge(mut findings: Vec<Finding>) -> Vec<Finding> {
                 if finding.severity.rank() > existing.severity.rank() {
                     existing.severity = finding.severity;
                 }
-                if finding.confidence > existing.confidence {
+                if finding.confidence.rank() > existing.confidence.rank() {
                     existing.confidence = finding.confidence;
                 }
                 for source in finding.sources {
