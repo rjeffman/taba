@@ -267,6 +267,7 @@ fn finalize_synthesis(
                 title: finding.title,
                 file: Some(finding.file),
                 line: Some(finding.line),
+                confidence: finding.confidence,
                 rationale: (!finding.rationale.is_empty()).then(|| finding.rationale.clone()),
                 problem: format!(
                     "{} (demoted after synthesis: evidence could not be re-verified)",

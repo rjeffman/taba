@@ -710,18 +710,20 @@ impl ReviewState {
         }
         for question in &added_questions {
             out.push_str(&format!(
-                "\n+ [question] {} ({}:{})",
+                "\n+ [question] {} ({}:{}) · confidence {}",
                 question.title,
                 question.file.as_deref().unwrap_or("?"),
-                question.line.unwrap_or(0)
+                question.line.unwrap_or(0),
+                question.confidence
             ));
         }
         for question in &removed_questions {
             out.push_str(&format!(
-                "\n- [question] {} ({}:{})",
+                "\n- [question] {} ({}:{}) · confidence {}",
                 question.title,
                 question.file.as_deref().unwrap_or("?"),
-                question.line.unwrap_or(0)
+                question.line.unwrap_or(0),
+                question.confidence
             ));
         }
 
@@ -897,7 +899,10 @@ impl ReviewState {
                         ));
                         if let Some(file) = &question.file {
                             let line = question.line.map(|l| format!(":{l}")).unwrap_or_default();
-                            out.push_str(&format!("     {file}{line}\n"));
+                            out.push_str(&format!(
+                                "     {file}{line} · confidence {}\n",
+                                question.confidence
+                            ));
                         }
                     }
                 }
@@ -1003,6 +1008,7 @@ impl ReviewState {
                     let line = question.line.map(|l| format!(":{l}")).unwrap_or_default();
                     out.push_str(&format!("\n{file}{line}\n"));
                 }
+                out.push_str(&format!("\nConfidence: {}\n", question.confidence));
                 out.push_str(&format!("\nQuestion\n{}\n", question.problem));
                 if let Some(rationale) = &question.rationale {
                     out.push_str(&format!("\nRationale\n{rationale}\n"));

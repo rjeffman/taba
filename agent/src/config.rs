@@ -2,6 +2,7 @@
 //!
 //! Precedence: CLI flags > env (`REVIEWER_*`) > config file > defaults.
 //! A missing config file is not an error; a malformed one is.
+use crate::report::Confidence;
 
 use serde::{Deserialize, Deserializer};
 
@@ -176,6 +177,12 @@ pub struct LimitsConfig {
     /// Time budget per `[agents.<id>] preflight` entry. Gates that build
     /// and test real packages need hours, not the 30 s tool-call limit.
     pub preflight_timeout_secs: u64,
+    /// Minimum confidence a question needs to reach the report:
+    /// `high`, `medium`, or `low`. Questions the reviewing agent is
+    /// less confident about are dropped — friction control for human
+    /// reviewers, since low-confidence questions are the ones most
+    /// often rejected. Default: `high`.
+    pub min_question_confidence: Confidence,
 }
 
 impl Default for LimitsConfig {
@@ -192,6 +199,7 @@ impl Default for LimitsConfig {
             max_output_tokens: Some(16_384),
             context_expansion_lines: 5,
             preflight_timeout_secs: 3600,
+            min_question_confidence: Confidence::High,
         }
     }
 }

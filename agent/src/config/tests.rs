@@ -71,6 +71,23 @@ max_output_tokens = "1K"
     }
 
     #[test]
+    fn min_question_confidence_parses_and_defaults_high() {
+        let text = "[limits]\nmin_question_confidence = \"medium\"\n";
+        let file: ConfigFile = toml::from_str(text).unwrap();
+        let config = Config::from_file(file);
+        assert_eq!(config.limits.min_question_confidence, Confidence::Medium);
+
+        // Default: only high-confidence questions survive.
+        let config = Config::from_file(ConfigFile::default());
+        assert_eq!(config.limits.min_question_confidence, Confidence::High);
+
+        // Unknown values are rejected at parse time with a clear error.
+        let err = toml::from_str::<ConfigFile>("[limits]\nmin_question_confidence = \"sure\"\n")
+            .unwrap_err();
+        assert!(err.to_string().contains("unknown variant"));
+    }
+
+    #[test]
     fn invalid_token_suffix_is_rejected() {
         let text = "[limits]\nmax_output_tokens = \"10X\"\n";
         let err = toml::from_str::<ConfigFile>(text).unwrap_err();

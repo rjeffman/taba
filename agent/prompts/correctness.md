@@ -33,7 +33,10 @@ human confirmation.
 
 category values: "caused-by-patch", "exposed-by-patch", or "question"
 (use "question" when human confirmation is required; questions are not
-confirmed findings).
+confirmed findings). Questions create friction for human reviewers: ask
+one only when its `confidence` is high — you are sure the answer could
+uncover a real correctness defect — and the diff alone cannot settle it.
+When in doubt, do not ask; omit the question entirely.
 
 Reply with ONLY a JSON object of this exact shape, no Markdown, no prose
 outside the JSON:

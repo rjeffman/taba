@@ -595,6 +595,9 @@ fn run_review_with_clients_inner(
     merged.clear();
     agent_stats.push(synthesis_outcome.stats.clone());
 
+    let min_confidence = request.config.limits.min_question_confidence;
+    questions.retain(|question| question.confidence.rank() >= min_confidence.rank());
+
     let mut report = Report::empty_with_scope(files.len(), hunks, changed, &request.repository);
     report.findings = synthesis_outcome.findings;
     report.questions = questions;

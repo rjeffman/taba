@@ -68,6 +68,17 @@ pub enum Confidence {
 }
 
 impl Confidence {
+    /// Strength rank: higher is more confident. The derived `Ord`
+    /// orders variants by declaration (high first) for display
+    /// sorting and must not be used for strength comparisons.
+    pub fn rank(&self) -> u8 {
+        match self {
+            Confidence::High => 3,
+            Confidence::Medium => 2,
+            Confidence::Low => 1,
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Confidence::High => "high",
@@ -215,12 +226,17 @@ impl Finding {
     }
 }
 
-/// A question requiring human confirmation.
+/// A question requiring human confirmation. Its `confidence` is how
+/// sure the review is that asking is necessary; questions below
+/// `limits.min_question_confidence` are dropped from the report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Question {
     pub title: String,
     pub file: Option<String>,
     pub line: Option<u32>,
+    /// How confident the reviewing agent is that this question must
+    /// be asked (its answer could uncover a real defect).
+    pub confidence: Confidence,
     /// Why the review flagged this and what it would need to conclude;
     /// absent when the provider did not supply one.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -403,6 +419,7 @@ impl Report {
                 if let (Some(file), Some(line)) = (&question.file, question.line) {
                     out.push_str(&format!("  - File: `{file}` line {line}\n"));
                 }
+                out.push_str(&format!("  - Confidence: {}\n", question.confidence));
                 out.push_str(&format!("  - {}\n", question.problem));
                 if let Some(rationale) = &question.rationale {
                     out.push_str(&format!("  - Rationale: {rationale}\n"));

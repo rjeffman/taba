@@ -33,6 +33,13 @@ fn request() -> ReviewRequest {
     }
 }
 
+fn request_with_config(config: Config) -> ReviewRequest {
+    ReviewRequest {
+        config,
+        ..request()
+    }
+}
+
 /// Build a client map: one scripted transport per named agent, plus a
 /// synthesizer. Returns the map and per-agent request logs.
 fn clients_for(
@@ -272,7 +279,7 @@ fn fabricated_evidence_is_demoted_to_question() {
     assert!(outcome.report.findings.is_empty());
     assert_eq!(outcome.report.questions.len(), 1);
     let question = &outcome.report.questions[0];
-    assert_eq!(question.file.as_deref(), Some("src/example.c"));
+    assert_eq!(question.confidence, reviewer::Confidence::High);
     assert!(question.problem.contains("demoted"));
     assert!(question.problem.contains("evidence not found"));
 }
@@ -1002,7 +1009,26 @@ fn verdict_reflects_findings_and_questions() {
     let json = outcome.report.render_json();
     assert!(json.contains("\"verdict\": \"request-changes\""));
 
-    // No findings but open questions => CLARIFYING QUESTIONS.
+    // A high-confidence question survives the gate => CLARIFYING
+    // QUESTIONS; its confidence is rendered.
+    let outcome = run(
+        &[(
+            "correctness",
+            vec![ok(
+                r#"{"agent":"correctness","findings":[{"title":"Why?","severity":"low","confidence":"high","file":"src/example.c","line":2,"category":"question","rationale":"reasoning","problem":"p","impact":"i","evidence":"return left - right;","recommendation":"r"}]}"#,
+            )],
+        )],
+        vec![synth_empty()],
+    );
+    assert_eq!(outcome.report.questions.len(), 1);
+    assert_eq!(outcome.report.verdict, ReviewVerdict::ClarifyingQuestions);
+    let markdown = outcome.report.render_markdown();
+    assert!(markdown.starts_with("# Code Review\n\n**Result: CLARIFYING QUESTIONS**"));
+    assert!(markdown.contains("- Why?"));
+    assert!(markdown.contains("  - Confidence: high"));
+
+    // A medium-confidence question is dropped by the default
+    // `min_question_confidence = "high"` gate: nothing remains to ask.
     let outcome = run(
         &[(
             "correctness",
@@ -1012,13 +1038,8 @@ fn verdict_reflects_findings_and_questions() {
         )],
         vec![synth_empty()],
     );
-    assert_eq!(outcome.report.verdict, ReviewVerdict::ClarifyingQuestions);
-    assert!(
-        outcome
-            .report
-            .render_markdown()
-            .starts_with("# Code Review\n\n**Result: CLARIFYING QUESTIONS**")
-    );
+    assert!(outcome.report.questions.is_empty());
+    assert_eq!(outcome.report.verdict, ReviewVerdict::ApproveMerge);
 
     // Clean patch => APPROVE MERGE.
     let outcome = run(
@@ -1032,6 +1053,42 @@ fn verdict_reflects_findings_and_questions() {
             .render_markdown()
             .starts_with("# Code Review\n\n**Result: APPROVE MERGE**")
     );
+}
+
+#[test]
+fn min_question_confidence_threshold_is_configurable() {
+    let medium_question = || {
+        ok(
+            r#"{"agent":"correctness","findings":[{"title":"Why?","severity":"low","confidence":"medium","file":"src/example.c","line":2,"category":"question","rationale":"reasoning","problem":"p","impact":"i","evidence":"return left - right;","recommendation":"r"}]}"#,
+        )
+    };
+
+    // Lowering the threshold admits the medium-confidence question.
+    let mut config = Config::default();
+    config.limits.min_question_confidence = reviewer::Confidence::Medium;
+    let (clients, _logs) = clients_for(
+        &[("correctness", vec![medium_question()])],
+        vec![synth_empty()],
+    );
+    let outcome = run_review_with_clients(&request_with_config(config), clients, None)
+        .expect("review runs");
+    assert_eq!(outcome.report.questions.len(), 1);
+    assert_eq!(
+        outcome.report.questions[0].confidence,
+        reviewer::Confidence::Medium
+    );
+    assert_eq!(outcome.report.verdict, ReviewVerdict::ClarifyingQuestions);
+
+    // `low` disables the gate: every question passes.
+    let mut config = Config::default();
+    config.limits.min_question_confidence = reviewer::Confidence::Low;
+    let (clients, _logs) = clients_for(
+        &[("correctness", vec![medium_question()])],
+        vec![synth_empty()],
+    );
+    let outcome = run_review_with_clients(&request_with_config(config), clients, None)
+        .expect("review runs");
+    assert_eq!(outcome.report.questions.len(), 1);
 }
 
 // ---------------------------------------------------------------------------

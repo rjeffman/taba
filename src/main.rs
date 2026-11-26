@@ -889,6 +889,7 @@ fn open_help_modal(&mut self) {
                 review::Entry::Question(question) => {
                     message.push_str(&format!("🤖 [question] {}\n", question.title));
                     message.push_str(&format!("    {}\n", question.problem));
+                    message.push_str(&format!("    Confidence: {}\n", question.confidence));
                     if let Some(rationale) = &question.rationale {
                         message.push_str(&format!("    Rationale: {rationale}\n"));
                     }

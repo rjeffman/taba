@@ -70,7 +70,9 @@ Headless-only (rejected with `--tui`, exit 2):
 ## Output
 
 - `--format md` (default): the markdown report — verdict line,
-  summary, findings, questions, checks not performed.
+  summary, findings, questions (each with its confidence), checks
+  not performed. Questions below
+  `limits.min_question_confidence` (default `"high"`) are dropped.
 - `--format json`: the machine-readable report, matching the schema
   in `agent/schema/report-v1.json`.
 - `--output FILE` writes the report to a file instead of stdout;

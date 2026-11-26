@@ -2,6 +2,7 @@
     use crate::{App, LaunchOptions, PrFile};
     use crossterm::event::KeyCode;
     use reviewer::llm::{LlmClient, LlmConfig, LlmError, Transport};
+    use reviewer::Confidence;
 
     /// Serializes tests that mutate process-global state (the working
     /// directory and the cache-home override).
@@ -645,6 +646,7 @@
             title: "Why rewrite?".to_owned(),
             file: Some("tracked.txt".to_owned()),
             line: Some(1),
+            confidence: Confidence::High,
             rationale: Some("reasoning".to_owned()),
             problem: "Is the rewrite intentional?".to_owned(),
         }];
@@ -661,6 +663,11 @@
                 .modal_message()
                 .contains("> 2. [question] Why rewrite?")
         );
+        assert!(
+            app.review
+                .modal_message()
+                .contains("tracked.txt:1 · confidence high")
+        );
 
         // The question's detail shows its text; Enter jumps to its line.
         app.open_review_detail();
@@ -668,6 +675,7 @@
         assert!(detail.contains("[question] Why rewrite?"));
         assert!(detail.contains("Is the rewrite intentional?"));
         assert!(detail.contains("tracked.txt:1"));
+        assert!(detail.contains("Confidence: high"));
         assert_eq!(app.modal.as_ref().unwrap().message, detail);
 
         // Detail view scrolling moves the modal scroll, not the selection.
@@ -697,6 +705,7 @@
             title: "Why rewrite?".to_owned(),
             file: Some("tracked.txt".to_owned()),
             line: Some(1),
+            confidence: Confidence::High,
             rationale: Some("reasoning".to_owned()),
             problem: "Is the rewrite intentional?".to_owned(),
         }];
@@ -1095,6 +1104,7 @@
                 title: "Why?".to_owned(),
                 file: Some("tracked.txt".to_owned()),
                 line: Some(1),
+                confidence: Confidence::High,
                 rationale: None,
                 problem: "q".to_owned(),
             }],
@@ -1203,6 +1213,7 @@
                 title: "Why?".to_owned(),
                 file: Some("tracked.txt".to_owned()),
                 line: Some(1),
+                confidence: Confidence::High,
                 rationale: None,
                 problem: "q".to_owned(),
             }],
@@ -1300,6 +1311,7 @@
                 title: "Old question".to_owned(),
                 file: Some("tracked.txt".to_owned()),
                 line: Some(1),
+                confidence: Confidence::High,
                 rationale: None,
                 problem: "q".to_owned(),
             }],
@@ -1454,6 +1466,7 @@
                 title: "Old question".to_owned(),
                 file: Some("tracked.txt".to_owned()),
                 line: Some(1),
+                confidence: Confidence::High,
                 rationale: None,
                 problem: "q".to_owned(),
             }],

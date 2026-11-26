@@ -25,5 +25,9 @@ Severity: critical/high/medium/low/info (impact). Confidence: high/medium/low
 (certainty). category: "caused-by-patch", "exposed-by-patch", or "question"
 (use "question" when human confirmation is required).
 
+Questions create friction for human reviewers: ask one only when its
+`confidence` is high and the diff alone cannot settle it. When in doubt,
+do not ask; omit the question entirely.
+
 Reply with ONLY a JSON object:
 {"agent":"tests","findings":[{"title":"…","severity":"medium","confidence":"high","file":"path","line":12,"category":"caused-by-patch","rationale":"why flagged and how you concluded it","reproducer":"input/command/code path demonstrating it, or null","problem":"…","impact":"…","evidence":"verbatim diff lines","recommendation":"…"}]}

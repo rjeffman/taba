@@ -52,7 +52,16 @@ skill = "my-skill"              # bind a skill (replaces the prompt)
   string; `0` disables the cap.
 - `reasoning_effort` — thinking depth for reasoning models,
   overriding `provider.reasoning_effort`.
-- `skill` — bind a skill (next sections).
+
+### Question confidence gate
+
+`limits.min_question_confidence` (`"high"`|`"medium"`|`"low"`,
+default `"high"`): every question carries the confidence its
+reporting agent assigned, shown in the report and the findings
+modal. Questions below the threshold are dropped before the verdict
+is derived — low-confidence questions are the ones human reviewers
+most often reject, so asking them only creates friction. Set
+`"low"` to disable the gate.
 
 Token counts (`max_output_tokens`) accept plain integers or strings
 with a binary unit suffix: `"10K"` = 10 × 1024, `"2M"` = 2 × 1024².

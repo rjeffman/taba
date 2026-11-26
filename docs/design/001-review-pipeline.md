@@ -44,7 +44,8 @@ on `run_review_with_clients_inner`.
    diff or expanded context) and line-in-hunk checks; a finding
    that fails either is demoted to a question with the reason
    recorded, not dropped. Findings beyond `max_findings` are
-   dropped.
+   dropped. Questions carry the confidence the reporting agent
+   assigned (demotions inherit the finding's confidence).
 5. **Deterministic pre-merge** — `synthesis::pre_merge`: findings
    citing the same file within ±3 lines with equal
    (whitespace-normalized) evidence or a title Jaccard similarity
@@ -59,6 +60,11 @@ on `run_review_with_clients_inner`.
    evidence against the diff — failures demote to questions with a
    `demoted after synthesis` marker. An invented finding fails the
    synthesis.
+6b. **Question confidence gate** — before the verdict is derived,
+   `run_review_with_clients_inner` drops every question whose
+   confidence is below `limits.min_question_confidence` (default
+   `high`): low-confidence questions are the ones human reviewers
+   most often reject, so asking them creates friction.
 7. **Report and verdict** — `ReviewVerdict::from_report`
    (`report.rs`): any confirmed finding → Request Changes; else any
    question → Clarifying Questions; else Approve Merge. The report

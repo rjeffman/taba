@@ -41,11 +41,12 @@
     },
     "question": {
       "type": "object",
-      "required": ["title", "problem"],
+      "required": ["title", "problem", "confidence"],
       "properties": {
         "title": { "type": "string" },
         "file": { "type": ["string", "null"] },
         "line": { "type": ["integer", "null"], "minimum": 1 },
+        "confidence": { "$ref": "#/definitions/confidence" },
         "rationale": { "type": ["string", "null"] },
         "problem": { "type": "string" }
       }

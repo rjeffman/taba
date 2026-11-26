@@ -93,7 +93,10 @@ severity `critical|high|medium|low|info`; confidence
 Findings require `title, severity, confidence, file, line, category,
 problem, impact, evidence, sources` (unique); `rationale`,
 `reproducer`, `recommendation`, `patch` are optional and omitted
-when empty. Questions require `title, problem`.
+when empty. Questions require `title, problem, confidence`; optional
+`file`, `line`, `rationale`. Questions below
+`limits.min_question_confidence` (default `high`) are dropped before
+the verdict is derived.
 
 - Verdict derivation (`ReviewVerdict::from_report`): any finding →
   `request-changes`; else any question → `clarifying-questions`; else

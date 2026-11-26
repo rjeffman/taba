@@ -12,7 +12,7 @@ use crate::ReviewEvent;
 use crate::context::RepoContext;
 use crate::diff::FileDiff;
 use crate::llm::{ChatMessage, LlmClient, LlmError, LlmOutput};
-use crate::report::{Finding, Question};
+use crate::report::{Confidence, Finding, Question};
 
 use validate::{RawFinding, Validated};
 
@@ -445,14 +445,15 @@ pub(crate) fn run_specialist_inner(
                         });
                     }
                 } else {
-                    output.questions.push(demote(raw, &evidence_ok, &in_diff));
+                    output.questions.push(demote(raw, confidence, &evidence_ok, &in_diff));
                 }
             }
-            Validated::Question { .. } => {
+            Validated::Question { confidence, .. } => {
                 output.questions.push(Question {
                     title: raw.title.trim().to_owned(),
                     file: Some(raw.file.trim().to_owned()),
                     line: raw.line.as_u64().map(|l| l as u32),
+                    confidence,
                     rationale: non_empty(raw.rationale.trim()),
                     problem: raw.problem.trim().to_owned(),
                 });
@@ -665,8 +666,16 @@ fn validate_finding_public(raw: &RawFinding) -> Validated {
 }
 
 /// Demote a schema-valid finding whose evidence or line could not be
-/// verified against the diff, recording why.
-fn demote(raw: &RawFinding, evidence_ok: &bool, in_diff: &Option<bool>) -> Question {
+/// verified against the diff, recording why. The finding's confidence
+/// carries over: high-confidence findings demoted on a technicality
+/// (evidence quirk, off-by-a-few line) stay worth asking; weak ones
+/// sink with the gate.
+fn demote(
+    raw: &RawFinding,
+    confidence: Confidence,
+    evidence_ok: &bool,
+    in_diff: &Option<bool>,
+) -> Question {
     let mut reasons: Vec<String> = Vec::new();
     if !evidence_ok {
         reasons.push("evidence not found in the diff".to_owned());
@@ -680,6 +689,7 @@ fn demote(raw: &RawFinding, evidence_ok: &bool, in_diff: &Option<bool>) -> Quest
         title: raw.title.trim().to_owned(),
         file: Some(raw.file.trim().to_owned()),
         line: raw.line.as_u64().map(|l| l as u32),
+        confidence,
         rationale: non_empty(raw.rationale.trim()),
         problem: format!(
             "{} (demoted: requires human confirmation — {})",
