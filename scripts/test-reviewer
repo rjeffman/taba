@@ -17,6 +17,10 @@ cargo build -p taba --offline >/dev/null 2>&1 || cargo build -p taba >/dev/null 
     exit 3
 }
 
+iso_home=$(mktemp -d)
+HOME="$iso_home"
+export HOME
+
 assert_exit() {
     expected=$1
     shift
@@ -60,7 +64,7 @@ assert_exit 2 --bogus
 # reviewer.toml (or a keychain API key) cannot change the outcome.
 empty_config=$(mktemp)
 provider_config=$(mktemp)
-trap 'rm -f "$empty_config" "$provider_config"' EXIT
+trap 'rm -f "$empty_config" "$provider_config"; rm -rf "$iso_home"' EXIT
 : > "$empty_config"
 printf '[provider]\nbase_url = "http://127.0.0.1:1"\napi_key_env = "TABA_SCRIPT_KEY"\n' \
     > "$provider_config"

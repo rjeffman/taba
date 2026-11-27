@@ -706,7 +706,8 @@ Options:
   -a, --agents LIST      run only the named specialist agents, given
                          as a comma-separated list
       --base-url URL     override the provider API base URL
-  -c, --config FILE      read the reviewer configuration from FILE
+  -c, --config FILE      read the reviewer configuration from FILE,
+                         overlaid on the global configuration
   -f, --format FORMAT    report format: md (default) or json
                          (headless only)
   -h, --help             display this help and exit

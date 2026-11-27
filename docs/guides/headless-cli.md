@@ -106,7 +106,8 @@ Headless-only (rejected with `--tui`, exit 2):
 | `REVIEWER_API_KEY_ACCOUNT` | keyring account name for the API key |
 
 Precedence, highest first: CLI flags > `REVIEWER_*` environment >
-config file > defaults. The API key itself is never in the config:
+merged configuration (global file overlaid by project/`-c` file) >
+defaults. The API key itself is never in the config:
 it is read at review time from the variable named by
 `provider.api_key_env`, or — when that is unset — from the system
 keyring entry named by `provider.api_key_keyring` /
@@ -114,10 +115,12 @@ keyring entry named by `provider.api_key_keyring` /
 
 ## Configuration
 
-Discovery: `./reviewer.toml` in the working directory where `taba`
-is invoked, else `~/.config/reviewer/reviewer.toml`; `-c FILE`
-reads an explicit file. A missing file is not an error (defaults
-apply); a malformed one is. Unknown keys are rejected. See
+Discovery: the global `~/.config/reviewer/reviewer.toml` always
+loads; `./reviewer.toml` in the working directory where `taba`
+is invoked overlays it (field-by-field; keyed entries replace
+whole), and `-c FILE` reads an explicit file in place of the
+project one. A missing file is not an error (defaults apply); a
+malformed one is. Unknown keys are rejected. See
 `docs/reviewer.toml.example` for every key with defaults, and
 `docs/guides/customizing-agents.md` for the agent/skill settings.
 

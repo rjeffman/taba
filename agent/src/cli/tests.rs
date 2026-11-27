@@ -27,6 +27,11 @@
 
     #[test]
     fn run_without_provider_is_config_error() {
+        let _guard = crate::config::CONFIG_LOAD_LOCK.lock().unwrap();
+        crate::config::GLOBAL_CONFIG_FILE_OVERRIDE
+            .lock()
+            .unwrap()
+            .replace(std::path::PathBuf::from("/nonexistent-global-reviewer.toml"));
         let dir = tempfile::tempdir().expect("tempdir");
         let empty_config = dir.path().join("empty.toml");
         std::fs::write(&empty_config, "").unwrap();

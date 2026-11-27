@@ -38,7 +38,7 @@ taba --tui --repo OWNER/REPO --pr NUM <REPOSITORY_PATH>
 taba --tui --repo OWNER/REPO --label LABEL <REPOSITORY_PATH>
 ```
 
-`cargo install --path . --locked` builds the release binary from this clone and installs it as `~/.cargo/bin/taba` (`--locked` uses the committed `Cargo.lock`, keeping versions reproducible). After installing, `taba` runs from any directory and needs no files from this repository; the binary requires `$HOME/.cargo/bin` on `PATH` (rustup adds it by default; with a Homebrew Rust, add it to your shell profile if `taba` is not found). Configuration is discovered as before: `./reviewer.toml` in the working directory where you invoke `taba`, else `~/.config/reviewer/reviewer.toml`; skills directories and the review cache/PR checkouts are likewise per-user under `$HOME`, never inside the source clone. To rebuild after source changes, re-run the same install command (it overwrites the installed binary). No other distribution channel (remote, crates.io, packaging) is covered; `cargo install --path` from a clone is the supported flow.
+`cargo install --path . --locked` builds the release binary from this clone and installs it as `~/.cargo/bin/taba` (`--locked` uses the committed `Cargo.lock`, keeping versions reproducible). After installing, `taba` runs from any directory and needs no files from this repository; the binary requires `$HOME/.cargo/bin` on `PATH` (rustup adds it by default; with a Homebrew Rust, add it to your shell profile if `taba` is not found). Configuration loads the global `~/.config/reviewer/reviewer.toml` and overlays `./reviewer.toml` from the working directory where you invoke `taba` (or the file given with `--config`); skills directories and the review cache/PR checkouts are likewise per-user under `$HOME`, never inside the source clone. To rebuild after source changes, re-run the same install command (it overwrites the installed binary). No other distribution channel (remote, crates.io, packaging) is covered; `cargo install --path` from a clone is the supported flow.
 
 ## Quick start
 
@@ -55,7 +55,8 @@ api_key_env = "MY_PROVIDER_API_KEY"
 ```
 
 Place it at `~/.config/reviewer/reviewer.toml` or as
-`./reviewer.toml` in the directory where you invoke `taba`, export
+`./reviewer.toml` in the directory where you invoke `taba` (both
+can coexist; the project file overrides the global one), export
 the key, and run:
 
 ```sh

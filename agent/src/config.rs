@@ -1,7 +1,8 @@
 //! Configuration: `reviewer.toml` discovery, env overrides, defaults.
 //!
-//! Precedence: CLI flags > env (`REVIEWER_*`) > config file > defaults.
-//! A missing config file is not an error; a malformed one is.
+//! Precedence: CLI flags > env (`REVIEWER_*`) > merged configuration
+//! (global file overlaid by the project/`-c` file) > defaults.
+//! A missing file is not an error; a malformed one is.
 use crate::report::Confidence;
 
 use serde::{Deserialize, Deserializer};
@@ -158,8 +159,74 @@ impl RolesConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+/// Parse-layer `[limits]`: every field optional so a project file can
+/// override single fields without resetting the others. Resolved into
+/// [`LimitsConfig`] after merging.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawLimitsConfig {
+    pub max_concurrency: Option<usize>,
+    pub request_timeout_secs: Option<u64>,
+    pub max_retries: Option<u32>,
+    pub retry_base_delay_ms: Option<u64>,
+    /// Maximum tokens of diff context; plain integer or `K`/`M` string
+    /// ("60K").
+    #[serde(default, deserialize_with = "de_token_count")]
+    pub max_diff_tokens: Option<u32>,
+    /// Output token cap per LLM round; plain integer or `K`/`M` string;
+    /// `Some(0)` disables the cap.
+    #[serde(default, deserialize_with = "de_token_count")]
+    pub max_output_tokens: Option<u32>,
+    pub context_expansion_lines: Option<usize>,
+    /// Time budget per `[agents.<id>] preflight` entry. Gates that build
+    /// and test real packages need hours, not the 30 s tool-call limit.
+    pub preflight_timeout_secs: Option<u64>,
+    /// Minimum confidence a question needs to reach the report:
+    /// `high`, `medium`, or `low`. Questions the reviewing agent is
+    /// less confident about are dropped — friction control for human
+    /// reviewers, since low-confidence questions are the ones most
+    /// often rejected. Default: `high`.
+    pub min_question_confidence: Option<Confidence>,
+}
+
+impl RawLimitsConfig {
+    /// Overlay `self` on `base`: set fields win, unset inherit.
+    fn merged_over(self, base: &Self) -> Self {
+        Self {
+            max_concurrency: self.max_concurrency.or(base.max_concurrency),
+            request_timeout_secs: self.request_timeout_secs.or(base.request_timeout_secs),
+            max_retries: self.max_retries.or(base.max_retries),
+            retry_base_delay_ms: self.retry_base_delay_ms.or(base.retry_base_delay_ms),
+            max_diff_tokens: self.max_diff_tokens.or(base.max_diff_tokens),
+            max_output_tokens: self.max_output_tokens.or(base.max_output_tokens),
+            context_expansion_lines: self.context_expansion_lines.or(base.context_expansion_lines),
+            preflight_timeout_secs: self.preflight_timeout_secs.or(base.preflight_timeout_secs),
+            min_question_confidence: self.min_question_confidence.or(base.min_question_confidence),
+        }
+    }
+
+    /// Fill unset fields from [`LimitsConfig::default`].
+    fn resolved(self) -> LimitsConfig {
+        let d = LimitsConfig::default();
+        LimitsConfig {
+            max_concurrency: self.max_concurrency.unwrap_or(d.max_concurrency),
+            request_timeout_secs: self.request_timeout_secs.unwrap_or(d.request_timeout_secs),
+            max_retries: self.max_retries.unwrap_or(d.max_retries),
+            retry_base_delay_ms: self.retry_base_delay_ms.unwrap_or(d.retry_base_delay_ms),
+            max_diff_tokens: self.max_diff_tokens.or(d.max_diff_tokens),
+            max_output_tokens: self.max_output_tokens.or(d.max_output_tokens),
+            context_expansion_lines: self
+                .context_expansion_lines
+                .unwrap_or(d.context_expansion_lines),
+            preflight_timeout_secs: self.preflight_timeout_secs.unwrap_or(d.preflight_timeout_secs),
+            min_question_confidence: self.min_question_confidence.unwrap_or(d.min_question_confidence),
+        }
+    }
+}
+
+/// Resolved `[limits]`; built from [`RawLimitsConfig`] after file
+/// merging, never deserialized directly.
+#[derive(Debug, Clone)]
 pub struct LimitsConfig {
     pub max_concurrency: usize,
     pub request_timeout_secs: u64,
@@ -167,11 +234,9 @@ pub struct LimitsConfig {
     pub retry_base_delay_ms: u64,
     /// Maximum tokens of diff context; plain integer or `K`/`M` string
     /// ("60K").
-    #[serde(deserialize_with = "de_token_count")]
     pub max_diff_tokens: Option<u32>,
     /// Output token cap per LLM round; plain integer or `K`/`M` string;
     /// `Some(0)` disables the cap.
-    #[serde(deserialize_with = "de_token_count")]
     pub max_output_tokens: Option<u32>,
     pub context_expansion_lines: usize,
     /// Time budget per `[agents.<id>] preflight` entry. Gates that build
@@ -308,7 +373,7 @@ pub struct ConfigFile {
     pub profile: Option<String>,
     pub provider: Option<ProviderConfig>,
     pub roles: Option<RolesConfig>,
-    pub limits: Option<LimitsConfig>,
+    pub limits: Option<RawLimitsConfig>,
     #[serde(default)]
     pub agents: std::collections::BTreeMap<String, AgentConfig>,
     #[serde(default)]
@@ -319,6 +384,48 @@ pub struct ConfigFile {
     /// Skill discovery: directories scanned for skill folders.
     #[serde(default)]
     pub skills: Option<SkillsConfig>,
+}
+
+impl ConfigFile {
+    /// Overlay `self` on top of `base`: `profile`, `provider`, `roles`,
+    /// and `limits` merge field by field (set fields win); keyed entries
+    /// (`agents`, `profiles`, `pricing`) replace same-key entries in
+    /// `base` whole; `[skills]` replaces the global section whole.
+    fn merged_over(self, base: &Self) -> Self {
+        fn overlay<T: Clone>(
+            over: Option<T>,
+            base: &Option<T>,
+            merge: impl FnOnce(T, T) -> T,
+        ) -> Option<T> {
+            match (over, base) {
+                (Some(o), Some(b)) => Some(merge(o, b.clone())),
+                (Some(o), None) => Some(o),
+                (None, b) => b.clone(),
+            }
+        }
+        Self {
+            profile: self.profile.or_else(|| base.profile.clone()),
+            provider: overlay(self.provider, &base.provider, |o, b| o.merged_over(&b)),
+            roles: overlay(self.roles, &base.roles, |o, b| o.merged_over(&b)),
+            limits: overlay(self.limits, &base.limits, |o, b| o.merged_over(&b)),
+            agents: {
+                let mut agents = base.agents.clone();
+                agents.extend(self.agents);
+                agents
+            },
+            profiles: {
+                let mut profiles = base.profiles.clone();
+                profiles.extend(self.profiles);
+                profiles
+            },
+            pricing: {
+                let mut pricing = base.pricing.clone();
+                pricing.extend(self.pricing);
+                pricing
+            },
+            skills: self.skills.or_else(|| base.skills.clone()),
+        }
+    }
 }
 
 /// Per-model token prices in USD per million tokens; used to estimate
@@ -350,8 +457,8 @@ pub struct Config {
     /// `REVIEWER_PROFILE`, or the config file's `profile` key; `None`
     /// when the base configuration is used.
     pub active_profile: Option<String>,
-    /// Profile names available in the loaded configuration file, in
-    /// sorted order. Empty when no configuration file exists.
+    /// Profile names available in the merged configuration, in sorted
+    /// order. Empty when no configuration file exists.
     pub available_profiles: Vec<String>,
     /// Default thinking depth for every role; per-agent
     /// `[agents.<id>] reasoning_effort` overrides it for that angle.
@@ -362,7 +469,8 @@ pub struct Config {
     pub pricing: Pricing,
     /// Skill discovery: directories scanned for skill folders.
     pub skills: SkillsConfig,
-    /// Path the configuration was loaded from, for metadata.
+    /// Path of the overlay file (`-c` or project), else the global
+    /// file; for metadata.
     pub source: Option<PathBuf>,
 }
 
@@ -391,9 +499,16 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Load configuration from an explicit path, or discover it:
-    /// `./reviewer.toml`, then `~/.config/reviewer/reviewer.toml`.
-    /// When `profile` is given (or the file's `profile` key, or the
+    /// Load the merged configuration: the global file
+    /// `~/.config/reviewer/reviewer.toml` always loads when present,
+    /// then exactly one overlay is applied on top of it — the project
+    /// `./reviewer.toml` from the current directory, or `explicit`
+    /// (`-c/--config`), which replaces the project slot and does not
+    /// stack on it. In the overlay, `profile`, `provider`, `roles`,
+    /// and `limits` merge field by field (set fields win); keyed
+    /// entries (`agents`, `profiles`, `pricing`) and `[skills]`
+    /// replace same-key global counterparts whole. When `profile` is
+    /// given (or the merged file's `profile` key, or the
     /// `REVIEWER_PROFILE` environment variable, in that precedence),
     /// the named profile's provider/roles merge field-by-field over
     /// the base ones (profile values win; unset fields inherit).
@@ -402,24 +517,19 @@ impl Config {
         profile: impl Into<ProfileSelection<'a>>,
     ) -> anyhow::Result<Self> {
         let profile = profile.into();
-        let (path, file): (Option<PathBuf>, Option<ConfigFile>) = match explicit {
-            Some(path) => {
-                if !path.is_file() {
-                    anyhow::bail!("config file is not a readable file: {}", path.display());
-                }
-                let text = std::fs::read_to_string(path)?;
-                (Some(path.to_owned()), Some(toml::from_str(&text)?))
-            }
-            None => match discover_config_file() {
-                Some(path) => {
-                    let text = std::fs::read_to_string(&path)?;
-                    (Some(path), Some(toml::from_str(&text)?))
-                }
-                None => (None, None),
-            },
-        };
+        if let Some(path) = explicit
+            && !path.is_file()
+        {
+            anyhow::bail!("config file is not a readable file: {}", path.display());
+        }
+        let global_path = global_config_file();
+        let overlay_path = explicit.map(Path::to_owned).or_else(project_config_file);
+        let mut file = ConfigFile::default();
+        for path in global_path.iter().chain(overlay_path.iter()) {
+            let overlay = parse_config_file(path)?;
+            file = overlay.merged_over(&file);
+        }
 
-        let mut file = file.unwrap_or_default();
         let available: Vec<String> = file.profiles.keys().cloned().collect();
         // Precedence: --profile flag > REVIEWER_PROFILE > the file's
         // own `profile` key. Unknown names fail loudly with the list
@@ -458,10 +568,11 @@ impl Config {
         let mut config = Self::from_file(file);
         config.active_profile = active_profile;
         config.available_profiles = available;
-        config.source = path;
+        config.source = overlay_path.or(global_path);
         config.apply_env();
         Ok(config)
     }
+
 
     fn from_file(file: ConfigFile) -> Self {
         let provider = file.provider.unwrap_or_default();
@@ -486,7 +597,7 @@ impl Config {
             reasoning_effort: provider.reasoning_effort,
             active_profile: None,
             available_profiles: Vec::new(),
-            limits: file.limits.unwrap_or_default(),
+            limits: file.limits.map(|l| l.resolved()).unwrap_or_default(),
             agents: file.agents,
             pricing: file.pricing,
             skills: file.skills.unwrap_or_default(),
@@ -519,20 +630,42 @@ impl Config {
     }
 }
 
-fn discover_config_file() -> Option<PathBuf> {
-    if Path::new(CONFIG_FILE_NAME).is_file() {
-        return Some(PathBuf::from(CONFIG_FILE_NAME));
+/// The user-global configuration file, when present.
+fn global_config_file() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(path) = GLOBAL_CONFIG_FILE_OVERRIDE.lock().unwrap().clone() {
+        return path.is_file().then_some(path);
     }
-    if let Ok(dir) = std::env::var("HOME") {
-        let path = PathBuf::from(dir)
-            .join(".config/reviewer")
-            .join(CONFIG_FILE_NAME);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    None
+    let dir = std::env::var("HOME").ok()?;
+    let path = PathBuf::from(dir)
+        .join(".config/reviewer")
+        .join(CONFIG_FILE_NAME);
+    path.is_file().then_some(path)
 }
+
+/// `./reviewer.toml` in the current directory, when present.
+fn project_config_file() -> Option<PathBuf> {
+    Path::new(CONFIG_FILE_NAME)
+        .is_file()
+        .then(|| PathBuf::from(CONFIG_FILE_NAME))
+}
+
+fn parse_config_file(path: &Path) -> anyhow::Result<ConfigFile> {
+    let text = anyhow::Context::with_context(
+        std::fs::read_to_string(path),
+        || format!("could not read configuration file {}", path.display()),
+    )?;
+    anyhow::Context::with_context(
+        toml::from_str(&text),
+        || format!("could not parse configuration file {}", path.display()),
+    )
+}
+
+#[cfg(test)]
+pub(crate) static GLOBAL_CONFIG_FILE_OVERRIDE: std::sync::Mutex<Option<PathBuf>> =
+    std::sync::Mutex::new(None);
+#[cfg(test)]
+pub(crate) static CONFIG_LOAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests;

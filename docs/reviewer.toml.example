@@ -7,14 +7,18 @@
 # `deny_unknown_fields`, so a typo is a load error, never a silent
 # no-op.
 #
-# Discovery: `./reviewer.toml` in the working directory where `taba`
-# is invoked, else `~/.config/reviewer/reviewer.toml`. `--config FILE`
-# (`-c`) reads an explicit file instead.
+# Discovery: the global file `~/.config/reviewer/reviewer.toml`
+# always loads; `./reviewer.toml` in the working directory where
+# `taba` is invoked overlays it. `--config FILE` (`-c`) reads an
+# explicit file in place of the project one (still over the global
+# file). In the overlay, scalar keys and `[limits]` fields override;
+# keyed entries (`[agents.*]`, `[profiles.*]`, `[pricing.*]`) and
+# `[skills]` replace their global counterparts whole.
 #
 # Precedence, highest first:
 #   CLI flags (`--profile`, `--config`, `--base-url`, `--model`)
 #   > environment (`REVIEWER_*`)
-#   > this file
+#   > merged configuration (global file overlaid by project/-c file)
 #   > built-in defaults.
 #
 # Environment variables:

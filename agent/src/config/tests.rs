@@ -1,4 +1,19 @@
     use super::*;
+    use std::sync::MutexGuard;
+
+    /// Serialize config-loading tests and point the global slot at a
+    /// nonexistent path so the user's real global configuration cannot
+    /// leak in. Tests that need a real global file replace the override
+    /// afterwards and must `take()` it before returning.
+    fn isolate_global_config() -> MutexGuard<'static, ()> {
+        let guard = crate::config::CONFIG_LOAD_LOCK.lock().unwrap();
+        crate::config::GLOBAL_CONFIG_FILE_OVERRIDE
+            .lock()
+            .unwrap()
+            .replace(PathBuf::from("/nonexistent-global-reviewer.toml"));
+        guard
+    }
+
     use crate::ReviewMode;
 
     #[test]
@@ -238,6 +253,7 @@ roles = { specialist = { model = "local-model" } }
 
     #[test]
     fn profile_unset_provider_fields_fall_through_to_defaults() {
+        let _guard = isolate_global_config();
         // A profile that only overrides the model keeps the base
         // endpoint; with no base endpoint either, the library default
         // (`json_mode = true`, no base URL) applies.
@@ -259,6 +275,7 @@ provider = { default_model = "fast-model" }
 
     #[test]
     fn config_file_profile_key_selects_default_profile() {
+        let _guard = isolate_global_config();
         let text = r#"
 profile = "fast"
 
@@ -299,6 +316,7 @@ provider = { base_url = "http://localhost:18084/v1" }
 
     #[test]
     fn base_selection_overrides_file_default_profile() {
+        let _guard = isolate_global_config();
         let text = r#"
 profile = "fast"
 
@@ -397,4 +415,204 @@ pr = ["ipa-gate smoke"]
                 head: "h".to_owned()
             })
             .is_empty()));
+    }
+
+    #[test]
+    fn global_and_project_files_merge_field_by_field() {
+        let _guard = isolate_global_config();
+        let global = tempfile::tempdir().unwrap();
+        let global_path = global.path().join("reviewer.toml");
+        std::fs::write(
+            &global_path,
+            r#"
+[provider]
+base_url = "https://global.test/v1"
+api_key_env = "GLOBAL_KEY"
+
+[limits]
+max_concurrency = 8
+request_timeout_secs = 300
+
+[agents.security]
+enabled = false
+
+[profiles.fast]
+"#,
+        )
+        .unwrap();
+        crate::config::GLOBAL_CONFIG_FILE_OVERRIDE
+            .lock()
+            .unwrap()
+            .replace(global_path);
+
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("reviewer.toml"),
+            r#"
+[provider]
+api_key_env = "PROJ_KEY"
+
+[limits]
+max_concurrency = 2
+
+[agents.security]
+max_findings = 5
+
+[profiles.slow]
+"#,
+        )
+        .unwrap();
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(project.path()).unwrap();
+
+        let config = Config::load(None, ProfileSelection::Base).unwrap();
+        std::env::set_current_dir(previous).unwrap();
+        crate::config::GLOBAL_CONFIG_FILE_OVERRIDE.lock().unwrap().take();
+
+        // Field merge: overlay wins, unset fields inherit the global.
+        assert_eq!(config.base_url.as_deref(), Some("https://global.test/v1"));
+        assert_eq!(config.api_key_env.as_deref(), Some("PROJ_KEY"));
+        assert_eq!(config.limits.max_concurrency, 2);
+        assert_eq!(config.limits.request_timeout_secs, 300);
+        // Keyed entries replace whole: the global `enabled = false`
+        // is gone, only the project's fields survive.
+        let security = &config.agents["security"];
+        assert_eq!(security.enabled, None);
+        assert_eq!(security.max_findings, Some(5));
+        // Profile union across files.
+        assert_eq!(
+            config.available_profiles,
+            vec!["fast".to_owned(), "slow".to_owned()]
+        );
+        assert_eq!(
+            config.source.as_deref(),
+            Some(Path::new("reviewer.toml"))
+        );
+    }
+
+    #[test]
+    fn explicit_config_overlays_global_and_ignores_project() {
+        let _guard = isolate_global_config();
+        let global = tempfile::tempdir().unwrap();
+        let global_path = global.path().join("reviewer.toml");
+        std::fs::write(
+            &global_path,
+            r#"
+[provider]
+base_url = "https://global.test/v1"
+api_key_env = "GLOBAL_KEY"
+
+[profiles.fast]
+"#,
+        )
+        .unwrap();
+        crate::config::GLOBAL_CONFIG_FILE_OVERRIDE
+            .lock()
+            .unwrap()
+            .replace(global_path);
+
+        let project = tempfile::tempdir().unwrap();
+        let explicit = project.path().join("explicit.toml");
+        std::fs::write(
+            &explicit,
+            r#"
+[provider]
+api_key_env = "EXPLICIT_KEY"
+
+[profiles.explicit]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            project.path().join("reviewer.toml"),
+            r#"
+[provider]
+api_key_env = "PROJ_KEY"
+"#,
+        )
+        .unwrap();
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(project.path()).unwrap();
+
+        let config = Config::load(Some(&explicit), ProfileSelection::Base).unwrap();
+        std::env::set_current_dir(previous).unwrap();
+        crate::config::GLOBAL_CONFIG_FILE_OVERRIDE.lock().unwrap().take();
+
+        assert_eq!(config.base_url.as_deref(), Some("https://global.test/v1"));
+        assert_eq!(config.api_key_env.as_deref(), Some("EXPLICIT_KEY"));
+        assert_eq!(
+            config.available_profiles,
+            vec!["explicit".to_owned(), "fast".to_owned()]
+        );
+        assert_eq!(config.source.as_deref(), Some(explicit.as_path()));
+    }
+
+    #[test]
+    fn malformed_files_are_rejected_with_their_path() {
+        let _guard = isolate_global_config();
+        // (a) A malformed global file names the global path.
+        let global = tempfile::tempdir().unwrap();
+        let global_path = global.path().join("reviewer.toml");
+        std::fs::write(&global_path, "[provider\n").unwrap();
+        crate::config::GLOBAL_CONFIG_FILE_OVERRIDE
+            .lock()
+            .unwrap()
+            .replace(global_path.clone());
+        let err = Config::load(None, ProfileSelection::Base).unwrap_err();
+        crate::config::GLOBAL_CONFIG_FILE_OVERRIDE.lock().unwrap().take();
+        assert!(err
+            .to_string()
+            .contains("could not parse configuration file"));
+        assert!(err.to_string().contains(global_path.display().to_string().as_str()));
+
+        // (b) A malformed project file names `reviewer.toml`.
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("reviewer.toml"), "[provider\n").unwrap();
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(project.path()).unwrap();
+        let err = Config::load(None, ProfileSelection::Base).unwrap_err();
+        std::env::set_current_dir(previous).unwrap();
+        assert!(err
+            .to_string()
+            .contains("could not parse configuration file"));
+        assert!(err.to_string().contains("reviewer.toml"));
+    }
+
+    #[test]
+    fn project_profile_key_selects_global_profile() {
+        let _guard = isolate_global_config();
+        let global = tempfile::tempdir().unwrap();
+        let global_path = global.path().join("reviewer.toml");
+        std::fs::write(
+            &global_path,
+            r#"
+[provider]
+base_url = "https://global.test/v1"
+
+[profiles.fast]
+provider = { default_model = "fast-model" }
+"#,
+        )
+        .unwrap();
+        crate::config::GLOBAL_CONFIG_FILE_OVERRIDE
+            .lock()
+            .unwrap()
+            .replace(global_path);
+
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("reviewer.toml"),
+            "profile = \"fast\"\n",
+        )
+        .unwrap();
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(project.path()).unwrap();
+
+        let config = Config::load(None, None).unwrap();
+        std::env::set_current_dir(previous).unwrap();
+        crate::config::GLOBAL_CONFIG_FILE_OVERRIDE.lock().unwrap().take();
+
+        assert_eq!(config.active_profile.as_deref(), Some("fast"));
+        assert_eq!(config.default_model.as_deref(), Some("fast-model"));
+        assert_eq!(config.base_url.as_deref(), Some("https://global.test/v1"));
     }
