@@ -1115,7 +1115,7 @@ fn open_help_modal(&mut self) {
         if modal.buttons.is_empty() {
             return None;
         }
-        let row = modal_button_rect(area)?;
+        let row = inset_right(modal_button_rect(area)?, 2);
         if y != row.y {
             return None;
         }
@@ -3192,12 +3192,21 @@ fn modal_close_rect(area: Rect) -> Option<Rect> {
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(1), Constraint::Length(1)])
         .split(inner)[1];
+    let button_row = inset_right(button_row, 2);
     Some(Rect {
         x: button_row.x + button_row.width.saturating_sub(7),
         y: button_row.y,
         width: 7.min(button_row.width),
         height: 1,
     })
+}
+
+/// A rect with its right edge moved in by `columns`, clamped so the
+/// result stays non-empty. Modal footers use this to keep their
+/// buttons clear of the frame's right border.
+fn inset_right(area: Rect, columns: u16) -> Rect {
+    let width = area.width.saturating_sub(columns).max(1);
+    Rect { width, ..area }
 }
 
 /// Screen rect of a modal's action-button footer row (all buttons
@@ -4040,15 +4049,19 @@ fn draw_modal(
                     })
                     .collect::<Vec<_>>(),
             );
+            // Two columns of breathing room from the modal's right
+            // border so the buttons do not touch it.
+            let padded = inset_right(footer, 2);
             let buttons = Paragraph::new(line)
                 .alignment(Alignment::Right)
                 .style(Style::default().bg(MODAL_BACKGROUND));
-            frame.render_widget(buttons, footer);
+            frame.render_widget(buttons, padded);
         } else if modal.close_button {
+            let padded = inset_right(footer, 2);
             let close = Paragraph::new("[Close]")
                 .alignment(Alignment::Right)
                 .style(Style::default().fg(Color::White).bg(MODAL_BACKGROUND));
-            frame.render_widget(close, footer);
+            frame.render_widget(close, padded);
         }
     }
     (text_width, usize::from(message_area.height))
