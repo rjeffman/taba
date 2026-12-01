@@ -3455,8 +3455,16 @@ fn render_pane_scrollbar(
         .end_symbol(None)
         .thumb_style(Style::default().fg(color))
         .track_style(track_style);
-    let mut state = ScrollbarState::new(content.saturating_sub(1))
-        .position(position.min(content.saturating_sub(1)))
+    // Scale the widget so the thumb spans the full track: its
+    // position maps to `position / (content_length - 1 + viewport)`
+    // of the track, so `content_length` must be the scrollable span
+    // (`content - viewport`) plus one — then `position = 0` puts the
+    // thumb at the first cell and the maximum scroll (`content -
+    // viewport`) at the last. Passing `content - 1` instead leaves
+    // the thumb short of the bottom at the end of the scroll.
+    let max_scroll = content - viewport;
+    let mut state = ScrollbarState::new(max_scroll + 1)
+        .position(position.min(max_scroll))
         .viewport_content_length(viewport);
     frame.render_stateful_widget(scrollbar, area, &mut state);
 }

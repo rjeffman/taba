@@ -1006,18 +1006,34 @@
         // The commits pane spans the full width of the top band; its
         // scrollbar sits on the inner right edge (column 78 at 80
         // columns): a thumb `█` over the visible window and a track
-        // `│` below it.
+        // `│` below it. With the selection at the top (offset 0) the
+        // thumb must sit in the FIRST track cell...
         let commits_edge: String = (1..buffer.area.height - 1)
             .filter(|row| *row < 6)
             .map(|row| buffer.content[row as usize * 80 + 78].symbol().to_owned())
             .collect();
         assert!(
-            commits_edge.contains('█'),
-            "commits pane must show a thumb: {commits_edge}"
+            commits_edge.starts_with('█'),
+            "thumb must start at the top of the track: {commits_edge}"
         );
         assert!(
             commits_edge.contains('│'),
             "commits pane must show a track: {commits_edge}"
+        );
+
+        // ...and with the selection at the very bottom (offset at the
+        // maximum scroll) the thumb must sit in the LAST track cell,
+        // not stop short of it.
+        app.selected = app.entries.len() - 1;
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let commits_edge: String = (1..buffer.area.height - 1)
+            .filter(|row| *row < 6)
+            .map(|row| buffer.content[row as usize * 80 + 78].symbol().to_owned())
+            .collect();
+        assert!(
+            commits_edge.ends_with('█'),
+            "thumb must reach the bottom of the track: {commits_edge}"
         );
 
         // A short list (no changed files) shows no scrollbar in its
@@ -1067,12 +1083,31 @@
         assert!(text.contains('█'), "long modal must show a scrollbar thumb");
         // The modal spans x=14..66; its message-area right edge is
         // column 64, where the track renders.
-        let modal_edge: String = (5..13)
+        let modal_edge: String = (6..13)
             .map(|row| buffer.content[row as usize * 80 + 64].symbol().to_owned())
             .collect();
         assert!(
+            modal_edge.starts_with('█'),
+            "thumb must start at the top of the track: {modal_edge}"
+        );
+        assert!(
             modal_edge.contains('│'),
             "long modal must show a track: {modal_edge}"
+        );
+
+        // Scrolled to the end, the thumb reaches the bottom of the
+        // track (clamped scroll, full-span scale).
+        let mut modal = app.modal.take().unwrap();
+        modal.scroll = u16::MAX;
+        app.modal = Some(modal);
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let modal_edge: String = (6..13)
+            .map(|row| buffer.content[row as usize * 80 + 64].symbol().to_owned())
+            .collect();
+        assert!(
+            modal_edge.ends_with('█'),
+            "thumb must reach the bottom of the track: {modal_edge}"
         );
 
         // A no-scroll modal (review progress) never shows one.
