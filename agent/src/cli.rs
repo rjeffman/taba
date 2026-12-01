@@ -48,6 +48,8 @@ pub struct ReviewRun {
     /// Review mode: local working tree, or a pull request whose
     /// base/head SHAs the diff spans. Defaults to local.
     pub mode: ReviewMode,
+    /// Extra instructions for the reviewing agents (`--prompt`).
+    pub extra_prompt: String,
 }
 
 #[derive(Debug, PartialEq)]
@@ -116,6 +118,7 @@ fn run_inner(run: &ReviewRun) -> Result<i32, CliError> {
         config,
         agents: run.agents.clone(),
         mode: run.mode.clone(),
+        extra_prompt: run.extra_prompt.trim().to_owned(),
     };
     let outcome =
         run_review(&request, None).map_err(|e| CliError::Runtime(format!("Review failed: {e}")))?;

@@ -12,6 +12,7 @@
             config: Config::default(),
             agents: None,
             mode: ReviewMode::Local,
+            extra_prompt: String::new(),
         }
     }
 

@@ -315,6 +315,7 @@
             config: reviewer::Config::default(),
             agents: None,
             mode: reviewer::ReviewMode::Local,
+            extra_prompt: String::new(),
         };
         let tui_outcome =
             reviewer::run_review_with_clients(&request(diff.clone()), scripted_clients(), None)

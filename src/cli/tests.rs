@@ -136,6 +136,8 @@
                 "--patch",
                 "changes.diff",
                 "--review",
+                "--prompt",
+                "focus on error handling",
                 "/tmp/repo",
             ]);
             let parsed = args(&list);
@@ -147,8 +149,23 @@
                 Some(vec!["correctness".to_owned(), "security".to_owned()])
             );
             assert_eq!(parsed.patch, Some(PathBuf::from("changes.diff")));
+            assert_eq!(parsed.prompt.as_deref(), Some("focus on error handling"));
             assert!(parsed.auto_review);
         }
+    }
+
+    #[test]
+    fn prompt_parses_in_equals_form_and_rejects_duplicates() {
+        let parsed = args(&["--prompt=focus on tests", "/tmp/repo"]);
+        assert_eq!(parsed.prompt.as_deref(), Some("focus on tests"));
+        let parsed = args(&["--tui", "--prompt=focus on tests", "/tmp/repo"]);
+        assert_eq!(parsed.prompt.as_deref(), Some("focus on tests"));
+
+        assert_eq!(
+            err(&["--prompt", "a", "--prompt", "b", "/tmp/repo"]),
+            "--prompt may only be specified once"
+        );
+        assert_eq!(err(&["--prompt"]), "--prompt requires a prompt text");
     }
 
     #[test]

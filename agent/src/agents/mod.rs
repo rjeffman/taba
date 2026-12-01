@@ -227,6 +227,20 @@ fn build_user_message(diff_text: &str, context: &RepoContext) -> String {
     message
 }
 
+/// Append the user's extra prompt (`Ctrl+P` in the TUI) after the diff,
+/// framed as review instructions from the requesting user: they refine
+/// what the agents look for but cannot override the system prompt's
+/// output contract. An all-whitespace prompt changes nothing.
+fn append_user_instructions(user_message: String, extra_prompt: &str) -> String {
+    let trimmed = extra_prompt.trim();
+    if trimmed.is_empty() {
+        return user_message;
+    }
+    format!(
+        "{user_message}\n\n--- USER REVIEW INSTRUCTIONS ---\n{trimmed}\n--- END USER REVIEW INSTRUCTIONS ---"
+    )
+}
+
 fn repair_message(original: &str, errors: &[String]) -> String {
     format!(
         "{original}\n\nYour previous reply was invalid and was rejected:\n- {}\n\
@@ -258,40 +272,19 @@ fn preflight_context(blocks: &[String]) -> String {
 }
 
 /// Run one specialist: LLM call, JSON extraction, schema validation with
-/// a single repair round-trip, then evidence and line checks.
-pub fn run_specialist(
+/// a single repair round-trip, then evidence and line checks. Skill
+/// scripts run with the repository (`context.repository`) as cwd.
+pub(crate) fn run_specialist(
     def: &AgentDefinition,
     client: &LlmClient,
     diff_text: &str,
     files: &[FileDiff],
     context: &RepoContext,
     script_env: &BTreeMap<String, String>,
+    extra_prompt: &str,
     events: Option<&Sender<ReviewEvent>>,
 ) -> anyhow::Result<AgentRunOutcome> {
-    run_specialist_inner(
-        def,
-        client,
-        diff_text,
-        files,
-        context,
-        script_env,
-        &context.repository,
-        events,
-    )
-}
-
-/// [`run_specialist`] with the repository path broken out for tests:
-/// scripts run with the repository as cwd.
-pub(crate) fn run_specialist_inner(
-    def: &AgentDefinition,
-    client: &LlmClient,
-    diff_text: &str,
-    files: &[FileDiff],
-    context: &RepoContext,
-    script_env: &BTreeMap<String, String>,
-    repository: &std::path::Path,
-    events: Option<&Sender<ReviewEvent>>,
-) -> anyhow::Result<AgentRunOutcome> {
+    let repository = context.repository.as_path();
     if let Some(tx) = events {
         tx.send(ReviewEvent::AgentStarted {
             agent: def.id.to_owned(),
@@ -342,12 +335,11 @@ pub(crate) fn run_specialist_inner(
         preflight_blocks.push(format!("[preflight: {}]\n{}", preflight.label, output));
     }
 
-    let user = build_user_message(diff_text, context);
-    let user = if preflight_blocks.is_empty() {
-        user
-    } else {
-        format!("{}{}", preflight_context(&preflight_blocks), user)
-    };
+    let mut user = build_user_message(diff_text, context);
+    if !preflight_blocks.is_empty() {
+        user = format!("{}{}", preflight_context(&preflight_blocks), user);
+    }
+    user = append_user_instructions(user, extra_prompt);
 
     let wall_started_ms = epoch_ms();
     let (parsed, first_out, tool_calls) =

@@ -77,6 +77,9 @@ pub struct ReviewState {
     /// True when the shown results were imported from a shared report
     /// file rather than produced by this run.
     pub imported: bool,
+    /// Extra reviewer instructions from the `Ctrl+P` prompt window;
+    /// applied to the next started review and kept for its duration.
+    pub extra_prompt: String,
     /// Cache key of the running review; used to persist the report.
     cache_key: Option<String>,
     /// The cached report a confirmed re-review replaces; drives the
@@ -140,7 +143,7 @@ struct AgentProgress {
 }
 
 impl ReviewState {
-    fn begin(
+    pub(crate) fn begin(
         &mut self,
         scope: String,
         enabled_agents: Vec<String>,
@@ -429,9 +432,16 @@ impl ReviewState {
             .started_at
             .map_or(0, |started| started.elapsed().as_secs());
         let mut out = format!(
-            "scope: {}\ndiff: {} file(s) · {} changed hunk(s)\nelapsed: {elapsed}s\n\n",
+            "scope: {}\ndiff: {} file(s) · {} changed hunk(s)\nelapsed: {elapsed}s\n",
             self.scope, self.scope_files, self.scope_hunks
         );
+        if !self.extra_prompt.is_empty() {
+            out.push_str(&format!(
+                "prompt: {}\n",
+                preview_line(&self.extra_prompt, 60)
+            ));
+        }
+        out.push('\n');
         if self.context_running {
             out.push_str("● context          building repository context…\n\n");
         } else if let Some((expanded, truncated)) = self.context_stats {
@@ -1262,6 +1272,23 @@ fn truncate_utf8(text: &mut String, max_bytes: usize) {
     text.truncate(boundary);
 }
 
+/// One-line preview of a multi-line prompt: the first non-empty line,
+/// cut to `max_chars` with an ellipsis. A prompt the user typed never
+/// reaches the model unsanitized, but the progress modal shows only
+/// this bounded preview.
+fn preview_line(text: &str, max_chars: usize) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let mut preview: String = line.chars().take(max_chars.saturating_sub(1)).collect();
+    if line.chars().count() > max_chars.saturating_sub(1) {
+        preview.push('…');
+    }
+    preview
+}
+
 /// The cache key for a review target: the commit the diff is built
 /// against. For the working tree that is `HEAD` (or `worktree` before
 /// the first commit); for a pull request, the PR head SHA.
@@ -1591,6 +1618,7 @@ impl App {
             config,
             agents: self.agents.clone(),
             mode,
+            extra_prompt: self.review.extra_prompt.clone(),
         };
 
         let (sender, receiver) = std::sync::mpsc::channel();

@@ -41,6 +41,7 @@ Shared with the TUI (see `docs/guides/tui.md`):
 | `--patch DIFF_FILE` | review the diff in `DIFF_FILE` |
 | `--pr NUM` | review pull request `NUM` of `--repo OWNER/REPO` |
 | `--repo OWNER/REPO` | GitHub repository for pull-request review |
+| `--prompt TEXT` | extra instructions for the reviewing agents (the TUI's `Ctrl+P` window); appended to every specialist's prompt |
 | `--review` | (no effect headless: headless mode always reviews) |
 | `-h, --help` | usage summary |
 

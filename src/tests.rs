@@ -548,6 +548,150 @@
     }
 
     #[test]
+    fn launch_prompt_seeds_review_and_prompt_window() {
+        let temp = TempDirectory::new();
+        let repo = Repository::init(&temp.0).unwrap();
+
+        // `--tui --prompt` seeds the review prompt; the Ctrl+P window
+        // opens pre-filled with it (trimmed).
+        let launch = LaunchOptions {
+            extra_prompt: Some("  focus on error handling  ".to_owned()),
+            ..LaunchOptions::default()
+        };
+        let mut app = App::new(&repo, None, &launch).unwrap();
+        assert_eq!(app.review.extra_prompt, "focus on error handling");
+        app.open_prompt_input();
+        let prompt = app.prompt_input.as_ref().unwrap();
+        assert_eq!(prompt.text, "focus on error handling");
+        assert_eq!(
+            prompt.cursor,
+            "focus on error handling".chars().count()
+        );
+
+        // Without the option nothing is seeded.
+        let app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
+        assert_eq!(app.review.extra_prompt, "");
+    }
+
+    #[test]
+    fn ctrl_p_prompt_window_edits_and_starts_review() {
+        let temp = TempDirectory::new();
+        let repo = Repository::init(&temp.0).unwrap();
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
+
+        // The window opens with the current prompt (empty at first)
+        // and captures all keys as text.
+        app.open_prompt_input();
+        assert!(app.prompt_input.is_some());
+        app.handle_key(KeyCode::Char('f'), &repo).unwrap();
+        app.handle_key(KeyCode::Char('o'), &repo).unwrap();
+        app.handle_key(KeyCode::Char('c'), &repo).unwrap();
+        app.handle_key(KeyCode::Left, &repo).unwrap();
+        app.handle_key(KeyCode::Char('u'), &repo).unwrap();
+        app.handle_key(KeyCode::Backspace, &repo).unwrap();
+        let prompt = app.prompt_input.as_ref().unwrap();
+        assert_eq!(prompt.text, "foc");
+        assert_eq!(prompt.cursor, 2);
+
+        // Esc closes the window without starting a review or changing
+        // the active prompt.
+        app.handle_key(KeyCode::Esc, &repo).unwrap();
+        assert!(app.prompt_input.is_none());
+        assert_eq!(app.review.extra_prompt, "");
+        assert!(!app.review.is_running());
+
+        // Re-open: pre-filled with the last prompt, editable.
+        app.review.extra_prompt = "old prompt".to_owned();
+        app.open_prompt_input();
+        let prompt = app.prompt_input.as_ref().unwrap();
+        assert_eq!(prompt.text, "old prompt");
+        assert_eq!(prompt.cursor, "old prompt".chars().count());
+        app.handle_key(KeyCode::End, &repo).unwrap();
+        app.handle_key(KeyCode::Char('!'), &repo).unwrap();
+        app.handle_key(KeyCode::Home, &repo).unwrap();
+        app.handle_key(KeyCode::Delete, &repo).unwrap();
+        let prompt = app.prompt_input.as_ref().unwrap();
+        assert_eq!(prompt.text, "ld prompt!");
+
+        // Enter closes the window and starts the review with the
+        // trimmed prompt. The provider is unconfigured, so the review
+        // fails — but the prompt was applied and survives for the
+        // next window. Run from the temp directory so reviewer.toml
+        // discovery cannot pick up a configuration from the working
+        // tree.
+        let original_dir = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&temp.0).unwrap();
+        app.handle_key(KeyCode::Enter, &repo).unwrap();
+        std::env::set_current_dir(original_dir).unwrap();
+        assert!(app.prompt_input.is_none());
+        assert_eq!(app.review.extra_prompt, "ld prompt!");
+        assert!(!app.review.is_running());
+        assert!(matches!(
+            app.review.status,
+            crate::review::ReviewStatus::Failed(_)
+        ));
+
+        // The progress message carries the prompt's first line.
+        app.review.status = crate::review::ReviewStatus::Running;
+        let message = app.review.progress_message();
+        assert!(message.contains("prompt: ld prompt!"), "{message}");
+        assert!(message.contains("scope:"), "{message}");
+
+        // The window cannot open while a review runs.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.review
+            .begin("WORKING TREE".to_owned(), Vec::new(), None, receiver);
+        assert!(app.review.is_running());
+        app.open_prompt_input();
+        assert!(app.prompt_input.is_none());
+        drop(sender);
+    }
+
+    #[test]
+    fn prompt_window_renders_text_field_and_footer() {
+        let temp = TempDirectory::new();
+        let repo = Repository::init(&temp.0).unwrap();
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
+        app.open_prompt_input();
+        for character in "focus on error handling".chars() {
+            app.handle_key(KeyCode::Char(character), &repo).unwrap();
+        }
+
+        let backend = ratatui::backend::TestBackend::new(80, MIN_TERMINAL_HEIGHT);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| super::draw(frame, &mut app))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let text: String = buffer
+            .content
+            .iter()
+            .map(|cell| cell.symbol().to_owned())
+            .collect();
+        assert!(text.contains("Review prompt"));
+        assert!(text.contains("focus on error handling"));
+        assert!(text.contains("Enter start review"));
+        assert!(text.contains("Esc cancel"));
+        // The terminal cursor blinks in the text field, right after
+        // the typed text: the window is 65% of 80 columns wide
+        // centered at x=14, its inner field starts at x=15, and the
+        // 23-character text ends at x=37.
+        let position = terminal.get_cursor_position().unwrap();
+        assert_eq!(position.x, 15 + 23);
+        // The row holds the typed text itself.
+        let row_text: String = (0..usize::from(buffer.area.width))
+            .map(|column| {
+                buffer
+                    .content
+                    [usize::from(position.y) * usize::from(buffer.area.width) + column]
+                    .symbol()
+                    .to_owned()
+            })
+            .collect();
+        assert!(row_text.contains("focus on error handling"), "{row_text}");
+    }
+
+    #[test]
     fn profile_selector_renders_entries_and_current_marker() {
         let temp = TempDirectory::new();
         let repo = Repository::init(&temp.0).unwrap();

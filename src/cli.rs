@@ -55,6 +55,9 @@ pub(crate) struct TabaArgs {
     /// `--review`: start the review right away (headless mode always
     /// reviews, so this is a no-op there).
     auto_review: bool,
+    /// `--prompt TEXT`: extra instructions for the reviewing agents
+    /// (the TUI's `Ctrl+P` window).
+    prompt: Option<String>,
     // Terminal-UI-only options.
     /// `--label LABEL`: pull-request selector label.
     label: Option<String>,
@@ -91,6 +94,7 @@ impl Default for TabaArgs {
             repo_spec: None,
             pr_number: None,
             auto_review: false,
+            prompt: None,
             label: None,
             import_report: None,
             output: None,
@@ -111,6 +115,14 @@ impl TabaArgs {
             return Err("--profile may only be specified once".to_owned());
         }
         self.profile = Some(value);
+        Ok(())
+    }
+
+    fn set_prompt(&mut self, value: String) -> Result<(), String> {
+        if self.prompt.is_some() {
+            return Err("--prompt may only be specified once".to_owned());
+        }
+        self.prompt = Some(value);
         Ok(())
     }
 
@@ -336,6 +348,13 @@ pub(crate) fn parse_args(argv: &[OsString]) -> Result<ParseOutcome, String> {
                 args.set_pr_number(value)?;
             }
             "--review" => args.set_auto_review(),
+            "--prompt" => {
+                let value = next_value(&mut it, "--prompt requires a prompt text")?;
+                let value = value
+                    .to_str()
+                    .ok_or_else(|| "--prompt argument must be valid UTF-8".to_owned())?;
+                args.set_prompt(value.to_owned())?;
+            }
             // Terminal-UI-only options.
             "--label" => {
                 let value = next_value(&mut it, "--label requires a label")?;
@@ -390,6 +409,8 @@ pub(crate) fn parse_args(argv: &[OsString]) -> Result<ParseOutcome, String> {
                     args.set_repo_spec(value)?;
                 } else if let Some(value) = other.strip_prefix("--pr=") {
                     args.set_pr_number(value)?;
+                } else if let Some(value) = other.strip_prefix("--prompt=") {
+                    args.set_prompt(value.to_owned())?;
                 } else if let Some(value) = other.strip_prefix("--label=") {
                     args.set_label(value.to_owned())?;
                 } else if let Some(value) = other.strip_prefix("--report=") {
@@ -519,6 +540,7 @@ fn run_tui(repo: &Repository, args: &TabaArgs) -> Result<()> {
         agents: args.agents.clone(),
         patch: args.patch.clone(),
         import_report: args.import_report.clone(),
+        extra_prompt: args.prompt.clone(),
     };
     run(repo, &launch)
 }
@@ -610,6 +632,7 @@ fn run_headless(repo: &Repository, args: &TabaArgs) -> i32 {
         manifest: args.manifest.clone(),
         summary: args.summary,
         mode,
+        extra_prompt: args.prompt.clone().unwrap_or_default(),
     };
     headless::run(&run)
 }
@@ -723,6 +746,9 @@ Options:
       --pr NUM           review pull request NUM of --repo OWNER/REPO
   -p, --profile NAME     select a reviewer.toml [profiles.<name>]
                          entry
+      --prompt TEXT      extra instructions for the reviewing agents,
+                         appended to every specialist's prompt; in the
+                         TUI it seeds the Ctrl+P window
       --repo OWNER/REPO  GitHub repository used for pull-request
                          review; requires --pr or --label
       --report FILE      load a previously saved review report into

@@ -61,6 +61,10 @@ pub struct ReviewRequest {
     /// Selects preflight script lists and the script environment;
     /// scripts run against `repository`.
     pub mode: ReviewMode,
+    /// Extra reviewer instructions from the user (`Ctrl+P` in the
+    /// TUI); appended to every specialist's user message, never the
+    /// synthesizer's. Empty runs the unmodified pipeline.
+    pub extra_prompt: String,
 }
 
 /// The review's diff written to a temp file for script inspection;
@@ -559,6 +563,7 @@ fn run_review_with_clients_inner(
                     &files,
                     &context,
                     &script_env,
+                    &request.extra_prompt,
                     events,
                 );
                 semaphore.release();

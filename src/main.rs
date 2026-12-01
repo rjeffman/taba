@@ -155,6 +155,96 @@ struct ProfileSelector {
     selected: usize,
 }
 
+/// The `Ctrl+P` review-prompt window: a single-line text field where
+/// the user types extra instructions for the reviewing agents.
+/// `Enter` starts the review with the typed prompt; `Esc` closes it,
+/// leaving the previous prompt unchanged.
+struct PromptInput {
+    /// Text typed so far (the next review's extra prompt).
+    text: String,
+    /// Cursor position as a char index into `text`.
+    cursor: usize,
+}
+
+impl PromptInput {
+    fn new(initial: &str) -> Self {
+        Self {
+            text: initial.to_owned(),
+            cursor: initial.chars().count(),
+        }
+    }
+
+    /// Insert a character at the cursor.
+    fn insert(&mut self, character: char) {
+        if self.text.chars().count() >= MAX_PROMPT_CHARS {
+            return;
+        }
+        let byte = self.cursor_byte();
+        self.text.insert(byte, character);
+        self.cursor += 1;
+    }
+
+    /// Delete the character before the cursor, if any.
+    fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let start = self.cursor_byte_before();
+        let end = self.cursor_byte();
+        self.text.replace_range(start..end, "");
+        self.cursor -= 1;
+    }
+
+    /// Delete the character at the cursor, if any.
+    fn delete(&mut self) {
+        if self.cursor >= self.text.chars().count() {
+            return;
+        }
+        let start = self.cursor_byte();
+        let end = self
+            .text
+            .char_indices()
+            .nth(self.cursor + 1)
+            .map_or(self.text.len(), |(byte, _)| byte);
+        self.text.replace_range(start..end, "");
+    }
+
+    /// Move the cursor one character left/right, clamped.
+    fn move_cursor(&mut self, offset: isize) {
+        let count = self.text.chars().count() as isize;
+        self.cursor = (self.cursor as isize + offset).clamp(0, count.max(0)) as usize;
+    }
+
+    /// Move the cursor to the start or end of the text.
+    fn move_cursor_home_end(&mut self, home: bool) {
+        self.cursor = if home {
+            0
+        } else {
+            self.text.chars().count()
+        };
+    }
+
+    /// Byte offset of the cursor within `text`.
+    fn cursor_byte(&self) -> usize {
+        self.text
+            .char_indices()
+            .nth(self.cursor)
+            .map_or(self.text.len(), |(byte, _)| byte)
+    }
+
+    /// Byte offset of the character before the cursor.
+    fn cursor_byte_before(&self) -> usize {
+        self.text
+            .char_indices()
+            .nth(self.cursor - 1)
+            .map_or(0, |(byte, _)| byte)
+    }
+}
+
+/// Hard cap of the extra prompt: keeps the window's input logic and the
+/// request size predictable; agents receive the trimmed text.
+const MAX_PROMPT_CHARS: usize = 4000;
+
 /// TUI-side profile choice: the base configuration (explicitly, so a
 /// file-level `profile` key does not reapply), a named profile, or
 /// whatever the configuration decides on its own.
@@ -238,6 +328,9 @@ pub(crate) struct LaunchOptions {
     pub patch: Option<PathBuf>,
     /// `--report FILE`: review report to import at startup.
     pub import_report: Option<PathBuf>,
+    /// `--prompt TEXT`: extra instructions for the reviewing agents;
+    /// seeds the `Ctrl+P` window's prompt and the auto-started review.
+    pub extra_prompt: Option<String>,
 }
 
 struct HighlightResult {
@@ -451,6 +544,9 @@ struct App {
     available_profiles: Vec<String>,
     /// Open profile-selector modal (`P`).
     profile_selector: Option<ProfileSelector>,
+    /// Open review-prompt window (`Ctrl+P`): extra instructions the
+    /// user types for the reviewing agents.
+    prompt_input: Option<PromptInput>,
     /// Explicit reviewer configuration file (`-c/--config`); `None`
     /// discovers `reviewer.toml`.
     config_path: Option<PathBuf>,
@@ -596,6 +692,7 @@ impl App {
             profile: initial.choice,
             available_profiles: initial.available,
             profile_selector: None,
+            prompt_input: None,
             config_path: launch.config.clone(),
             base_url: launch.base_url.clone(),
             agents: launch.agents.clone(),
@@ -609,6 +706,10 @@ impl App {
             pr_header_rect: None,
             mouse_capture: true,
         };
+        app.review.extra_prompt = launch
+            .extra_prompt
+            .as_deref()
+            .map_or_else(String::new, |prompt| prompt.trim().to_owned());
         app.refresh_comparison(repo)?;
         if app.patch.is_none() {
             // A patch review has its own target; only worktree and PR
@@ -632,7 +733,7 @@ impl App {
     /// configuration followed by every profile defined in
     /// `reviewer.toml`; the current selection is preselected.
     fn open_profile_selector(&mut self) {
-        if self.review.is_running() || self.selector.is_some() {
+        if self.review.is_running() || self.selector.is_some() || self.prompt_input.is_some() {
             return;
         }
         let mut entries: Vec<(String, Option<String>)> =
@@ -650,6 +751,18 @@ impl App {
             None => 0,
         };
         self.profile_selector = Some(ProfileSelector { entries, selected });
+    }
+
+    /// Open the review-prompt window (`Ctrl+P`), pre-filled with the
+    /// prompt of the last review started this session so it can be
+    /// edited and re-run.
+    fn open_prompt_input(&mut self) {
+        if self.review.is_running() || self.selector.is_some() || self.profile_selector.is_some()
+        {
+            return;
+        }
+        let initial = self.review.extra_prompt.clone();
+        self.prompt_input = Some(PromptInput::new(&initial));
     }
 
 /// Open the keyboard-shortcuts modal (`h`).
@@ -1329,6 +1442,25 @@ fn open_help_modal(&mut self) {
     }
 
     fn handle_key(&mut self, code: KeyCode, repo: &Repository) -> Result<bool> {
+        if let Some(prompt) = self.prompt_input.as_mut() {
+            match code {
+                KeyCode::Esc => self.prompt_input = None,
+                KeyCode::Enter => {
+                    let prompt = self.prompt_input.take().expect("prompt input open");
+                    self.review.extra_prompt = prompt.text.trim().to_owned();
+                    self.start_review(repo);
+                }
+                KeyCode::Backspace => prompt.backspace(),
+                KeyCode::Delete => prompt.delete(),
+                KeyCode::Left => prompt.move_cursor(-1),
+                KeyCode::Right => prompt.move_cursor(1),
+                KeyCode::Home => prompt.move_cursor_home_end(true),
+                KeyCode::End => prompt.move_cursor_home_end(false),
+                KeyCode::Char(character) => prompt.insert(character),
+                _ => {}
+            }
+            return Ok(false);
+        }
         if self.profile_selector.is_some() {
             match code {
                 KeyCode::Esc => self.profile_selector = None,
@@ -2912,6 +3044,7 @@ fn keyboard_shortcuts_help() -> String {
         "",
         "Review",
         "  Ctrl+R               start (or cancel) an AI review of the full change set",
+        "  Ctrl+P               type an extra prompt for the review, then start it",
         "  r                    reopen the findings modal or failure diagnostics",
         "  s                    in the findings modal: save the Markdown report",
         "  Enter                in the findings list: open the entry's detail view",
@@ -3022,12 +3155,18 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &mut App) {
     draw_patch(frame, app, areas.patch);
     draw_code_pane(frame, app, areas.original, true);
     draw_code_pane(frame, app, areas.modified, false);
-    if let Some(selector) = &app.profile_selector {
+    let mut prompt_cursor = None;
+    if let Some(prompt) = &app.prompt_input {
+        prompt_cursor = Some(draw_prompt_input(frame, prompt, areas.content));
+    } else if let Some(selector) = &app.profile_selector {
         draw_profile_selector(frame, selector, app.profile.name(), areas.content);
     } else if let Some(selector) = &app.selector {
         draw_selector(frame, selector, areas.content);
     } else if let Some(modal) = &app.modal {
         draw_modal(frame, modal, areas.content);
+    }
+    if let Some(cursor) = prompt_cursor {
+        frame.set_cursor_position(cursor);
     }
     draw_status_line(frame, app, areas.status);
 }
@@ -3512,6 +3651,87 @@ fn draw_profile_selector(
     frame.render_stateful_widget(list, inner, &mut state);
 }
 
+/// The `Ctrl+P` review-prompt window: a bordered box with a
+/// single-line text field. The text scrolls horizontally to keep the
+/// cursor visible; a footer line lists the window's keys. Returns the
+/// terminal cell the text cursor blinks at, for `set_cursor_position`.
+fn draw_prompt_input(frame: &mut ratatui::Frame<'_>, prompt: &PromptInput, area: Rect) -> Rect {
+    let popup = modal_rect(area);
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" Review prompt ");
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // explanation
+            Constraint::Length(1), // blank
+            Constraint::Length(1), // text field
+            Constraint::Length(1), // blank
+            Constraint::Length(1), // footer
+            Constraint::Min(0),
+        ])
+        .split(inner);
+
+    let explanation = Paragraph::new(
+        "Extra instructions for the reviewing agents; empty reviews with \
+         the standard prompts only.",
+    )
+    .style(Style::default().fg(Color::Gray));
+    frame.render_widget(explanation, rows[0]);
+
+    // Text field: a highlighted single-line strip, horizontally
+    // scrolled so the cursor stays visible.
+    let field = rows[2];
+    frame.render_widget(
+        Paragraph::new(" ".repeat(usize::from(field.width))),
+        field,
+    );
+    let visible_width = usize::from(field.width);
+    let chars: Vec<char> = prompt.text.chars().collect();
+    let (view_start, cursor_column) = prompt_view(&chars, prompt.cursor, visible_width);
+    let visible: String = chars[view_start
+        .min(chars.len())
+        ..(view_start + visible_width.min(chars.len() - view_start.min(chars.len())))
+        .max(view_start.min(chars.len()))]
+        .iter()
+        .collect();
+    frame.render_widget(
+        Paragraph::new(visible).style(Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+        field,
+    );
+
+    let footer = Paragraph::new("Enter start review · Esc cancel")
+        .style(Style::default().fg(Color::Gray));
+    frame.render_widget(footer, rows[4]);
+
+    Rect {
+        x: field.x + cursor_column.min(field.width.saturating_sub(1)),
+        y: field.y,
+        width: 1,
+        height: 1,
+    }
+}
+
+/// Horizontal view of the text field: the first column to show and the
+/// cursor's column within the field, keeping the cursor inside
+/// `visible_width` columns.
+fn prompt_view(chars: &[char], cursor: usize, visible_width: usize) -> (usize, u16) {
+    let width = visible_width.max(1);
+    let start = cursor.saturating_sub(width - 1).min(cursor);
+    // A cursor at the very end needs room for the blinking block.
+    let start = if cursor == chars.len() && cursor >= width {
+        cursor + 1 - width
+    } else {
+        start
+    };
+    (start, (cursor - start) as u16)
+}
+
 fn draw_modal(frame: &mut ratatui::Frame<'_>, modal: &Modal, area: Rect) {
     let popup = modal_rect(area);
     frame.render_widget(Clear, popup);
@@ -3790,8 +4010,19 @@ fn run(repo: &Repository, launch: &LaunchOptions) -> Result<()> {
                     if key.code == KeyCode::Char('r')
                         && key.modifiers.contains(KeyModifiers::CONTROL)
                         && app.selector.is_none()
+                        && app.prompt_input.is_none()
                     {
                         app.toggle_review(repo);
+                        continue;
+                    }
+                    // Ctrl+P opens the review-prompt window: the user
+                    // types extra instructions for the reviewing agents,
+                    // then Enter starts the review with them.
+                    if key.code == KeyCode::Char('p')
+                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                        && app.selector.is_none()
+                    {
+                        app.open_prompt_input();
                         continue;
                     }
                     // `P` opens the profile selector from anywhere,
@@ -3799,6 +4030,7 @@ fn run(repo: &Repository, launch: &LaunchOptions) -> Result<()> {
                     if key.code == KeyCode::Char('P')
                         && app.selector.is_none()
                         && app.profile_selector.is_none()
+                        && app.prompt_input.is_none()
                     {
                         app.open_profile_selector();
                         continue;

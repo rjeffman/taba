@@ -111,6 +111,8 @@ TUI mode (`taba --tui`):
 - `Home` / `End`: first / last item of the active list
 - `Ctrl+R`: start an AI review of the full change set (the whole PR
   in PR mode, else all local changes); cancel a running review
+- `Ctrl+P`: open a prompt window — type extra instructions for the
+  reviewing agents, then `Enter` starts the review with them
 - `r`: reopen the findings modal (or failure diagnostics)
 - `s`: in the findings modal or detail view, save the report as
   markdown with embedded JSON

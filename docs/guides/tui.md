@@ -10,12 +10,14 @@ taba --tui --patch DIFF_FILE .                   # browse a diff file
 taba --tui --repo OWNER/REPO --pr NUM .          # browse a pull request
 taba --tui --repo OWNER/REPO --label LABEL .     # pick a PR by label
 taba --tui --review .                            # start reviewing at once
+taba --tui --review --prompt "focus on error handling" .
 ```
 
 `--review` starts the review immediately instead of waiting for
 `Ctrl+R`: the `--pr` pull request once its data is loaded, the
 `--patch` diff, the pull request picked in the `--label` selector,
-or the current changes.
+or the current changes. `--prompt TEXT` seeds the extra prompt the
+review runs with (the same text the `Ctrl+P` window edits).
 
 ## Layout
 
@@ -77,6 +79,12 @@ syntax highlighting updates in the background.
   pull request in PR mode, or all local changes (staged and
   unstaged) otherwise. Cancels a running review when pressed again.
   See *Review flow* below.
+- `Ctrl+P`: open the review-prompt window — a text field for extra
+  instructions to the reviewing agents. `Enter` starts the review
+  with the typed prompt (through the same cache confirmation as
+  `Ctrl+R`); `Esc` closes the window without starting anything,
+  leaving the last prompt in place for the next `Ctrl+P`. See
+  *Review flow* below.
 - `r`: reopen the findings modal after it was dismissed, or reopen
   failure diagnostics. See *Findings modal* below.
 - `P`: open the configuration-profile selector. See *Profiles*
@@ -101,6 +109,19 @@ all local changes (staged and unstaged) otherwise — never a single
 commit. In PR mode the review, including its preflight scripts, runs
 against a cached checkout of the pull-request head (see
 `docs/guides/pr-review.md`).
+
+`Ctrl+P` opens the review-prompt window: type extra instructions —
+for example *"focus on error handling in the parser; ignore
+formatting"* — and press `Enter` to start the review with them. The
+prompt is appended to every specialist agent's instructions (never
+the synthesizer's), framed as the requesting user's review
+instructions; it refines what the agents look for but cannot change
+their output format. An empty prompt runs the standard review. While
+the window is open, all other keys edit the field (`←`/`→` move the
+cursor, `Home`/`End` jump, `Backspace`/`Delete` remove text); the
+running review's progress modal shows the active prompt's first
+line, and `Ctrl+P` after a review re-opens the window pre-filled
+with that prompt so it can be edited and re-run.
 
 While a review runs, a progress modal shows:
 

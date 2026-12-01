@@ -30,6 +30,7 @@ fn request() -> ReviewRequest {
         config: Config::default(),
         agents: None,
         mode: reviewer::ReviewMode::Local,
+        extra_prompt: String::new(),
     }
 }
 
@@ -224,6 +225,58 @@ fn happy_path_produces_confirmed_finding() {
         ReviewEvent::SynthesisFinished { findings: 1, .. }
     ));
     assert!(matches!(&events[9], ReviewEvent::Finished { .. }));
+}
+
+#[test]
+fn extra_prompt_reaches_every_specialist_but_not_the_synthesizer() {
+    // Two specialists run; both must receive the user's instructions
+    // after the diff, while the synthesizer must not see them.
+    let (clients, logs) = clients_for(
+        &[
+            (
+                "correctness",
+                vec![ok(&finding_json(
+                    "correctness",
+                    "return left - right;",
+                    2,
+                    "caused-by-patch",
+                ))],
+            ),
+            ("security", vec![ok(&empty_json())]),
+        ],
+        vec![synth_ok()],
+    );
+    let mut review_request = request();
+    review_request.extra_prompt = "  focus on error handling\nignore formatting  ".to_owned();
+    let outcome =
+        run_review_with_clients(&review_request, clients, None).expect("review runs");
+    assert_eq!(outcome.report.findings.len(), 1);
+
+    let expected =
+        "--- USER REVIEW INSTRUCTIONS ---\nfocus on error handling\nignore formatting\n--- END USER REVIEW INSTRUCTIONS ---";
+    for agent in ["correctness", "security"] {
+        let recorded = logs.get(agent).unwrap().request(0);
+        let content = recorded["messages"][1]["content"].as_str().unwrap();
+        assert!(
+            content.contains(&format!("--- END DIFF ---\n\n{expected}")),
+            "{agent} must receive the trimmed prompt after the diff:\n{content}"
+        );
+    }
+    let synth_recorded = logs.get("synthesizer").unwrap().request(0);
+    let synth_content = synth_recorded["messages"][1]["content"].as_str().unwrap();
+    assert!(!synth_content.contains("USER REVIEW INSTRUCTIONS"));
+
+    // A whitespace-only prompt changes nothing: no marker section.
+    let (clients, logs) = clients_for(
+        &[("correctness", vec![ok(&empty_json())])],
+        vec![synth_empty()],
+    );
+    let mut review_request = request();
+    review_request.extra_prompt = "   \n\t ".to_owned();
+    run_review_with_clients(&review_request, clients, None).expect("review runs");
+    let recorded = logs.get("correctness").unwrap().request(0);
+    let content = recorded["messages"][1]["content"].as_str().unwrap();
+    assert!(!content.contains("USER REVIEW INSTRUCTIONS"));
 }
 
 #[test]
