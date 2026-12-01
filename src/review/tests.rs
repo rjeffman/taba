@@ -622,6 +622,95 @@
     }
 
     #[test]
+    fn findings_modal_selection_scrolls_to_stay_visible() {
+        let (_temp, repo) = test_repo();
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
+        let findings: Vec<Finding> = (0..30)
+            .map(|n| Finding {
+                title: format!("finding {n}"),
+                severity: reviewer::Severity::High,
+                confidence: reviewer::Confidence::High,
+                file: format!("src/file{n}.rs"),
+                line: n + 1,
+                category: reviewer::FindingCategory::CausedByPatch,
+                rationale: "r".to_owned(),
+                reproducer: None,
+                problem: "p".to_owned(),
+                impact: "i".to_owned(),
+                evidence: "e".to_owned(),
+                recommendation: Some("rec".to_owned()),
+                sources: vec!["correctness".to_owned()],
+                patch: None,
+            })
+            .collect();
+        app.review.status = ReviewStatus::Finished;
+        app.review.findings = findings;
+        app.review.summary = "summary text".to_owned();
+        app.open_findings_modal();
+
+        // Draw once so the selection scrolling knows the modal's
+        // message-area geometry (the same size the event loop sees).
+        let backend = ratatui::backend::TestBackend::new(80, crate::MIN_TERMINAL_HEIGHT);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| crate::draw(frame, &mut app))
+            .unwrap();
+        assert!(app.modal_viewport.0 > 0 && app.modal_viewport.1 > 0);
+
+        // Walking down and back up, every selected entry's marker
+        // stays on screen; the window does not move while the
+        // selection is inside it.
+        let marker_visible = |app: &mut App,
+                              terminal: &mut ratatui::Terminal<
+                ratatui::backend::TestBackend,
+            >| {
+            terminal
+                .draw(|frame| crate::draw(frame, app))
+                .unwrap();
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol().to_owned())
+                .collect();
+            text.contains(&format!("> {}", app.review.findings_selection + 1))
+        };
+        for step in 0..40 {
+            app.move_review_selection(1);
+            assert!(
+                marker_visible(&mut app, &mut terminal),
+                "selection {} invisible walking down (step {step})",
+                app.review.findings_selection
+            );
+        }
+        let scroll_mid = app.modal.as_ref().unwrap().scroll;
+        assert!(scroll_mid > 0, "long list must have scrolled");
+        for step in 0..40 {
+            app.move_review_selection(-1);
+            assert!(
+                marker_visible(&mut app, &mut terminal),
+                "selection {} invisible walking up (step {step})",
+                app.review.findings_selection
+            );
+        }
+        assert_eq!(app.modal.as_ref().unwrap().scroll, 0);
+
+        // A short list never scrolls.
+        app.review.findings.truncate(2);
+        app.review.findings_selection = 0;
+        app.open_findings_modal();
+        terminal
+            .draw(|frame| crate::draw(frame, &mut app))
+            .unwrap();
+        for _ in 0..4 {
+            app.move_review_selection(1);
+            assert!(marker_visible(&mut app, &mut terminal));
+        }
+        assert_eq!(app.modal.as_ref().unwrap().scroll, 0);
+    }
+
+    #[test]
     fn questions_are_selectable_and_jump_from_their_detail() {
         let (_temp, repo) = test_repo();
         let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();

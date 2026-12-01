@@ -572,6 +572,10 @@ struct App {
     auto_review: bool,
     /// Screen rect of the PR header (URL line is clickable).
     pr_header_rect: Option<Rect>,
+    /// Message-area geometry (width, height) of the last drawn modal;
+    /// the findings-modal selection scrolling uses it to keep the
+    /// selected entry inside the visible window.
+    modal_viewport: (usize, usize),
     /// Whether mouse capture is enabled; when off, the terminal's native
     /// text selection works.
     mouse_capture: bool,
@@ -714,6 +718,7 @@ impl App {
                 .unwrap_or_else(|| repo.path().to_path_buf()),
             review: review::ReviewState::default(),
             pr_header_rect: None,
+            modal_viewport: (0, 0),
             mouse_capture: true,
         };
         app.review.extra_prompt = launch
@@ -3260,7 +3265,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &mut App) {
     } else if let Some(selector) = &app.selector {
         draw_selector(frame, selector, areas.content);
     } else if let Some(modal) = &app.modal {
-        draw_modal(frame, modal, areas.content);
+        app.modal_viewport = draw_modal(frame, modal, areas.content);
     }
     if let Some(cursor) = prompt_cursor {
         frame.set_cursor_position(cursor);
@@ -3900,7 +3905,11 @@ fn prompt_view(chars: &[char], cursor: usize, visible_width: usize) -> (usize, u
     (start, (cursor - start) as u16)
 }
 
-fn draw_modal(frame: &mut ratatui::Frame<'_>, modal: &Modal, area: Rect) {
+fn draw_modal(
+    frame: &mut ratatui::Frame<'_>,
+    modal: &Modal,
+    area: Rect,
+) -> (usize, usize) {
     let popup = modal_rect(area);
     frame.render_widget(Clear, popup);
     let block = Block::default()
@@ -3986,6 +3995,10 @@ fn draw_modal(frame: &mut ratatui::Frame<'_>, modal: &Modal, area: Rect) {
             frame.render_widget(close, footer);
         }
     }
+    (
+        usize::from(message_area.width),
+        usize::from(message_area.height),
+    )
 }
 
 /// Modal background: light blue with bright white, non-bold text.
@@ -4023,9 +4036,6 @@ fn modal_lines(modal: &Modal) -> Vec<Line<'static>> {
 /// line wraps greedily on spaces (matching `Paragraph`'s
 /// `Wrap { trim: false }`); empty lines count as one line.
 fn wrapped_line_count(lines: &[Line<'static>], width: usize) -> usize {
-    if width == 0 {
-        return lines.len();
-    }
     lines
         .iter()
         .map(|line| {
@@ -4034,21 +4044,29 @@ fn wrapped_line_count(lines: &[Line<'static>], width: usize) -> usize {
                 .iter()
                 .flat_map(|span| span.content.chars())
                 .collect();
-            let mut count = 1;
-            let mut current = 0;
-            for word in text.split(' ') {
-                let word_width = unicode_width::UnicodeWidthStr::width(word);
-                let separator = usize::from(current > 0);
-                if current > 0 && current + separator + word_width > width {
-                    count += 1;
-                    current = word_width.min(width);
-                } else {
-                    current += separator + word_width;
-                }
-            }
-            count
+            wrapped_line_count_str(&text, width)
         })
         .sum()
+}
+
+/// [`wrapped_line_count`] for one plain text line.
+pub(crate) fn wrapped_line_count_str(text: &str, width: usize) -> usize {
+    if width == 0 {
+        return 1;
+    }
+    let mut count = 1;
+    let mut current = 0;
+    for word in text.split(' ') {
+        let word_width = unicode_width::UnicodeWidthStr::width(word);
+        let separator = usize::from(current > 0);
+        if current > 0 && current + separator + word_width > width {
+            count += 1;
+            current = word_width.min(width);
+        } else {
+            current += separator + word_width;
+        }
+    }
+    count
 }
 
 fn draw_file_list(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
