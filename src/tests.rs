@@ -574,6 +574,88 @@
     }
 
     #[test]
+    fn r_refreshes_pr_updates_entries_and_keeps_prompt() {
+        let temp = TempDirectory::new();
+        let repo = Repository::init(&temp.0).unwrap();
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
+        app.review.extra_prompt = "focus on error handling".to_owned();
+
+        // Outside PR mode `R` does nothing (no fetch, no modal).
+        app.handle_key(KeyCode::Char('R'), &repo).unwrap();
+        assert!(app.modal.is_none());
+
+        // PR mode: a fresh head installs, entries rebuild from the
+        // new commits, and the modal reports the move. The prompt is
+        // untouched.
+        let make_pr = |head: &str, subject: &str| PrData {
+            owner: "o".to_owned(),
+            repository: "r".to_owned(),
+            number: 7,
+            head_sha: head.to_owned(),
+            base_sha: "base".to_owned(),
+            base_branch: None,
+            title: "T".to_owned(),
+            author: "a".to_owned(),
+            created_at: "2026-01-01".to_owned(),
+            url: "https://github.com/o/r/pull/7".to_owned(),
+            commits: vec![PrCommit {
+                sha: head.to_owned(),
+                message: subject.to_owned(),
+            }],
+            files: Vec::new(),
+            labels: Vec::new(),
+            comments: Default::default(),
+            review_comments: Default::default(),
+            review_comment_counts: Default::default(),
+            client: reqwest::blocking::Client::new(),
+        };
+        let old_head = "1111111111111111111111111111111111111111".to_owned();
+        let new_head = "2222222222222222222222222222222222222222".to_owned();
+        app.pr = Some(make_pr(&old_head, "old subject"));
+        app.rebuild_entries(&repo).unwrap();
+
+        let refresh = app.apply_pr_refresh(&repo, make_pr(&new_head, "new subject"));
+        assert_eq!(refresh.old_head, old_head);
+        assert_eq!(refresh.new_head, new_head);
+        assert_eq!(app.pr.as_ref().unwrap().head_sha, new_head);
+        assert!(app
+            .entries
+            .iter()
+            .any(|entry| entry.label.contains("new subject")));
+        assert!(!app
+            .entries
+            .iter()
+            .any(|entry| entry.label.contains("old subject")));
+        assert_eq!(app.review.extra_prompt, "focus on error handling");
+
+        app.open_pr_refresh_modal(refresh);
+        let modal = app.modal.as_ref().unwrap();
+        assert!(modal.title.contains("#7"), "{}", modal.title);
+        assert!(modal.message.contains("1111111"), "{}", modal.message);
+        assert!(modal.message.contains("2222222"), "{}", modal.message);
+        assert!(modal.message.contains("prompt is unchanged"));
+
+        // An unchanged head reports no move.
+        let refresh = app.apply_pr_refresh(&repo, make_pr(&new_head, "new subject"));
+        app.open_pr_refresh_modal(refresh);
+        assert!(app
+            .modal
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("unchanged"));
+
+        // While a review runs, `R` is inert (no fetch).
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.review
+            .begin("PULL REQUEST".to_owned(), Vec::new(), None, receiver);
+        assert!(app.review.is_running());
+        app.handle_key(KeyCode::Char('R'), &repo).unwrap();
+        assert_eq!(app.pr.as_ref().unwrap().head_sha, new_head);
+        drop(sender);
+    }
+
+    #[test]
     fn ctrl_p_prompt_window_edits_and_starts_review() {
         let temp = TempDirectory::new();
         let repo = Repository::init(&temp.0).unwrap();

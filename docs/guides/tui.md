@@ -87,6 +87,11 @@ syntax highlighting updates in the background.
   *Review flow* below.
 - `r`: reopen the findings modal after it was dismissed, or reopen
   failure diagnostics. See *Findings modal* below.
+- `R`: in PR mode, re-fetch the open pull request from GitHub — the
+  commit list, files, and PR header update, and the cached review for
+  the new head (if any) restores. A modal reports whether the head
+  moved; the next `Ctrl+R` then reviews the updated diff, keeping the
+  extra prompt.
 - `P`: open the configuration-profile selector. See *Profiles*
   below.
 - `m`: toggle mouse capture. While the app captures the mouse, the
@@ -122,6 +127,11 @@ cursor, `Home`/`End` jump, `Backspace`/`Delete` remove text); the
 running review's progress modal shows the active prompt's first
 line, and `Ctrl+P` after a review re-opens the window pre-filled
 with that prompt so it can be edited and re-run.
+
+To re-run the same prompted review after the pull request is updated
+on GitHub, press `R` (PR mode only): the PR re-fetches, and the next
+`Ctrl+R` reviews the new head with the same prompt — the prompt is
+kept until it is edited in the `Ctrl+P` window.
 
 While a review runs, a progress modal shows:
 

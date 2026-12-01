@@ -113,6 +113,8 @@ TUI mode (`taba --tui`):
   in PR mode, else all local changes); cancel a running review
 - `Ctrl+P`: open a prompt window — type extra instructions for the
   reviewing agents, then `Enter` starts the review with them
+- `R`: in PR mode, re-fetch the pull request so `Ctrl+R` re-runs the
+  review against the updated PR (the extra prompt is kept)
 - `r`: reopen the findings modal (or failure diagnostics)
 - `s`: in the findings modal or detail view, save the report as
   markdown with embedded JSON

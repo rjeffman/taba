@@ -346,6 +346,13 @@ struct PrLabel {
     foreground: Color,
 }
 
+/// Outcome of a pull-request refresh (`R`): the head SHAs before and
+/// after the re-fetch, for status-line feedback.
+struct PrRefresh {
+    old_head: String,
+    new_head: String,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CommentSide {
     Left,
@@ -836,6 +843,75 @@ fn open_help_modal(&mut self) {
             self.start_review(repo);
         }
         Ok(())
+    }
+
+    /// Refresh the open pull request from GitHub (`R`): re-fetch its
+    /// data, rebuild the commit list, and restore the cached review
+    /// for the (possibly new) head. The review prompt is untouched, so
+    /// the next `Ctrl+R` re-runs with the same extra prompt. Returns
+    /// the old and new head SHAs for status feedback.
+    fn refresh_pr(&mut self, repo: &Repository) -> Result<PrRefresh> {
+        let pr = self
+            .pr
+            .as_ref()
+            .context("no pull request is open (PR mode only)")?;
+        let spec = PrSpec {
+            owner: pr.owner.clone(),
+            repository: pr.repository.clone(),
+            number: pr.number,
+        };
+        let fresh = fetch_pr_data(&spec)?;
+        Ok(self.apply_pr_refresh(repo, fresh))
+    }
+
+    /// Install a freshly fetched pull request: rebuild the commit
+    /// list and restore the cached review for the (possibly new)
+    /// head. [`refresh_pr`] without the network fetch, so tests can
+    /// drive the state update directly.
+    fn apply_pr_refresh(&mut self, repo: &Repository, fresh: PrData) -> PrRefresh {
+        let old_head = self
+            .pr
+            .as_ref()
+            .map(|pr| pr.head_sha.clone())
+            .unwrap_or_default();
+        let new_head = fresh.head_sha.clone();
+        self.pr = Some(fresh);
+        self.rebuild_entries(repo).ok();
+        self.restore_cached_review(repo);
+        PrRefresh { old_head, new_head }
+    }
+
+    /// Result modal of a pull-request refresh: what head the PR moved
+    /// from and to, and that the next `Ctrl+R` re-runs with the same
+    /// prompt.
+    fn open_pr_refresh_modal(&mut self, refresh: PrRefresh) {
+        let short = |sha: &str| -> String { sha.chars().take(7).collect() };
+        let message = if refresh.old_head == refresh.new_head {
+            "The pull request is unchanged: its head is still the same \
+             commit, so the next Ctrl+R reviews the same diff with the \
+             same prompt."
+                .to_owned()
+        } else {
+            format!(
+                "The pull request moved from {} to {}.\n\nThe next Ctrl+R \
+                 reviews the updated diff; the review prompt is unchanged.",
+                short(&refresh.old_head),
+                short(&refresh.new_head)
+            )
+        };
+        self.modal = Some(Modal {
+            title: format!(
+                "Pull request refreshed · #{}",
+                self.pr.as_ref().map_or(0, |pr| pr.number)
+            ),
+            message,
+            scroll: 0,
+            close_button: true,
+            no_scroll: false,
+            labels: Vec::new(),
+            buttons: Vec::new(),
+            button_selection: 0,
+        });
     }
 
     fn rebuild_entries(&mut self, repo: &Repository) -> Result<()> {
@@ -1656,6 +1732,23 @@ fn open_help_modal(&mut self) {
 
         match code {
             KeyCode::Char('P') => self.open_profile_selector(),
+            // `R` re-fetches the open pull request so a review can be
+            // re-run against the updated PR; the review prompt stays.
+            KeyCode::Char('R') if self.pr.is_some() && !self.review.is_running() => {
+                match self.refresh_pr(repo) {
+                    Ok(refresh) => self.open_pr_refresh_modal(refresh),
+                    Err(err) => self.modal = Some(Modal {
+                        title: "Pull request refresh failed".to_owned(),
+                        message: format!("{err:#}"),
+                        scroll: 0,
+                        close_button: true,
+                        no_scroll: false,
+                        labels: Vec::new(),
+                        buttons: Vec::new(),
+                        button_selection: 0,
+                    }),
+                }
+            }
             KeyCode::Char('w') => {
                 // Cycle the code panes' soft line-break mode; breaking
                 // makes horizontal scrolling meaningless.
@@ -3048,6 +3141,7 @@ fn keyboard_shortcuts_help() -> String {
         "  r                    reopen the findings modal or failure diagnostics",
         "  s                    in the findings modal: save the Markdown report",
         "  Enter                in the findings list: open the entry's detail view",
+        "  R                    PR mode: re-fetch the pull request, then Ctrl+R re-runs",
         "",
         "Configuration and mode",
         "  P                    open the configuration-profile selector",
