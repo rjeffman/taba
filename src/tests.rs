@@ -963,6 +963,160 @@
     }
 
     #[test]
+    fn scrollbars_appear_only_when_content_overflows() {
+        // A repository with a long history (the commits pane scrolls)
+        // and a working-tree file with many lines (the code panes
+        // scroll).
+        let temp = TempDirectory::new();
+        let repo = Repository::init(&temp.0).unwrap();
+        fs::write(temp.0.join("tracked.txt"), "base\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(std::path::Path::new("tracked.txt")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let signature = Signature::now("t", "t@t").unwrap();
+        {
+            let tree = repo.find_tree(tree_id).unwrap();
+            repo.commit(Some("HEAD"), &signature, &signature, "init", &tree, &[])
+                .unwrap();
+        }
+        let mut builder = repo.branches(None).unwrap();
+        let _ = builder.next();
+        fs::write(temp.0.join("tracked.txt"), "modified\n").unwrap();
+
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
+        // Enough entries to overflow the commits pane at the minimum
+        // height (5 visible rows): UNSTAGED, STAGED, and 6 commits.
+        let extra_entries: Vec<crate::Entry> = (0..6)
+            .map(|n| crate::Entry {
+                label: format!("0000000  commit {n}"),
+                kind: EntryKind::Commit {
+                    id: format!("{n}"),
+                    message: format!("commit {n}"),
+                },
+            })
+            .collect();
+        app.entries.extend(extra_entries);
+
+        let backend = ratatui::backend::TestBackend::new(80, MIN_TERMINAL_HEIGHT);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+
+        // The commits pane spans the full width of the top band; its
+        // scrollbar sits on the inner right edge (column 78 at 80
+        // columns): a thumb `█` over the visible window and a track
+        // `│` below it.
+        let commits_edge: String = (1..buffer.area.height - 1)
+            .filter(|row| *row < 6)
+            .map(|row| buffer.content[row as usize * 80 + 78].symbol().to_owned())
+            .collect();
+        assert!(
+            commits_edge.contains('█'),
+            "commits pane must show a thumb: {commits_edge}"
+        );
+        assert!(
+            commits_edge.contains('│'),
+            "commits pane must show a track: {commits_edge}"
+        );
+
+        // A short list (no changed files) shows no scrollbar in its
+        // pane: the files pane is in the middle band, left half.
+        let areas = ui_areas(
+            ratatui::layout::Rect::new(0, 0, 80, MIN_TERMINAL_HEIGHT),
+            0,
+        );
+        let files_edge: String = (areas.files.y + 1..areas.files.y + areas.files.height - 1)
+            .map(|row| {
+                buffer.content[row as usize * 80 + (areas.files.x + areas.files.width - 2) as usize]
+                    .symbol()
+                    .to_owned()
+            })
+            .collect();
+        assert!(
+            !files_edge.contains('█') && !files_edge.contains('│'),
+            "empty file list must not show a scrollbar: {files_edge}"
+        );
+    }
+
+    #[test]
+    fn modal_shows_scrollbar_for_long_messages() {
+        let temp = TempDirectory::new();
+        let repo = Repository::init(&temp.0).unwrap();
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
+        app.modal = Some(super::Modal {
+            title: "Long".to_owned(),
+            message: (0..60).map(|n| format!("line {n} of a long message")).collect::<Vec<_>>().join("\n"),
+            scroll: 0,
+            close_button: true,
+            no_scroll: false,
+            labels: Vec::new(),
+            buttons: Vec::new(),
+            button_selection: 0,
+        });
+
+        let backend = ratatui::backend::TestBackend::new(80, MIN_TERMINAL_HEIGHT);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let text: String = buffer
+            .content
+            .iter()
+            .map(|cell| cell.symbol().to_owned())
+            .collect();
+        assert!(text.contains('█'), "long modal must show a scrollbar thumb");
+        // The modal spans x=14..66; its message-area right edge is
+        // column 64, where the track renders.
+        let modal_edge: String = (5..13)
+            .map(|row| buffer.content[row as usize * 80 + 64].symbol().to_owned())
+            .collect();
+        assert!(
+            modal_edge.contains('│'),
+            "long modal must show a track: {modal_edge}"
+        );
+
+        // A no-scroll modal (review progress) never shows one.
+        app.modal = Some(super::Modal {
+            title: "Progress".to_owned(),
+            message: (0..60).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n"),
+            scroll: 0,
+            close_button: true,
+            no_scroll: true,
+            labels: Vec::new(),
+            buttons: Vec::new(),
+            button_selection: 0,
+        });
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let text: String = buffer
+            .content
+            .iter()
+            .map(|cell| cell.symbol().to_owned())
+            .collect();
+        assert!(!text.contains('█'), "no-scroll modal must not show a thumb");
+
+        // A short modal shows neither.
+        app.modal = Some(super::Modal {
+            title: "Short".to_owned(),
+            message: "fits".to_owned(),
+            scroll: 0,
+            close_button: true,
+            no_scroll: false,
+            labels: Vec::new(),
+            buttons: Vec::new(),
+            button_selection: 0,
+        });
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let text: String = buffer
+            .content
+            .iter()
+            .map(|cell| cell.symbol().to_owned())
+            .collect();
+        assert!(!text.contains('█'), "short modal must not show a thumb");
+    }
+
+    #[test]
     fn status_line_segments_fit_80_columns() {
         // Compose a genuinely short case: path, PR, state, suffix.
         let segments = vec![

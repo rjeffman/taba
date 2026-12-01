@@ -31,6 +31,11 @@ review runs with (the same text the `Ctrl+P` window edits).
 - Changed lines have dark red/green backgrounds. Reviewed lines with
   findings are marked `⚠` (colored by severity); PR review comments
   are marked `💬`; reviewed lines are marked `🤖`.
+- Every pane (and scrollable modal) shows an unclickable scrollbar
+  on its right edge when the content is taller than the pane: a thin
+  `│` track with a `█` thumb marking the visible window, colored
+  cyan in the focused pane and gray elsewhere. The review-progress
+  modal never scrolls, so it never shows one.
 - The bottom status line is a single short line.
 - The terminal must be at least 22 lines high to keep five content
   rows available in every pane; pane heights otherwise stay as close

@@ -12,7 +12,7 @@ the TUI to browse local changes, diff files, or GitHub pull requests.
   markdown or JSON reports, run manifests, and a stderr summary.
 - A terminal UI for browsing changes and history: side-by-side
   original/modified panes with syntax highlighting, patch summaries,
-  and comment threads.
+  overflow scrollbars, and comment threads.
 - GitHub pull-request review without authentication: commits, files,
   patches, labels, and review comments, fetched straight from the
   public API.
@@ -123,6 +123,8 @@ TUI mode (`taba --tui`):
 - `m`: toggle mouse capture (release it for native terminal text
   selection)
 - `q` / `Esc`: quit (`Esc` dismisses a modal first)
+- Panes and scrollable modals show an unclickable scrollbar when
+  their content overflows the visible window
 - Mouse: click to select; double-click a commit for its message or
   a commented line for its thread; scroll wheel scrolls both code
   panes; in PR mode the header URL opens the browser

@@ -28,7 +28,10 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{
+        Block, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar,
+        ScrollbarOrientation, ScrollbarState, Wrap,
+    },
 };
 use serde::Deserialize;
 use similar::{ChangeTag, TextDiff};
@@ -3427,6 +3430,37 @@ fn shorten_path(path: &str, max_chars: usize) -> String {
     format!("…{tail}")
 }
 
+/// Draw an unclickable vertical scrollbar on the right edge of a
+/// pane's inner area when the content overflows the viewport: a thin
+/// track with a thumb marking the visible window. `position` is the
+/// first visible line, `content` the total line count, `viewport` the
+/// visible line count. Nothing is drawn when everything fits.
+fn render_pane_scrollbar(
+    frame: &mut ratatui::Frame<'_>,
+    area: Rect,
+    position: usize,
+    content: usize,
+    viewport: usize,
+    active: bool,
+) {
+    if content <= viewport || viewport == 0 {
+        return;
+    }
+    let color = if active { Color::Cyan } else { Color::DarkGray };
+    let track_style = Style::default().fg(Color::DarkGray);
+    let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .thumb_symbol("█")
+        .track_symbol(Some("│"))
+        .begin_symbol(None)
+        .end_symbol(None)
+        .thumb_style(Style::default().fg(color))
+        .track_style(track_style);
+    let mut state = ScrollbarState::new(content.saturating_sub(1))
+        .position(position.min(content.saturating_sub(1)))
+        .viewport_content_length(viewport);
+    frame.render_stateful_widget(scrollbar, area, &mut state);
+}
+
 fn draw_history(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
     let active = app.active_pane == Pane::Commits;
     let border_color = if active { Color::Cyan } else { Color::DarkGray };
@@ -3454,6 +3488,20 @@ fn draw_history(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
         .with_selected(Some(app.selected));
     frame.render_stateful_widget(list, area, &mut state);
     app.history_offset = state.offset();
+    let inner = Rect {
+        x: area.x + 1,
+        y: area.y + 1,
+        width: area.width.saturating_sub(2),
+        height: area.height.saturating_sub(2),
+    };
+    render_pane_scrollbar(
+        frame,
+        inner,
+        app.history_offset,
+        app.entries.len(),
+        usize::from(inner.height),
+        active,
+    );
 }
 
 fn draw_code_pane(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect, original: bool) {
@@ -3629,6 +3677,24 @@ fn draw_code_pane(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect, origina
         },
     ));
     frame.render_widget(code, area);
+    let inner = Rect {
+        x: area.x + 1,
+        y: area.y + 1,
+        width: area.width.saturating_sub(2),
+        height: area.height.saturating_sub(2),
+    };
+    let total_lines = app
+        .code_layout
+        .as_ref()
+        .map_or(app.diff_rows.len(), |layout| layout.total_lines);
+    render_pane_scrollbar(
+        frame,
+        inner,
+        usize::from(app.diff_vertical),
+        total_lines,
+        app.code_viewport_height,
+        active,
+    );
 }
 
 fn draw_selector(frame: &mut ratatui::Frame<'_>, selector: &PullRequestSelector, area: Rect) {
@@ -3851,6 +3917,20 @@ fn draw_modal(frame: &mut ratatui::Frame<'_>, modal: &Modal, area: Rect) {
         .wrap(Wrap { trim: false })
         .scroll((modal.scroll, 0));
     frame.render_widget(message, message_area);
+    // Overflow indicator: a scrollbar when the wrapped message is
+    // taller than its area. `no_scroll` modals (review progress)
+    // never scroll, so they never show one.
+    if !modal.no_scroll {
+        let lines = wrapped_line_count(&modal_lines(modal), usize::from(message_area.width));
+        render_pane_scrollbar(
+            frame,
+            message_area,
+            usize::from(modal.scroll),
+            lines,
+            usize::from(message_area.height),
+            false,
+        );
+    }
     if let Some(footer) = footer_area {
         if !modal.buttons.is_empty() {
             let line = Line::from(
@@ -3922,6 +4002,38 @@ fn modal_lines(modal: &Modal) -> Vec<Line<'static>> {
     lines
 }
 
+/// Number of rendered lines of modal text at `width`: each source
+/// line wraps greedily on spaces (matching `Paragraph`'s
+/// `Wrap { trim: false }`); empty lines count as one line.
+fn wrapped_line_count(lines: &[Line<'static>], width: usize) -> usize {
+    if width == 0 {
+        return lines.len();
+    }
+    lines
+        .iter()
+        .map(|line| {
+            let text: String = line
+                .spans
+                .iter()
+                .flat_map(|span| span.content.chars())
+                .collect();
+            let mut count = 1;
+            let mut current = 0;
+            for word in text.split(' ') {
+                let word_width = unicode_width::UnicodeWidthStr::width(word);
+                let separator = usize::from(current > 0);
+                if current > 0 && current + separator + word_width > width {
+                    count += 1;
+                    current = word_width.min(width);
+                } else {
+                    current += separator + word_width;
+                }
+            }
+            count
+        })
+        .sum()
+}
+
 fn draw_file_list(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
     let active = app.active_pane == Pane::Files;
     let border_color = if active { Color::Cyan } else { Color::DarkGray };
@@ -3968,6 +4080,21 @@ fn draw_file_list(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
     }
     frame.render_stateful_widget(list, area, &mut state);
     app.files_offset = state.offset();
+    let inner = Rect {
+        x: area.x + 1,
+        y: area.y + 1,
+        width: area.width.saturating_sub(2),
+        height: area.height.saturating_sub(2),
+    };
+    let content = if app.files.is_empty() { 0 } else { app.files.len() };
+    render_pane_scrollbar(
+        frame,
+        inner,
+        app.files_offset,
+        content,
+        usize::from(inner.height),
+        active,
+    );
 }
 
 fn draw_patch(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
@@ -4019,6 +4146,20 @@ fn draw_patch(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
     }
     frame.render_stateful_widget(list, area, &mut state);
     app.patch_offset = state.offset();
+    let inner = Rect {
+        x: area.x + 1,
+        y: area.y + 1,
+        width: area.width.saturating_sub(2),
+        height: area.height.saturating_sub(2),
+    };
+    render_pane_scrollbar(
+        frame,
+        inner,
+        app.patch_offset,
+        app.patch_lines.len(),
+        usize::from(inner.height),
+        active,
+    );
 }
 
 struct TerminalSession;
