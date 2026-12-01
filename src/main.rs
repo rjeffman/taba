@@ -3681,15 +3681,6 @@ fn draw_code_pane(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect, origina
             })
             .collect()
     };
-    let code = Paragraph::new(lines).block(block).scroll((
-        app.diff_vertical,
-        if app.wrap_mode.breaks() {
-            0
-        } else {
-            app.diff_horizontal
-        },
-    ));
-    frame.render_widget(code, area);
     let inner = Rect {
         x: area.x + 1,
         y: area.y + 1,
@@ -3700,6 +3691,36 @@ fn draw_code_pane(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect, origina
         .code_layout
         .as_ref()
         .map_or(app.diff_rows.len(), |layout| layout.total_lines);
+    // The scrollbar owns the inner right column when the code
+    // overflows; the text renders one column narrower (inside the
+    // same border) so the bar never covers a character. The block
+    // stays on the full area so the border does not move.
+    let has_scrollbar = total_lines > app.code_viewport_height;
+    let scroll = (
+        app.diff_vertical,
+        if app.wrap_mode.breaks() {
+            0
+        } else {
+            app.diff_horizontal
+        },
+    );
+    if has_scrollbar {
+        let border = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(border_color));
+        frame.render_widget(border, area);
+        let code = Paragraph::new(lines).scroll(scroll);
+        frame.render_widget(
+            code,
+            Rect {
+                width: inner.width.saturating_sub(1),
+                ..inner
+            },
+        );
+    } else {
+        let code = Paragraph::new(lines).block(block).scroll(scroll);
+        frame.render_widget(code, area);
+    }
     render_pane_scrollbar(
         frame,
         inner,
@@ -3929,25 +3950,40 @@ fn draw_modal(
     } else {
         (inner, None)
     };
+    // The scrollbar owns the message area's last column when the
+    // content overflows; text wraps one column narrower so the bar
+    // never covers a character.
+    let overflows = !modal.no_scroll
+        && wrapped_line_count(&modal_lines(modal), usize::from(message_area.width))
+            > usize::from(message_area.height);
+    let text_width = if overflows {
+        usize::from(message_area.width.saturating_sub(1))
+    } else {
+        usize::from(message_area.width)
+    };
     // Clamp the scroll so the last content line stays visible:
     // scrolling past `content - viewport` would render a blank
     // window (keys only add to `scroll`, nothing bounds it).
     let content_lines = if modal.no_scroll {
         0
     } else {
-        wrapped_line_count(&modal_lines(modal), usize::from(message_area.width))
+        wrapped_line_count(&modal_lines(modal), text_width)
     };
     let max_scroll = content_lines.saturating_sub(usize::from(message_area.height));
     let scroll = (modal.scroll as usize).min(max_scroll) as u16;
+    let text_area = Rect {
+        width: text_width as u16,
+        ..message_area
+    };
     let message = Paragraph::new(modal_lines(modal))
         .style(Style::default().fg(Color::White).bg(MODAL_BACKGROUND))
         .wrap(Wrap { trim: false })
         .scroll((scroll, 0));
-    frame.render_widget(message, message_area);
+    frame.render_widget(message, text_area);
     // Overflow indicator: a scrollbar when the wrapped message is
     // taller than its area. `no_scroll` modals (review progress)
     // never scroll, so they never show one.
-    if content_lines > usize::from(message_area.height) {
+    if overflows {
         render_pane_scrollbar(
             frame,
             message_area,
@@ -4049,7 +4085,11 @@ fn wrapped_line_count(lines: &[Line<'static>], width: usize) -> usize {
         .sum()
 }
 
-/// [`wrapped_line_count`] for one plain text line.
+/// [`wrapped_line_count`] for one plain text line. Mirrors the
+/// `Paragraph` `Wrap { trim: false }` rules: a word that would reach
+/// the width (separator included) starts on a fresh line, a word
+/// longer than the width hard-fills whole lines and its remainder
+/// continues as an ordinary word, and an empty line counts as one.
 pub(crate) fn wrapped_line_count_str(text: &str, width: usize) -> usize {
     if width == 0 {
         return 1;
@@ -4058,12 +4098,27 @@ pub(crate) fn wrapped_line_count_str(text: &str, width: usize) -> usize {
     let mut current = 0;
     for word in text.split(' ') {
         let word_width = unicode_width::UnicodeWidthStr::width(word);
-        let separator = usize::from(current > 0);
-        if current > 0 && current + separator + word_width > width {
+        // A word that would reach the width flushes the line first
+        // (ratatui flushes on `line + separator + word >= width`).
+        if current > 0 && word_width < width && current + 1 + word_width >= width {
             count += 1;
-            current = word_width.min(width);
-        } else {
-            current += separator + word_width;
+            current = 0;
+        }
+        let mut remaining = word_width;
+        while remaining > 0 {
+            let separator = usize::from(current > 0);
+            if current + separator >= width {
+                count += 1;
+                current = 0;
+                continue;
+            }
+            let fits = (width - current - separator).min(remaining);
+            current += separator + fits;
+            remaining -= fits;
+            if remaining > 0 {
+                count += 1;
+                current = 0;
+            }
         }
     }
     count

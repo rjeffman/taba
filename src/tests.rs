@@ -1056,6 +1056,155 @@
     }
 
     #[test]
+    fn scrollbar_column_is_reserved_not_drawn_over_text() {
+        // Full-width modal lines: the scrollbar must sit beside the
+        // text, never replace its last character.
+        let temp = TempDirectory::new();
+        let repo = Repository::init(&temp.0).unwrap();
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
+        // Modal at 80 columns: message area x15..64 (50 wide); with
+        // the bar reserved, 49 text columns hold a 49-char line.
+        let message: String = (0..20)
+            .map(|n| format!("{:049}", n))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.modal = Some(super::Modal {
+            title: "T".to_owned(),
+            message,
+            scroll: 0,
+            close_button: true,
+            no_scroll: false,
+            labels: Vec::new(),
+            buttons: Vec::new(),
+            button_selection: 0,
+        });
+        let backend = ratatui::backend::TestBackend::new(80, MIN_TERMINAL_HEIGHT);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| super::draw(frame, &mut app))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        // All 49 digits of the first line are present, the thumb is
+        // the next cell, and the border after it.
+        let row: String = (15..67)
+            .map(|c| buffer.content[6 * 80 + c].symbol().to_owned())
+            .collect();
+        assert!(
+            row.starts_with(&"0".repeat(49)),
+            "first 49 columns must hold text: {row}"
+        );
+        assert!(row.contains('█'), "overflowing modal must show the thumb");
+
+        // Same guarantee for the code panes: long lines in no-break
+        // mode render to the column before the bar, border intact.
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
+        let mut rows = Vec::new();
+        for n in 0..60 {
+            let text = format!("{:060}", n);
+            rows.push(super::AlignedRow {
+                original_number: Some(n + 1),
+                original_text: text.clone(),
+                original_changed: false,
+                original_tokens: vec![super::CodeToken {
+                    text: text.clone(),
+                    color: Color::White,
+                }],
+                original_has_comment: false,
+                modified_number: Some(n + 1),
+                modified_text: text.clone(),
+                modified_changed: false,
+                modified_tokens: vec![super::CodeToken {
+                    text,
+                    color: Color::White,
+                }],
+                modified_has_comment: false,
+            });
+        }
+        app.diff_rows = rows;
+        app.code_layout = None;
+        app.wrap_mode = WrapMode::NoBreak;
+        let backend = ratatui::backend::TestBackend::new(80, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| super::draw(frame, &mut app))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        // Left code pane: inner x1..38; the bar owns x38, so x37
+        // still holds text and x39 the border.
+        let text_and_bar: String = (30..41)
+            .map(|c| buffer.content[16 * 80 + c].symbol().to_owned())
+            .collect();
+        assert!(
+            text_and_bar.chars().take(7).all(|c| c == '0'),
+            "text must render through the column before the bar: {text_and_bar}"
+        );
+        assert!(text_and_bar.contains('█'), "code pane must show the thumb");
+    }
+
+    #[test]
+    fn wrapped_line_count_matches_paragraph_wrapping() {
+        use super::wrapped_line_count_str as count;
+
+        // Ordinary words: flush when the next word would reach the
+        // width (separator included).
+        assert_eq!(count("aa bb cc dd ee ff gg", 10), 3);
+        assert_eq!(count("0123456789 xx", 10), 2);
+        assert_eq!(count("second line", 10), 2);
+        assert_eq!(count("", 10), 1);
+        assert_eq!(count("short", 10), 1);
+
+        // Words longer than the width hard-fill whole lines and their
+        // remainder continues as an ordinary word.
+        assert_eq!(count("abcdefghijabcdefghijabcdefghij", 10), 3);
+        assert_eq!(count("aa bbbbbbbbbbbbbb cc", 10), 3);
+        assert_eq!(count("abcdefghij".repeat(11).as_str(), 50), 3);
+
+        // Each case is cross-checked against a real Paragraph render
+        // at the same width, so the geometry never drifts from what
+        // the widget draws.
+        let render_lines = |text: &str, width: u16| {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 20)).unwrap();
+            terminal
+                .draw(|frame| {
+                    let paragraph = ratatui::widgets::Paragraph::new(text.to_owned())
+                        .wrap(ratatui::widgets::Wrap { trim: false });
+                    frame.render_widget(
+                        paragraph,
+                        ratatui::layout::Rect {
+                            x: 0,
+                            y: 0,
+                            width,
+                            height: 20,
+                        },
+                    );
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            (0..20usize)
+                .take_while(|&y| {
+                    (0..width as usize).any(|x| {
+                        buffer.content[y * 40 + x].symbol() != " "
+                    })
+                })
+                .count()
+        };
+        for (text, width) in [
+            ("aa bb cc dd ee ff gg", 10u16),
+            ("abcdefghijabcdefghijabcdefghij", 10),
+            ("aa bbbbbbbbbbbbbb cc", 10),
+            ("0123456789 xx", 10),
+            ("line with several ordinary words in it", 13),
+        ] {
+            assert_eq!(
+                count(text, width as usize),
+                render_lines(text, width),
+                "count mismatch for {text:?} at width {width}"
+            );
+        }
+    }
+
+    #[test]
     fn modal_shows_scrollbar_for_long_messages() {
         let temp = TempDirectory::new();
         let repo = Repository::init(&temp.0).unwrap();
