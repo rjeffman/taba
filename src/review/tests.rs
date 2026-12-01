@@ -696,18 +696,191 @@
         }
         assert_eq!(app.modal.as_ref().unwrap().scroll, 0);
 
-        // A short list never scrolls.
+        // A short list: the first entry fits without scrolling; the
+        // second entry's wrapped detail may extend past the window,
+        // in which case the list scrolls just enough to show the
+        // whole entry.
         app.review.findings.truncate(2);
         app.review.findings_selection = 0;
         app.open_findings_modal();
         terminal
             .draw(|frame| crate::draw(frame, &mut app))
             .unwrap();
+        assert_eq!(app.modal.as_ref().unwrap().scroll, 0);
         for _ in 0..4 {
             app.move_review_selection(1);
             assert!(marker_visible(&mut app, &mut terminal));
         }
-        assert_eq!(app.modal.as_ref().unwrap().scroll, 0);
+        assert!(marker_visible(&mut app, &mut terminal));
+    }
+
+    #[test]
+    fn findings_modal_selection_scrolls_with_verdict_badge_and_usage() {
+        // The verdict badge line and usage block shift every entry
+        // down; the geometry must count them (it used to measure the
+        // message without the badge, leaving the first out-of-view
+        // selection invisible until the next step).
+        let (_temp, repo) = test_repo();
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
+        let findings: Vec<Finding> = (0..30)
+            .map(|n| Finding {
+                title: format!("finding {n}"),
+                severity: reviewer::Severity::High,
+                confidence: reviewer::Confidence::High,
+                file: format!("src/file{n}.rs"),
+                line: n + 1,
+                category: reviewer::FindingCategory::CausedByPatch,
+                rationale: "r".to_owned(),
+                reproducer: None,
+                problem: "p".to_owned(),
+                impact: "i".to_owned(),
+                evidence: "e".to_owned(),
+                recommendation: Some("rec".to_owned()),
+                sources: vec!["correctness".to_owned()],
+                patch: None,
+            })
+            .collect();
+        app.review.status = ReviewStatus::Finished;
+        app.review.findings = findings;
+        app.review.summary = "summary text".to_owned();
+        app.review.verdict = Some(reviewer::ReviewVerdict::RequestChanges);
+        app.review.usage = vec![reviewer::ModelUsage {
+            model: "m".to_owned(),
+            rounds: 1,
+            prompt_tokens: 1,
+            completion_tokens: 1,
+            total_ms: 100,
+            tokens_per_second: None,
+            cost_usd: None,
+            agents: vec![],
+            attempts: 1,
+        }];
+        app.open_findings_modal();
+
+        let backend = ratatui::backend::TestBackend::new(80, crate::MIN_TERMINAL_HEIGHT);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| crate::draw(frame, &mut app))
+            .unwrap();
+
+        // Walk down through every entry and back up, driving the same
+        // key path the event loop uses.
+        let marker_visible = |app: &mut App,
+                              terminal: &mut ratatui::Terminal<
+            ratatui::backend::TestBackend,
+        >| {
+            terminal
+                .draw(|frame| crate::draw(frame, app))
+                .unwrap();
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol().to_owned())
+                .collect();
+            text.contains(&format!("> {}", app.review.findings_selection + 1))
+        };
+        for _ in 0..35 {
+            app.handle_key(crate::KeyCode::Down, &repo).unwrap();
+            assert!(
+                marker_visible(&mut app, &mut terminal),
+                "selection {} invisible walking down with badge",
+                app.review.findings_selection
+            );
+        }
+        for _ in 0..35 {
+            app.handle_key(crate::KeyCode::Up, &repo).unwrap();
+            assert!(
+                marker_visible(&mut app, &mut terminal),
+                "selection {} invisible walking up with badge",
+                app.review.findings_selection
+            );
+        }
+        // With the badge and usage block the first entry sits below
+        // the first screenful, so the walk ends with the first
+        // entry's marker pinned to the last visible row (scroll 7),
+        // not at the top.
+        assert!(marker_visible(&mut app, &mut terminal));
+        assert_eq!(app.modal.as_ref().unwrap().scroll, 7);
+    }
+
+    #[test]
+    fn findings_modal_shows_whole_multi_line_entries() {
+        // Entries whose title and detail lines wrap occupy several
+        // rows; walking the list must keep each entry's whole block
+        // visible, not just its marker line.
+        let (_temp, repo) = test_repo();
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
+        let findings: Vec<Finding> = (0..20)
+            .map(|n| Finding {
+                title: format!(
+                    "finding {n} with a fairly long title that also wraps around the pane width"
+                ),
+                severity: reviewer::Severity::High,
+                confidence: reviewer::Confidence::High,
+                file: format!(
+                    "some/deeply/nested/directory/structure/with/a/long/path/file{n}_with_long_name.rs"
+                ),
+                line: n + 1,
+                category: reviewer::FindingCategory::CausedByPatch,
+                rationale: "r".to_owned(),
+                reproducer: None,
+                problem: "p".to_owned(),
+                impact: "i".to_owned(),
+                evidence: "e".to_owned(),
+                recommendation: Some("rec".to_owned()),
+                sources: vec!["correctness".to_owned(), "security".to_owned()],
+                patch: None,
+            })
+            .collect();
+        app.review.status = ReviewStatus::Finished;
+        app.review.findings = findings;
+        app.review.summary = "summary".to_owned();
+        app.open_findings_modal();
+
+        let backend = ratatui::backend::TestBackend::new(80, crate::MIN_TERMINAL_HEIGHT);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| crate::draw(frame, &mut app))
+            .unwrap();
+
+        // The whole block: the marker line AND the entry's wrapped
+        // detail (the distinctive file-name tail) stay on screen.
+        let block_visible = |app: &mut App,
+                              terminal: &mut ratatui::Terminal<
+            ratatui::backend::TestBackend,
+        >| {
+            terminal
+                .draw(|frame| crate::draw(frame, app))
+                .unwrap();
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol().to_owned())
+                .collect();
+            let selection = app.review.findings_selection;
+            text.contains(&format!("> {}", selection + 1))
+                && text.contains(&format!("file{selection}_with_long_name.rs"))
+        };
+        for step in 0..19 {
+            app.handle_key(crate::KeyCode::Down, &repo).unwrap();
+            assert!(
+                block_visible(&mut app, &mut terminal),
+                "entry {} cut off walking down (step {step})",
+                app.review.findings_selection
+            );
+        }
+        for step in 0..19 {
+            app.handle_key(crate::KeyCode::Up, &repo).unwrap();
+            assert!(
+                block_visible(&mut app, &mut terminal),
+                "entry {} cut off walking up (step {step})",
+                app.review.findings_selection
+            );
+        }
     }
 
     #[test]

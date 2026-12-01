@@ -925,26 +925,51 @@ impl ReviewState {
         out
     }
 
-    /// Content line where the selected entry's `> N.` marker renders
-    /// at `width` columns, and the total wrapped height of the list —
-    /// the geometry `move_review_selection` needs to keep the
-    /// selection visible. Lines wrap exactly as `draw_modal` wraps
-    /// them, so the indices match what is on screen.
-    pub fn selection_geometry(&self, width: usize) -> (usize, usize) {
-        let lines: Vec<String> = self.modal_message().lines().map(str::to_owned).collect();
+    /// Geometry of the selected list entry: the content line where
+    /// its `> N.` marker renders, the wrapped height of the entry's
+    /// whole block (marker through its last line, so multi-line
+    /// entries stay fully visible), and the total wrapped height of
+    /// the content. Lines wrap exactly as `draw_modal` wraps them,
+    /// and the verdict badge line plus blank are counted exactly as
+    /// `modal_lines` prepends them.
+    pub fn selection_geometry(&self, width: usize) -> SelectionGeometry {
+        let mut lines: Vec<String> = Vec::new();
+        if self.verdict.is_some() {
+            lines.push("Result:".to_owned());
+            lines.push(String::new());
+        }
+        lines.extend(self.modal_message().lines().map(str::to_owned));
         let marker = format!("> {}. ", self.findings_selection + 1);
-        let mut marker_line = 0;
-        let mut before_marker = true;
+        // The next entry's line is unselected, so it carries the
+        // plain two-space prefix, not the `>` marker.
+        let next_marker = format!("  {}. ", self.findings_selection + 2);
+        // The last entry's block ends at the trailing saved-report
+        // and hint lines, which belong to the modal footer, not the
+        // entry.
+        let mut marker_line = None;
+        let mut block_end = None;
         let mut total = 0;
         for line in &lines {
             let height = crate::wrapped_line_count_str(line, width);
-            if before_marker && line.starts_with(&marker) {
-                marker_line = total;
-                before_marker = false;
+            if marker_line.is_none() && line.starts_with(&marker) {
+                marker_line = Some(total);
+            } else if marker_line.is_some()
+                && block_end.is_none()
+                && (line.starts_with(&next_marker)
+                    || line.starts_with("Report saved to: ")
+                    || line.starts_with("↑/↓ select · "))
+            {
+                block_end = Some(total);
             }
             total += height;
         }
-        (marker_line, total)
+        let block_end = block_end.unwrap_or(total);
+        let marker_line = marker_line.unwrap_or(0);
+        SelectionGeometry {
+            marker_line,
+            block_height: block_end.saturating_sub(marker_line),
+            total,
+        }
     }
 
     /// Colored verdict badge for the findings modal: green = approve
@@ -1068,6 +1093,18 @@ impl ReviewState {
 pub enum Entry<'a> {
     Finding(&'a Finding),
     Question(&'a Question),
+}
+
+/// Wrapped-line geometry of the selected findings-modal entry.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SelectionGeometry {
+    /// Content line of the entry's `> N.` marker.
+    pub(crate) marker_line: usize,
+    /// Wrapped height of the entry's whole block (marker through its
+    /// last line).
+    pub(crate) block_height: usize,
+    /// Total wrapped height of the modal content.
+    pub(crate) total: usize,
 }
 
 pub fn severity_color(severity: Severity) -> Color {
@@ -2014,22 +2051,26 @@ impl App {
             modal.message = self.review.modal_message();
             let (width, height) = self.modal_viewport;
             if width > 0 && height > 0 {
-                let (marker_line, total) = self.review.selection_geometry(width);
-                // One line of context above the marker; the marker
-                // line itself must land inside the window. The scroll
-                // is also capped by the content height so the top of
-                // the list (summary, usage) stays reachable at the
-                // first entries and the last line stays on screen.
-                let desired_top = if marker_line + 1 <= height {
-                    // The marker is inside the first screenful: show
-                    // the list from the top (summary included).
+                let geometry = self.review.selection_geometry(width);
+                let marker_line = geometry.marker_line;
+                let block_height = geometry.block_height.max(1);
+                let total = geometry.total;
+                // The whole entry block must be visible: one line of
+                // context above the marker, the block's last line
+                // inside the window. Blocks taller than the window
+                // clamp to show the block from its start.
+                let desired_top = if marker_line + block_height <= height {
+                    // The block fits in the first screenful: show the
+                    // list from the top (summary included).
                     0
                 } else {
                     marker_line
                         .saturating_sub(1)
                         .min(total.saturating_sub(height))
                 };
-                let max_scroll = marker_line.saturating_add(1).saturating_sub(height);
+                let max_scroll = marker_line
+                    .saturating_add(block_height)
+                    .saturating_sub(height);
                 let current = modal.scroll as usize;
                 modal.scroll = if current > desired_top {
                     // The selection moved up (or the scroll overshot):
@@ -2037,7 +2078,7 @@ impl App {
                     desired_top as u16
                 } else if current < max_scroll {
                     // The selection moved below the window: advance
-                    // so the marker is the last visible line.
+                    // so the block's last line is the last visible.
                     max_scroll as u16
                 } else {
                     modal.scroll

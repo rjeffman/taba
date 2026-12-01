@@ -4031,10 +4031,7 @@ fn draw_modal(
             frame.render_widget(close, footer);
         }
     }
-    (
-        usize::from(message_area.width),
-        usize::from(message_area.height),
-    )
+    (text_width, usize::from(message_area.height))
 }
 
 /// Modal background: light blue with bright white, non-bold text.
