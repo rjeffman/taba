@@ -1114,6 +1114,40 @@
             .map(|cell| cell.symbol().to_owned())
             .collect();
         assert!(!text.contains('█'), "short modal must not show a thumb");
+
+        // Scrolling far past the end clamps so the last line stays
+        // visible instead of a blank window.
+        let modal = super::Modal {
+            title: "Long".to_owned(),
+            message: (0..60)
+                .map(|n| format!("line {n} of a long message"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            scroll: u16::MAX,
+            close_button: true,
+            no_scroll: false,
+            labels: Vec::new(),
+            buttons: Vec::new(),
+            button_selection: 0,
+        };
+        app.modal = Some(modal);
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let text: String = buffer
+            .content
+            .iter()
+            .map(|cell| cell.symbol().to_owned())
+            .collect();
+        assert!(
+            text.contains("line 59 of a long message"),
+            "scrolled-to-end modal must still show the last line"
+        );
+
+        // Drawing repeatedly keeps the modal intact; the displayed
+        // scroll never exceeds content - viewport, so no blank rows.
+        let before = app.modal.as_ref().unwrap().scroll;
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+        assert_eq!(app.modal.as_ref().unwrap().scroll, before);
     }
 
     #[test]

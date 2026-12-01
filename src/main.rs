@@ -3912,21 +3912,30 @@ fn draw_modal(frame: &mut ratatui::Frame<'_>, modal: &Modal, area: Rect) {
     } else {
         (inner, None)
     };
+    // Clamp the scroll so the last content line stays visible:
+    // scrolling past `content - viewport` would render a blank
+    // window (keys only add to `scroll`, nothing bounds it).
+    let content_lines = if modal.no_scroll {
+        0
+    } else {
+        wrapped_line_count(&modal_lines(modal), usize::from(message_area.width))
+    };
+    let max_scroll = content_lines.saturating_sub(usize::from(message_area.height));
+    let scroll = (modal.scroll as usize).min(max_scroll) as u16;
     let message = Paragraph::new(modal_lines(modal))
         .style(Style::default().fg(Color::White).bg(MODAL_BACKGROUND))
         .wrap(Wrap { trim: false })
-        .scroll((modal.scroll, 0));
+        .scroll((scroll, 0));
     frame.render_widget(message, message_area);
     // Overflow indicator: a scrollbar when the wrapped message is
     // taller than its area. `no_scroll` modals (review progress)
     // never scroll, so they never show one.
-    if !modal.no_scroll {
-        let lines = wrapped_line_count(&modal_lines(modal), usize::from(message_area.width));
+    if content_lines > usize::from(message_area.height) {
         render_pane_scrollbar(
             frame,
             message_area,
-            usize::from(modal.scroll),
-            lines,
+            usize::from(scroll),
+            content_lines,
             usize::from(message_area.height),
             false,
         );
