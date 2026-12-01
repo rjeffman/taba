@@ -1204,6 +1204,92 @@
         }
     }
 
+
+    #[test]
+    fn modal_help_line_stays_pinned_above_the_footer() {
+        // The findings modal's key hint is part of the message text;
+        // it must stay visible at every scroll position, pinned just
+        // above the [Close] row, instead of scrolling away.
+        let temp = TempDirectory::new();
+        let repo = Repository::init(&temp.0).unwrap();
+        let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
+        let findings: Vec<reviewer::Finding> = (0..30)
+            .map(|n| reviewer::Finding {
+                title: format!("finding {n}"),
+                severity: reviewer::Severity::High,
+                confidence: reviewer::Confidence::High,
+                file: format!("src/file{n}.rs"),
+                line: n + 1,
+                category: reviewer::FindingCategory::CausedByPatch,
+                rationale: "r".to_owned(),
+                reproducer: None,
+                problem: "p".to_owned(),
+                impact: "i".to_owned(),
+                evidence: "e".to_owned(),
+                recommendation: Some("rec".to_owned()),
+                sources: vec!["correctness".to_owned()],
+                patch: None,
+            })
+            .collect();
+        app.review.status = crate::review::ReviewStatus::Finished;
+        app.review.findings = findings;
+        app.review.summary = "summary".to_owned();
+        app.open_findings_modal();
+
+        let backend = ratatui::backend::TestBackend::new(80, MIN_TERMINAL_HEIGHT);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let hint_visible = |app: &mut App,
+                            terminal: &mut ratatui::Terminal<
+            ratatui::backend::TestBackend,
+        >| {
+            terminal
+                .draw(|frame| super::draw(frame, app))
+                .unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            let text: String = buffer
+                .content
+                .iter()
+                .map(|cell| cell.symbol().to_owned())
+                .collect();
+            text.contains("↑/↓ select")
+        };
+
+        // At the top, mid-scroll, and clamped past the end.
+        assert!(hint_visible(&mut app, &mut terminal));
+        app.modal.as_mut().unwrap().scroll = 20;
+        assert!(hint_visible(&mut app, &mut terminal));
+        app.modal.as_mut().unwrap().scroll = u16::MAX;
+        assert!(hint_visible(&mut app, &mut terminal));
+
+        // The hint row sits directly above the [Close] footer row:
+        // the message area is one row shorter than before, and the
+        // selection follow-scroll still keeps whole entries visible.
+        app.modal.as_mut().unwrap().scroll = 0;
+        terminal
+            .draw(|frame| super::draw(frame, &mut app))
+            .unwrap();
+        for step in 0..29 {
+            app.handle_key(KeyCode::Down, &repo).unwrap();
+            assert!(
+                hint_visible(&mut app, &mut terminal),
+                "hint disappeared at step {step}"
+            );
+            let text = {
+                let buffer = terminal.backend().buffer();
+                buffer
+                    .content
+                    .iter()
+                    .map(|cell| cell.symbol().to_owned())
+                    .collect::<String>()
+            };
+            let selection = app.review.findings_selection;
+            assert!(
+                text.contains(&format!("> {}", selection + 1))
+                    && text.contains(&format!("file{selection}.rs")),
+                "entry {selection} cut off at step {step}"
+            );
+        }
+    }
     #[test]
     fn modal_shows_scrollbar_for_long_messages() {
         let temp = TempDirectory::new();

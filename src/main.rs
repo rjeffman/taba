@@ -3940,21 +3940,36 @@ fn draw_modal(
         .title(format!(" {} ", modal.title));
     frame.render_widget(block.clone(), popup);
     let inner = block.inner(popup);
+    let (body_lines, help_line) = modal_lines_split(modal);
+    // Vertical layout: the scrollable message body, then the close
+    // and buttons footer, then the pinned help line at the very
+    // bottom (when the message carries one).
     let has_footer = modal.close_button || !modal.buttons.is_empty();
-    let (message_area, footer_area) = if has_footer {
-        let rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Min(1), Constraint::Length(1)])
-            .split(inner);
-        (rows[0], Some(rows[1]))
-    } else {
-        (inner, None)
-    };
+    let mut constraints = Vec::new();
+    constraints.push(Constraint::Min(1));
+    if has_footer {
+        constraints.push(Constraint::Length(1));
+    }
+    if help_line.is_some() {
+        constraints.push(Constraint::Length(1));
+    }
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
+        .split(inner);
+    let message_area = rows[0];
+    let mut region = 1;
+    let footer_area = has_footer.then(|| {
+        let area = rows[region];
+        region += 1;
+        area
+    });
+    let help_area = help_line.is_some().then(|| rows[region]);
     // The scrollbar owns the message area's last column when the
     // content overflows; text wraps one column narrower so the bar
     // never covers a character.
     let overflows = !modal.no_scroll
-        && wrapped_line_count(&modal_lines(modal), usize::from(message_area.width))
+        && wrapped_line_count(&body_lines, usize::from(message_area.width))
             > usize::from(message_area.height);
     let text_width = if overflows {
         usize::from(message_area.width.saturating_sub(1))
@@ -3967,7 +3982,7 @@ fn draw_modal(
     let content_lines = if modal.no_scroll {
         0
     } else {
-        wrapped_line_count(&modal_lines(modal), text_width)
+        wrapped_line_count(&body_lines, text_width)
     };
     let max_scroll = content_lines.saturating_sub(usize::from(message_area.height));
     let scroll = (modal.scroll as usize).min(max_scroll) as u16;
@@ -3975,11 +3990,16 @@ fn draw_modal(
         width: text_width as u16,
         ..message_area
     };
-    let message = Paragraph::new(modal_lines(modal))
+    let message = Paragraph::new(body_lines)
         .style(Style::default().fg(Color::White).bg(MODAL_BACKGROUND))
         .wrap(Wrap { trim: false })
         .scroll((scroll, 0));
     frame.render_widget(message, text_area);
+    if let (Some(help), Some(help_area)) = (&help_line, help_area) {
+        let hint = Paragraph::new(help.as_str())
+            .style(Style::default().fg(Color::White).bg(Color::DarkGray));
+        frame.render_widget(hint, help_area);
+    }
     // Overflow indicator: a scrollbar when the wrapped message is
     // taller than its area. `no_scroll` modals (review progress)
     // never scroll, so they never show one.
@@ -4037,7 +4057,8 @@ fn draw_modal(
 /// Modal background: light blue with bright white, non-bold text.
 const MODAL_BACKGROUND: Color = Color::LightBlue;
 
-fn modal_lines(modal: &Modal) -> Vec<Line<'static>> {
+/// The modal's body lines with the labels badge prepended.
+fn modal_body_lines(modal: &Modal, body: &str) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     if !modal.labels.is_empty() {
         let mut badges: Vec<Span<'static>> = vec![Span::raw("Result: ")];
@@ -4056,13 +4077,33 @@ fn modal_lines(modal: &Modal) -> Vec<Line<'static>> {
         lines.push(Line::from(badges));
         lines.push(Line::from(""));
     }
-    lines.extend(
-        modal
-            .message
-            .lines()
-            .map(|line| Line::from(line.to_owned())),
-    );
+    lines.extend(body.lines().map(|line| Line::from(line.to_owned())));
     lines
+}
+
+/// The modal's message split into `(body, help)`: modals whose
+/// message ends with a key-hint line (the findings list, failure
+/// diagnostics) pin that line above the modal's own footer instead
+/// of letting it scroll away with the text. The blank separator
+/// before the hint is dropped too.
+fn modal_lines_split(modal: &Modal) -> (Vec<Line<'static>>, Option<String>) {
+    let is_help_line =
+        |line: &str| line.starts_with("↑/↓ select") || line.starts_with("Esc close");
+    let mut message_lines: Vec<&str> = modal.message.lines().collect();
+    let mut help = None;
+    if let Some(&last) = message_lines.last()
+        && is_help_line(last)
+    {
+        help = Some(last.to_owned());
+        message_lines.pop();
+        if message_lines.last().is_some_and(|line| line.is_empty()) {
+            message_lines.pop();
+        }
+    }
+    (
+        modal_body_lines(modal, &message_lines.join("\n")),
+        help,
+    )
 }
 
 /// Number of rendered lines of modal text at `width`: each source

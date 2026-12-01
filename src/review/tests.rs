@@ -515,7 +515,8 @@
         assert!(text.contains("Request Changes"));
         assert!(text.contains("[high] Tracked rewrite"));
 
-        // Modal frames: light blue background, bright white non-bold text.
+        // Modal frames: light blue background, bright white non-bold
+        // text. The pinned key-hint row is white on dark gray.
         let modal_cells: Vec<&ratatui::buffer::Cell> = terminal
             .backend()
             .buffer()
@@ -530,6 +531,15 @@
                 .all(|cell| cell.fg == ratatui::style::Color::White
                     && !cell.modifier.contains(ratatui::style::Modifier::BOLD))
         );
+        let hint_cell = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .find(|cell| cell.bg == ratatui::style::Color::DarkGray)
+            .expect("pinned hint row uses a dark gray background");
+        assert_eq!(hint_cell.fg, ratatui::style::Color::White);
+        assert!(!hint_cell.modifier.contains(ratatui::style::Modifier::BOLD));
         let title_cell = terminal
             .backend()
             .buffer()
