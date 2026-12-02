@@ -220,10 +220,10 @@ fn new_file_entry() -> FileDiff {
 /// Close the current file when it already has hunks: in a bare
 /// (non-git) unified diff, the next `---` header starts a new file.
 fn close_completed_file(current: &mut Option<FileDiff>, files: &mut Vec<FileDiff>) {
-    if current.as_ref().is_some_and(|f| !f.hunks.is_empty()) {
-        if let Some(file) = current.take() {
-            files.push(file);
-        }
+    if current.as_ref().is_some_and(|f| !f.hunks.is_empty())
+        && let Some(file) = current.take()
+    {
+        files.push(file);
     }
 }
 
@@ -238,59 +238,56 @@ pub fn parse_unified_diff(input: &str) -> Result<Vec<FileDiff>, DiffError> {
 
         // 1. An open, unsatisfied hunk consumes every line as body content,
         //    so header-looking text inside a hunk body is never misparsed.
-        if let Some((counts, lines, old_seen, new_seen)) = hunk.as_mut() {
-            if *old_seen < counts.old_count || *new_seen < counts.new_count {
-                if raw.as_bytes().first() == Some(&b'\\') {
-                    continue; // "\ No newline at end of file"
-                }
-                let kind = match raw.as_bytes().first() {
-                    Some(b'+') => DiffLineKind::Added,
-                    Some(b'-') => DiffLineKind::Removed,
-                    _ => DiffLineKind::Context,
-                };
-                let text = match kind {
-                    DiffLineKind::Context => raw.strip_prefix(' ').unwrap_or(raw).to_owned(),
-                    _ => raw[1..].to_owned(),
-                };
-                let (old_no, new_no) = match kind {
-                    DiffLineKind::Context => (
-                        Some(*old_seen + counts.old_start),
-                        Some(*new_seen + counts.new_start),
-                    ),
-                    DiffLineKind::Removed => (Some(*old_seen + counts.old_start), None),
-                    DiffLineKind::Added => (None, Some(*new_seen + counts.new_start)),
-                };
-                match kind {
-                    DiffLineKind::Context => {
-                        *old_seen += 1;
-                        *new_seen += 1;
-                    }
-                    DiffLineKind::Removed => *old_seen += 1,
-                    DiffLineKind::Added => *new_seen += 1,
-                }
-                if *old_seen > counts.old_count || *new_seen > counts.new_count {
-                    return Err(DiffError {
-                        line_no,
-                        message: "hunk body longer than declared range".to_owned(),
-                    });
-                }
-                lines.push(DiffLine::new(kind, old_no, new_no, text));
-                continue;
+        if let Some((counts, lines, old_seen, new_seen)) = hunk.as_mut()
+            && (*old_seen < counts.old_count || *new_seen < counts.new_count)
+        {
+            if raw.as_bytes().first() == Some(&b'\\') {
+                continue; // "\ No newline at end of file"
             }
+            let kind = match raw.as_bytes().first() {
+                Some(b'+') => DiffLineKind::Added,
+                Some(b'-') => DiffLineKind::Removed,
+                _ => DiffLineKind::Context,
+            };
+            let text = match kind {
+                DiffLineKind::Context => raw.strip_prefix(' ').unwrap_or(raw).to_owned(),
+                _ => raw[1..].to_owned(),
+            };
+            let (old_no, new_no) = match kind {
+                DiffLineKind::Context => (
+                    Some(*old_seen + counts.old_start),
+                    Some(*new_seen + counts.new_start),
+                ),
+                DiffLineKind::Removed => (Some(*old_seen + counts.old_start), None),
+                DiffLineKind::Added => (None, Some(*new_seen + counts.new_start)),
+            };
+            match kind {
+                DiffLineKind::Context => {
+                    *old_seen += 1;
+                    *new_seen += 1;
+                }
+                DiffLineKind::Removed => *old_seen += 1,
+                DiffLineKind::Added => *new_seen += 1,
+            }
+            if *old_seen > counts.old_count || *new_seen > counts.new_count {
+                return Err(DiffError {
+                    line_no,
+                    message: "hunk body longer than declared range".to_owned(),
+                });
+            }
+            lines.push(DiffLine::new(kind, old_no, new_no, text));
+            continue;
         }
 
         // 2. The hunk is satisfied (or none is open): close it.
         flush_hunk(&mut hunk, &mut current, line_no)?;
 
         // 3. Header processing.
-        if raw.starts_with("diff --git ") {
+        if let Some(b_path) = raw.strip_prefix("diff --git ") {
             if let Some(file) = current.take() {
                 files.push(file);
             }
-            let b_path = raw["diff --git ".len()..]
-                .split_whitespace()
-                .nth(1)
-                .unwrap_or("");
+            let b_path = b_path.split_whitespace().nth(1).unwrap_or("");
             current = Some(FileDiff {
                 path: git_path(b_path).to_owned(),
                 old_path: None,
@@ -301,13 +298,13 @@ pub fn parse_unified_diff(input: &str) -> Result<Vec<FileDiff>, DiffError> {
             });
             continue;
         }
-        if raw.starts_with("--- ") {
+        if let Some(rest) = raw.strip_prefix("--- ") {
             close_completed_file(&mut current, &mut files);
             if current.is_none() {
                 current = Some(new_file_entry());
             }
             if let Some(file) = current.as_mut() {
-                let old = git_path(&raw["--- ".len()..]);
+                let old = git_path(rest);
                 if old == "/dev/null" {
                     file.is_new = true;
                 } else if file.old_path.is_none() {
@@ -316,12 +313,12 @@ pub fn parse_unified_diff(input: &str) -> Result<Vec<FileDiff>, DiffError> {
             }
             continue;
         }
-        if raw.starts_with("+++ ") {
+        if let Some(rest) = raw.strip_prefix("+++ ") {
             if current.is_none() {
                 current = Some(new_file_entry());
             }
             if let Some(file) = current.as_mut() {
-                let new = git_path(&raw["+++ ".len()..]);
+                let new = git_path(rest);
                 if new == "/dev/null" {
                     file.is_deleted = true;
                 } else {

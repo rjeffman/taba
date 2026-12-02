@@ -76,7 +76,6 @@ pub fn registry() -> Vec<AgentDefinition> {
     ]
 }
 
-
 /// Counting semaphore over Mutex+Condvar (mpsc Receiver is !Sync, so a
 /// channel-based permit pool cannot be shared across worker threads).
 pub(crate) struct Semaphore {
@@ -271,19 +270,34 @@ fn preflight_context(blocks: &[String]) -> String {
     text
 }
 
+/// Per-run shared inputs for [`run_specialist`]: the diff under review,
+/// the parsed files, repository context, skill-script environment, the
+/// user's extra review prompt, and the optional event channel.
+pub(crate) struct SpecialistRun<'a> {
+    pub diff_text: &'a str,
+    pub files: &'a [FileDiff],
+    pub context: &'a RepoContext,
+    pub script_env: &'a BTreeMap<String, String>,
+    pub extra_prompt: &'a str,
+    pub events: Option<&'a Sender<ReviewEvent>>,
+}
+
 /// Run one specialist: LLM call, JSON extraction, schema validation with
 /// a single repair round-trip, then evidence and line checks. Skill
 /// scripts run with the repository (`context.repository`) as cwd.
 pub(crate) fn run_specialist(
     def: &AgentDefinition,
     client: &LlmClient,
-    diff_text: &str,
-    files: &[FileDiff],
-    context: &RepoContext,
-    script_env: &BTreeMap<String, String>,
-    extra_prompt: &str,
-    events: Option<&Sender<ReviewEvent>>,
+    run: &SpecialistRun<'_>,
 ) -> anyhow::Result<AgentRunOutcome> {
+    let SpecialistRun {
+        diff_text,
+        files,
+        context,
+        script_env,
+        extra_prompt,
+        events,
+    } = *run;
     let repository = context.repository.as_path();
     if let Some(tx) = events {
         tx.send(ReviewEvent::AgentStarted {
@@ -437,7 +451,9 @@ pub(crate) fn run_specialist(
                         });
                     }
                 } else {
-                    output.questions.push(demote(raw, confidence, &evidence_ok, &in_diff));
+                    output
+                        .questions
+                        .push(demote(raw, confidence, &evidence_ok, &in_diff));
                 }
             }
             Validated::Question { confidence, .. } => {
@@ -542,9 +558,9 @@ fn attempt_round(
     let progress_hook = |progress: &crate::llm::StreamProgress| {
         let Some(tx) = events else { return };
         let now = std::time::Instant::now();
-        let due = last_emit.get().map_or(true, |last| {
-            now.duration_since(last) >= std::time::Duration::from_millis(100)
-        });
+        let due = last_emit
+            .get()
+            .is_none_or(|last| now.duration_since(last) >= std::time::Duration::from_millis(100));
         if !due {
             return;
         }
@@ -563,7 +579,13 @@ fn attempt_round(
             ChatMessage::system(&def.system_prompt),
             ChatMessage::user(user_message),
         ];
-        let reply = client.complete(&messages, Some(&retry_hook), Some(&progress_hook))?;
+        let reply = client.complete(
+            &messages,
+            &crate::llm::LlmHooks {
+                retry: Some(&retry_hook),
+                progress: Some(&progress_hook),
+            },
+        )?;
         return Ok((validate::parse_reply(&reply.content), reply, 0));
     }
 
@@ -578,13 +600,21 @@ fn attempt_round(
     ];
     let mut executed = 0u32;
     let reply = loop {
-        let output = tooled.complete(&messages, Some(&retry_hook), None)?;
+        let output = tooled.complete(
+            &messages,
+            &crate::llm::LlmHooks {
+                retry: Some(&retry_hook),
+                progress: None,
+            },
+        )?;
         if output.tool_calls.is_empty() {
             // Plain content reply: the final answer (also the path a
             // provider without tool support takes).
             break output;
         }
-        executed = executed.checked_add(output.tool_calls.len() as u32).expect("tool call count");
+        executed = executed
+            .checked_add(output.tool_calls.len() as u32)
+            .expect("tool call count");
         if executed > MAX_TOOL_ROUNDS {
             anyhow::bail!(
                 "agent {} exceeded tool round limit ({MAX_TOOL_ROUNDS})",

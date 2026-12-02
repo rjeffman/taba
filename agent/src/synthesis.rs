@@ -276,7 +276,7 @@ fn finalize_synthesis(
             });
         }
     }
-    finalized.sort_by(|a, b| a.severity.cmp(&b.severity));
+    finalized.sort_by_key(|a| a.severity);
     Ok(finalized)
 }
 
@@ -332,7 +332,7 @@ pub fn run_synthesis(
             let progress_hook = |progress: &crate::llm::StreamProgress| {
                 let Some(tx) = events else { return };
                 let now = std::time::Instant::now();
-                let due = last_emit.get().map_or(true, |last| {
+                let due = last_emit.get().is_none_or(|last| {
                     now.duration_since(last) >= std::time::Duration::from_millis(100)
                 });
                 if !due {
@@ -345,7 +345,13 @@ pub fn run_synthesis(
                     reasoning_chars: progress.reasoning_chars,
                 });
             };
-            let reply = client.complete(&messages, Some(&retry_hook), Some(&progress_hook))?;
+            let reply = client.complete(
+                &messages,
+                &crate::llm::LlmHooks {
+                    retry: Some(&retry_hook),
+                    progress: Some(&progress_hook),
+                },
+            )?;
             Ok((parse_synthesis(&reply.content), reply))
         };
 

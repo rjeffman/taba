@@ -24,8 +24,8 @@ pub use diff::{FileDiff, Hunk, parse_unified_diff};
 pub use llm::{LlmClient, LlmConfig, LlmError, LlmOutput};
 pub use manifest::{Manifest, ProviderSummary};
 pub use report::{
-    Confidence, Finding, FindingCategory, ModelUsage, Question, Report, ReviewMetadata,
-    ReviewVerdict, Severity, MACHINE_REPORT_MARKER, assemble_shareable, extract_report,
+    Confidence, Finding, FindingCategory, MACHINE_REPORT_MARKER, ModelUsage, Question, Report,
+    ReviewMetadata, ReviewVerdict, Severity, assemble_shareable, extract_report,
 };
 pub use synthesis::{SynthesisOutcome, pre_merge, run_synthesis};
 
@@ -108,10 +108,7 @@ impl ReviewMode {
     /// base is `HEAD` and there is no head ref.
     fn script_env(&self, diff_file: &std::path::Path) -> BTreeMap<String, String> {
         let mut env = BTreeMap::new();
-        env.insert(
-            "TABA_DIFF_FILE".to_owned(),
-            diff_file.display().to_string(),
-        );
+        env.insert("TABA_DIFF_FILE".to_owned(), diff_file.display().to_string());
         match self {
             ReviewMode::Local => {
                 env.insert("TABA_REVIEW_MODE".to_owned(), "local".to_owned());
@@ -174,10 +171,7 @@ pub enum ReviewEvent {
     },
     /// A preflight script (`[agents.<id>] preflight`) started running
     /// before the agent's first LLM round.
-    PreflightStarted {
-        agent: String,
-        script: String,
-    },
+    PreflightStarted { agent: String, script: String },
     /// A preflight script finished; `ok` is true when it exited zero
     /// within its time budget, and `result` is the one-line
     /// distillation of its output. The full output is injected into
@@ -384,13 +378,12 @@ fn run_review_default(
             request
                 .agents
                 .as_ref()
-                .map_or(true, |selected| selected.iter().any(|id| id == def.id))
+                .is_none_or(|selected| selected.iter().any(|id| id == def.id))
         })
         .collect::<Vec<_>>();
     if selection.is_empty() {
         anyhow::bail!("no agents selected for this review");
     }
-
 
     let mut clients: BTreeMap<String, LlmClient> = BTreeMap::new();
     for def in &selection {
@@ -559,12 +552,14 @@ fn run_review_with_clients_inner(
                 let outcome = agents::run_specialist(
                     def,
                     client,
-                    &request.diff_text,
-                    &files,
-                    &context,
-                    &script_env,
-                    &request.extra_prompt,
-                    events,
+                    &agents::SpecialistRun {
+                        diff_text: &request.diff_text,
+                        files: &files,
+                        context: &context,
+                        script_env: &script_env,
+                        extra_prompt: &request.extra_prompt,
+                        events,
+                    },
                 );
                 semaphore.release();
                 let _ = result_tx.send((def.id.to_owned(), outcome));

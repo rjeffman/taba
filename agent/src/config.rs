@@ -95,10 +95,14 @@ impl ProviderConfig {
         Self {
             base_url: self.base_url.or_else(|| base.base_url.clone()),
             default_model: self.default_model.or_else(|| base.default_model.clone()),
-            reasoning_effort: self.reasoning_effort.or_else(|| base.reasoning_effort.clone()),
+            reasoning_effort: self
+                .reasoning_effort
+                .or_else(|| base.reasoning_effort.clone()),
             json_mode: self.json_mode.or(base.json_mode),
             api_key_env: self.api_key_env.or_else(|| base.api_key_env.clone()),
-            api_key_keyring: self.api_key_keyring.or_else(|| base.api_key_keyring.clone()),
+            api_key_keyring: self
+                .api_key_keyring
+                .or_else(|| base.api_key_keyring.clone()),
             api_key_keyring_account: self
                 .api_key_keyring_account
                 .or_else(|| base.api_key_keyring_account.clone()),
@@ -199,9 +203,13 @@ impl RawLimitsConfig {
             retry_base_delay_ms: self.retry_base_delay_ms.or(base.retry_base_delay_ms),
             max_diff_tokens: self.max_diff_tokens.or(base.max_diff_tokens),
             max_output_tokens: self.max_output_tokens.or(base.max_output_tokens),
-            context_expansion_lines: self.context_expansion_lines.or(base.context_expansion_lines),
+            context_expansion_lines: self
+                .context_expansion_lines
+                .or(base.context_expansion_lines),
             preflight_timeout_secs: self.preflight_timeout_secs.or(base.preflight_timeout_secs),
-            min_question_confidence: self.min_question_confidence.or(base.min_question_confidence),
+            min_question_confidence: self
+                .min_question_confidence
+                .or(base.min_question_confidence),
         }
     }
 
@@ -218,8 +226,12 @@ impl RawLimitsConfig {
             context_expansion_lines: self
                 .context_expansion_lines
                 .unwrap_or(d.context_expansion_lines),
-            preflight_timeout_secs: self.preflight_timeout_secs.unwrap_or(d.preflight_timeout_secs),
-            min_question_confidence: self.min_question_confidence.unwrap_or(d.min_question_confidence),
+            preflight_timeout_secs: self
+                .preflight_timeout_secs
+                .unwrap_or(d.preflight_timeout_secs),
+            min_question_confidence: self
+                .min_question_confidence
+                .unwrap_or(d.min_question_confidence),
         }
     }
 }
@@ -330,7 +342,6 @@ pub struct AgentConfig {
 pub struct SkillsConfig {
     pub directories: Vec<PathBuf>,
 }
-
 
 /// A named provider/roles profile selected with `--profile NAME`.
 /// Profile fields merge over their base counterparts (set fields win,
@@ -573,7 +584,6 @@ impl Config {
         Ok(config)
     }
 
-
     fn from_file(file: ConfigFile) -> Self {
         let provider = file.provider.unwrap_or_default();
         let roles = file.roles.unwrap_or_default();
@@ -615,17 +625,17 @@ impl Config {
                 &mut self.api_key_keyring_account,
             ),
         ] {
-            if let Ok(v) = std::env::var(var) {
-                if !v.is_empty() {
-                    *target = Some(v);
-                }
+            if let Ok(v) = std::env::var(var)
+                && !v.is_empty()
+            {
+                *target = Some(v);
             }
         }
-        if let Ok(v) = std::env::var("REVIEWER_MODEL") {
-            if !v.is_empty() {
-                self.specialist_model = Some(v.clone());
-                self.synthesizer_model = Some(v);
-            }
+        if let Ok(v) = std::env::var("REVIEWER_MODEL")
+            && !v.is_empty()
+        {
+            self.specialist_model = Some(v.clone());
+            self.synthesizer_model = Some(v);
         }
     }
 }
@@ -651,14 +661,12 @@ fn project_config_file() -> Option<PathBuf> {
 }
 
 fn parse_config_file(path: &Path) -> anyhow::Result<ConfigFile> {
-    let text = anyhow::Context::with_context(
-        std::fs::read_to_string(path),
-        || format!("could not read configuration file {}", path.display()),
-    )?;
-    anyhow::Context::with_context(
-        toml::from_str(&text),
-        || format!("could not parse configuration file {}", path.display()),
-    )
+    let text = anyhow::Context::with_context(std::fs::read_to_string(path), || {
+        format!("could not read configuration file {}", path.display())
+    })?;
+    anyhow::Context::with_context(toml::from_str(&text), || {
+        format!("could not parse configuration file {}", path.display())
+    })
 }
 
 #[cfg(test)]

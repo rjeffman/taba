@@ -32,19 +32,14 @@ const SYNTHESIZER_KEY: &str = "synthesizer";
 /// Cached review results live under this directory in `$HOME`.
 const CACHE_DIR: &str = ".cache/code-reviewer";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ReviewStatus {
+    #[default]
     Idle,
     Running,
     Finished,
     Failed(String),
     Cancelled,
-}
-
-impl Default for ReviewStatus {
-    fn default() -> Self {
-        ReviewStatus::Idle
-    }
 }
 
 /// TUI-side review state: worker handle, progress, and results.
@@ -1227,7 +1222,10 @@ fn materialize_checkout(spec: &CheckoutSpec, source: &Repository, root: &Path) -
     let _ = std::fs::remove_dir_all(&path);
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging).with_context(|| {
-        format!("could not create the checkout staging directory {}", staging.display())
+        format!(
+            "could not create the checkout staging directory {}",
+            staging.display()
+        )
     })?;
 
     // Local clone of the user's repository: cheap (usually hardlinked)
@@ -1243,8 +1241,11 @@ fn materialize_checkout(spec: &CheckoutSpec, source: &Repository, root: &Path) -
     // the head commit (the user has the PR checked out); only a missing
     // commit after a successful fetch is fatal.
     let mut fetch_error = None;
-    if let Err(err) = fetch_ref(&cloned, &spec.fetch_url, &format!("refs/pull/{}/head", spec.number))
-    {
+    if let Err(err) = fetch_ref(
+        &cloned,
+        &spec.fetch_url,
+        &format!("refs/pull/{}/head", spec.number),
+    ) {
         fetch_error = Some(err);
     }
     if cloned.find_commit(head_oid).is_err() {
@@ -1275,11 +1276,13 @@ fn materialize_checkout(spec: &CheckoutSpec, source: &Repository, root: &Path) -
     cloned
         .checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
         .with_context(|| "could not check out the pull-request head")?;
-    std::fs::write(&staging.join(".taba-checkout-sha"), &spec.head_sha).with_context(|| {
-        format!("could not write the checkout marker {}", staging.display())
-    })?;
+    std::fs::write(staging.join(".taba-checkout-sha"), &spec.head_sha)
+        .with_context(|| format!("could not write the checkout marker {}", staging.display()))?;
     std::fs::rename(&staging, &path).with_context(|| {
-        format!("could not move the checkout into place at {}", path.display())
+        format!(
+            "could not move the checkout into place at {}",
+            path.display()
+        )
     })?;
     Ok(path)
 }
@@ -1650,7 +1653,7 @@ impl App {
             .filter(|def| {
                 self.agents
                     .as_ref()
-                    .map_or(true, |selected| selected.iter().any(|id| id == def.id))
+                    .is_none_or(|selected| selected.iter().any(|id| id == def.id))
             })
             .map(|def| def.id.to_owned())
             .collect();
@@ -2141,13 +2144,12 @@ impl App {
             file.path == finding_file
                 || file.path.ends_with(&format!("/{finding_file}"))
                 || finding_file.ends_with(&format!("/{}", file.path))
-        }) {
-            if position != self.selected_file {
-                self.selected_file = position;
-                self.diff_vertical = 0;
-                self.diff_horizontal = 0;
-                self.refresh_comparison(repo)?;
-            }
+        }) && position != self.selected_file
+        {
+            self.selected_file = position;
+            self.diff_vertical = 0;
+            self.diff_horizontal = 0;
+            self.refresh_comparison(repo)?;
         }
         if let Some(row) = self
             .diff_rows

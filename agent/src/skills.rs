@@ -373,14 +373,20 @@ fn parse_skill(dir: &Path, skill_md: &Path) -> anyhow::Result<Skill> {
     let (frontmatter, instructions) = split_frontmatter(&text)
         .ok_or_else(|| anyhow::anyhow!("{}: missing YAML frontmatter", skill_md.display()))?;
 
-    let name = frontmatter_value(frontmatter, "name").ok_or_else(|| {
-        anyhow::anyhow!("{}: frontmatter is missing 'name'", skill_md.display())
-    })?;
+    let name = frontmatter_value(frontmatter, "name")
+        .ok_or_else(|| anyhow::anyhow!("{}: frontmatter is missing 'name'", skill_md.display()))?;
     let description = frontmatter_value(frontmatter, "description").ok_or_else(|| {
-        anyhow::anyhow!("{}: frontmatter is missing 'description'", skill_md.display())
+        anyhow::anyhow!(
+            "{}: frontmatter is missing 'description'",
+            skill_md.display()
+        )
     })?;
 
-    if name.is_empty() || name.len() > 64 || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
     {
         anyhow::bail!(
             "{}: skill name must match [a-z0-9-]+ and be 1-64 characters, got {:?}",
@@ -388,10 +394,7 @@ fn parse_skill(dir: &Path, skill_md: &Path) -> anyhow::Result<Skill> {
             name
         );
     }
-    let dir_name = dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
+    let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     if name != dir_name {
         anyhow::bail!(
             "{}: skill name {name:?} must equal the directory name {dir_name:?}",
@@ -439,7 +442,9 @@ fn frontmatter_value<'a>(frontmatter: &'a str, key: &str) -> Option<&'a str> {
             continue;
         }
         let value = value.trim();
-        let unquoted = if let Some(inner) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+        let unquoted = if let Some(inner) =
+            value.strip_prefix('"').and_then(|v| v.strip_suffix('"'))
+        {
             inner
         } else if let Some(inner) = value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
             inner

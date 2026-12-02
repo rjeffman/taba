@@ -82,7 +82,11 @@ pub fn run(run: &ReviewRun) -> i32 {
 }
 
 fn run_inner(run: &ReviewRun) -> Result<i32, CliError> {
-    let format = if run.format.is_empty() { "md" } else { run.format.as_str() };
+    let format = if run.format.is_empty() {
+        "md"
+    } else {
+        run.format.as_str()
+    };
     if format != "md" && format != "json" {
         return Err(CliError::InvalidInput(format!(
             "unsupported format: {format} (supported: md, json)"
@@ -159,7 +163,10 @@ fn run_inner(run: &ReviewRun) -> Result<i32, CliError> {
                     if run.result.is_empty() {
                         format!("{} {} ({}s)", run.script, verdict, run.seconds)
                     } else {
-                        format!("{} {} ({}s) — {}", run.script, verdict, run.seconds, run.result)
+                        format!(
+                            "{} {} ({}s) — {}",
+                            run.script, verdict, run.seconds, run.result
+                        )
                     }
                 })
             })

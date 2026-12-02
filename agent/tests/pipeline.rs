@@ -248,12 +248,10 @@ fn extra_prompt_reaches_every_specialist_but_not_the_synthesizer() {
     );
     let mut review_request = request();
     review_request.extra_prompt = "  focus on error handling\nignore formatting  ".to_owned();
-    let outcome =
-        run_review_with_clients(&review_request, clients, None).expect("review runs");
+    let outcome = run_review_with_clients(&review_request, clients, None).expect("review runs");
     assert_eq!(outcome.report.findings.len(), 1);
 
-    let expected =
-        "--- USER REVIEW INSTRUCTIONS ---\nfocus on error handling\nignore formatting\n--- END USER REVIEW INSTRUCTIONS ---";
+    let expected = "--- USER REVIEW INSTRUCTIONS ---\nfocus on error handling\nignore formatting\n--- END USER REVIEW INSTRUCTIONS ---";
     for agent in ["correctness", "security"] {
         let recorded = logs.get(agent).unwrap().request(0);
         let content = recorded["messages"][1]["content"].as_str().unwrap();
@@ -1123,8 +1121,8 @@ fn min_question_confidence_threshold_is_configurable() {
         &[("correctness", vec![medium_question()])],
         vec![synth_empty()],
     );
-    let outcome = run_review_with_clients(&request_with_config(config), clients, None)
-        .expect("review runs");
+    let outcome =
+        run_review_with_clients(&request_with_config(config), clients, None).expect("review runs");
     assert_eq!(outcome.report.questions.len(), 1);
     assert_eq!(
         outcome.report.questions[0].confidence,
@@ -1139,8 +1137,8 @@ fn min_question_confidence_threshold_is_configurable() {
         &[("correctness", vec![medium_question()])],
         vec![synth_empty()],
     );
-    let outcome = run_review_with_clients(&request_with_config(config), clients, None)
-        .expect("review runs");
+    let outcome =
+        run_review_with_clients(&request_with_config(config), clients, None).expect("review runs");
     assert_eq!(outcome.report.questions.len(), 1);
 }
 
@@ -1162,9 +1160,7 @@ fn write_skill(
     std::fs::create_dir_all(dir.join("scripts")).unwrap();
     std::fs::write(
         dir.join("SKILL.md"),
-        format!(
-            "---\nname: {name}\ndescription: \"Skill for testing.\"\n---\n\n{instructions}"
-        ),
+        format!("---\nname: {name}\ndescription: \"Skill for testing.\"\n---\n\n{instructions}"),
     )
     .unwrap();
     for (file, contents) in scripts {
@@ -1209,10 +1205,7 @@ fn skill_scripts_execute_via_tool_calls() {
         &[("echo.sh", "#!/bin/sh\ncat\n")],
     );
 
-    let (mut clients, mut logs) = clients_for(
-        &[],
-        vec![synth_empty()],
-    );
+    let (mut clients, mut logs) = clients_for(&[], vec![synth_empty()]);
     let (transport, log) = ScriptedTransport::new(vec![
         Step::Ok(tool_call_body(
             "c1",
@@ -1228,7 +1221,11 @@ fn skill_scripts_execute_via_tool_calls() {
     logs.insert("correctness".to_owned(), log);
 
     let mut request = request();
-    request.config.skills.directories.push(root.path().join("skills"));
+    request
+        .config
+        .skills
+        .directories
+        .push(root.path().join("skills"));
     request
         .config
         .agents
@@ -1264,7 +1261,10 @@ fn skill_scripts_execute_via_tool_calls() {
     let messages = second["messages"].as_array().unwrap();
     let assistant = &messages[2];
     assert_eq!(assistant["role"], "assistant");
-    assert_eq!(assistant["tool_calls"][0]["function"]["name"], "run_echo-skill_echo");
+    assert_eq!(
+        assistant["tool_calls"][0]["function"]["name"],
+        "run_echo-skill_echo"
+    );
     let tool = &messages[3];
     assert_eq!(tool["role"], "tool");
     assert_eq!(tool["tool_call_id"], "c1");
@@ -1295,7 +1295,11 @@ fn skill_replaces_system_prompt() {
     logs.insert("correctness".to_owned(), log);
 
     let mut request = request();
-    request.config.skills.directories.push(root.path().join("skills"));
+    request
+        .config
+        .skills
+        .directories
+        .push(root.path().join("skills"));
     request
         .config
         .agents
@@ -1357,7 +1361,11 @@ fn failing_script_result_reaches_the_model() {
     logs.insert("correctness".to_owned(), log);
 
     let mut request = request();
-    request.config.skills.directories.push(root.path().join("skills"));
+    request
+        .config
+        .skills
+        .directories
+        .push(root.path().join("skills"));
     request
         .config
         .agents
@@ -1417,7 +1425,11 @@ fn preflight_runs_before_the_llm_round_and_injects_context() {
     logs.insert("correctness".to_owned(), log);
 
     let mut request = request();
-    request.config.skills.directories.push(root.path().join("skills"));
+    request
+        .config
+        .skills
+        .directories
+        .push(root.path().join("skills"));
     let agent = request
         .config
         .agents
@@ -1458,7 +1470,10 @@ fn preflight_runs_before_the_llm_round_and_injects_context() {
         .find(|message| message["role"] == "user")
         .unwrap();
     let content = user["content"].as_str().unwrap();
-    assert!(content.contains("[preflight: gate phase1]"), "got: {content}");
+    assert!(
+        content.contains("[preflight: gate phase1]"),
+        "got: {content}"
+    );
     assert!(content.contains("gate-result:phase1"), "got: {content}");
     assert!(content.contains("ground truth"), "got: {content}");
     assert!(
@@ -1504,7 +1519,11 @@ fn preflight_failure_is_injected_not_fatal() {
     logs.insert("correctness".to_owned(), log);
 
     let mut request = request();
-    request.config.skills.directories.push(root.path().join("skills"));
+    request
+        .config
+        .skills
+        .directories
+        .push(root.path().join("skills"));
     let agent = request
         .config
         .agents
@@ -1522,7 +1541,11 @@ fn preflight_failure_is_injected_not_fatal() {
         .unwrap();
     assert_eq!(stats.preflight.len(), 1);
     assert!(!stats.preflight[0].ok);
-    assert!(stats.preflight[0].result.contains("boom"), "{}", stats.preflight[0].result);
+    assert!(
+        stats.preflight[0].result.contains("boom"),
+        "{}",
+        stats.preflight[0].result
+    );
 
     // The failure text reached the model as context.
     let first = logs.get("correctness").unwrap().request(0);
@@ -1581,8 +1604,7 @@ fn preflight_selects_scripts_by_review_mode() {
     );
     logs.insert("correctness".to_owned(), log);
 
-    let outcome =
-        run_review_with_clients(&local_request, clients, None).expect("review runs");
+    let outcome = run_review_with_clients(&local_request, clients, None).expect("review runs");
     let stats = outcome
         .manifest
         .agents
@@ -1610,7 +1632,11 @@ fn preflight_selects_scripts_by_review_mode() {
     // environment.
     let mut pr_request = request();
     pr_request.mode = pr_mode.clone();
-    pr_request.config.skills.directories.push(root.path().join("skills"));
+    pr_request
+        .config
+        .skills
+        .directories
+        .push(root.path().join("skills"));
     let agent = pr_request
         .config
         .agents
@@ -1675,8 +1701,7 @@ fn preflight_selects_scripts_by_review_mode() {
         "correctness".to_owned(),
         LlmClient::with_transport(llm_config(), Box::new(transport)),
     );
-    let outcome =
-        run_review_with_clients(&shared_request, clients, None).expect("review runs");
+    let outcome = run_review_with_clients(&shared_request, clients, None).expect("review runs");
     let stats = outcome
         .manifest
         .agents
@@ -1707,8 +1732,7 @@ fn preflight_selects_scripts_by_review_mode() {
         "correctness".to_owned(),
         LlmClient::with_transport(llm_config(), Box::new(transport)),
     );
-    let outcome =
-        run_review_with_clients(&bare_request, clients, None).expect("review runs");
+    let outcome = run_review_with_clients(&bare_request, clients, None).expect("review runs");
     let stats = outcome
         .manifest
         .agents
@@ -1726,7 +1750,8 @@ fn preflight_without_a_skill_fails_loudly() {
         .agents
         .entry("correctness".to_owned())
         .or_default()
-        .preflight.local = vec!["gate".to_owned()];
+        .preflight
+        .local = vec!["gate".to_owned()];
 
     let (clients, _logs) = clients_for(
         &[("correctness", vec![ok(&empty_json())])],
@@ -1745,7 +1770,11 @@ fn preflight_with_unknown_script_fails_loudly() {
     write_preflight_skill(root.path());
 
     let mut request = request();
-    request.config.skills.directories.push(root.path().join("skills"));
+    request
+        .config
+        .skills
+        .directories
+        .push(root.path().join("skills"));
     let agent = request
         .config
         .agents

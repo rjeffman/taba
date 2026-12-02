@@ -220,11 +220,7 @@ impl PromptInput {
 
     /// Move the cursor to the start or end of the text.
     fn move_cursor_home_end(&mut self, home: bool) {
-        self.cursor = if home {
-            0
-        } else {
-            self.text.chars().count()
-        };
+        self.cursor = if home { 0 } else { self.text.chars().count() };
     }
 
     /// Byte offset of the cursor within `text`.
@@ -772,30 +768,29 @@ impl App {
     /// prompt of the last review started this session so it can be
     /// edited and re-run.
     fn open_prompt_input(&mut self) {
-        if self.review.is_running() || self.selector.is_some() || self.profile_selector.is_some()
-        {
+        if self.review.is_running() || self.selector.is_some() || self.profile_selector.is_some() {
             return;
         }
         let initial = self.review.extra_prompt.clone();
         self.prompt_input = Some(PromptInput::new(&initial));
     }
 
-/// Open the keyboard-shortcuts modal (`h`).
-fn open_help_modal(&mut self) {
-    if self.review.is_running() || self.selector.is_some() {
-        return;
+    /// Open the keyboard-shortcuts modal (`h`).
+    fn open_help_modal(&mut self) {
+        if self.review.is_running() || self.selector.is_some() {
+            return;
+        }
+        self.modal = Some(Modal {
+            title: "Keyboard shortcuts".to_owned(),
+            message: keyboard_shortcuts_help(),
+            scroll: 0,
+            close_button: true,
+            no_scroll: false,
+            labels: Vec::new(),
+            buttons: Vec::new(),
+            button_selection: 0,
+        });
     }
-    self.modal = Some(Modal {
-        title: "Keyboard shortcuts".to_owned(),
-        message: keyboard_shortcuts_help(),
-        scroll: 0,
-        close_button: true,
-        no_scroll: false,
-        labels: Vec::new(),
-        buttons: Vec::new(),
-        button_selection: 0,
-    });
-}
 
     fn move_profile_selection(&mut self, offset: isize) {
         if let Some(selector) = &mut self.profile_selector {
@@ -1633,12 +1628,12 @@ fn open_help_modal(&mut self) {
                 match code {
                     KeyCode::Esc => self.modal = None,
                     KeyCode::Char('s') => {
-                        if let Err(err) = self.save_review_diagnostics(repo) {
-                            if let Some(modal) = &mut self.modal {
-                                modal
-                                    .message
-                                    .push_str(&format!("\n\nCould not save diagnostics: {err:#}"));
-                            }
+                        if let Err(err) = self.save_review_diagnostics(repo)
+                            && let Some(modal) = &mut self.modal
+                        {
+                            modal
+                                .message
+                                .push_str(&format!("\n\nCould not save diagnostics: {err:#}"));
                         }
                     }
                     KeyCode::Up => {
@@ -1745,16 +1740,18 @@ fn open_help_modal(&mut self) {
             KeyCode::Char('R') if self.pr.is_some() && !self.review.is_running() => {
                 match self.refresh_pr(repo) {
                     Ok(refresh) => self.open_pr_refresh_modal(refresh),
-                    Err(err) => self.modal = Some(Modal {
-                        title: "Pull request refresh failed".to_owned(),
-                        message: format!("{err:#}"),
-                        scroll: 0,
-                        close_button: true,
-                        no_scroll: false,
-                        labels: Vec::new(),
-                        buttons: Vec::new(),
-                        button_selection: 0,
-                    }),
+                    Err(err) => {
+                        self.modal = Some(Modal {
+                            title: "Pull request refresh failed".to_owned(),
+                            message: format!("{err:#}"),
+                            scroll: 0,
+                            close_button: true,
+                            no_scroll: false,
+                            labels: Vec::new(),
+                            buttons: Vec::new(),
+                            button_selection: 0,
+                        })
+                    }
                 }
             }
             KeyCode::Char('w') => {
@@ -3325,7 +3322,7 @@ fn draw_pr_header(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
             Style::default().fg(Color::LightCyan),
         ),
         Line::styled(
-            format!("{}", pr.url),
+            pr.url.to_string(),
             Style::default()
                 .fg(Color::LightBlue)
                 .add_modifier(Modifier::UNDERLINED),
@@ -3890,26 +3887,26 @@ fn draw_prompt_input(frame: &mut ratatui::Frame<'_>, prompt: &PromptInput, area:
     // Text field: a highlighted single-line strip, horizontally
     // scrolled so the cursor stays visible.
     let field = rows[2];
-    frame.render_widget(
-        Paragraph::new(" ".repeat(usize::from(field.width))),
-        field,
-    );
+    frame.render_widget(Paragraph::new(" ".repeat(usize::from(field.width))), field);
     let visible_width = usize::from(field.width);
     let chars: Vec<char> = prompt.text.chars().collect();
     let (view_start, cursor_column) = prompt_view(&chars, prompt.cursor, visible_width);
-    let visible: String = chars[view_start
-        .min(chars.len())
+    let visible: String = chars[view_start.min(chars.len())
         ..(view_start + visible_width.min(chars.len() - view_start.min(chars.len())))
-        .max(view_start.min(chars.len()))]
+            .max(view_start.min(chars.len()))]
         .iter()
         .collect();
     frame.render_widget(
-        Paragraph::new(visible).style(Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+        Paragraph::new(visible).style(
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
         field,
     );
 
-    let footer = Paragraph::new("Enter start review · Esc cancel")
-        .style(Style::default().fg(Color::Gray));
+    let footer =
+        Paragraph::new("Enter start review · Esc cancel").style(Style::default().fg(Color::Gray));
     frame.render_widget(footer, rows[4]);
 
     Rect {
@@ -3935,11 +3932,7 @@ fn prompt_view(chars: &[char], cursor: usize, visible_width: usize) -> (usize, u
     (start, (cursor - start) as u16)
 }
 
-fn draw_modal(
-    frame: &mut ratatui::Frame<'_>,
-    modal: &Modal,
-    area: Rect,
-) -> (usize, usize) {
+fn draw_modal(frame: &mut ratatui::Frame<'_>, modal: &Modal, area: Rect) -> (usize, usize) {
     let popup = modal_rect(area);
     frame.render_widget(Clear, popup);
     let block = Block::default()
@@ -4100,8 +4093,7 @@ fn modal_body_lines(modal: &Modal, body: &str) -> Vec<Line<'static>> {
 /// of letting it scroll away with the text. The blank separator
 /// before the hint is dropped too.
 fn modal_lines_split(modal: &Modal) -> (Vec<Line<'static>>, Option<String>) {
-    let is_help_line =
-        |line: &str| line.starts_with("↑/↓ select") || line.starts_with("Esc close");
+    let is_help_line = |line: &str| line.starts_with("↑/↓ select") || line.starts_with("Esc close");
     let mut message_lines: Vec<&str> = modal.message.lines().collect();
     let mut help = None;
     if let Some(&last) = message_lines.last()
@@ -4113,10 +4105,7 @@ fn modal_lines_split(modal: &Modal) -> (Vec<Line<'static>>, Option<String>) {
             message_lines.pop();
         }
     }
-    (
-        modal_body_lines(modal, &message_lines.join("\n")),
-        help,
-    )
+    (modal_body_lines(modal, &message_lines.join("\n")), help)
 }
 
 /// Number of rendered lines of modal text at `width`: each source
@@ -4227,7 +4216,11 @@ fn draw_file_list(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
         width: area.width.saturating_sub(2),
         height: area.height.saturating_sub(2),
     };
-    let content = if app.files.is_empty() { 0 } else { app.files.len() };
+    let content = if app.files.is_empty() {
+        0
+    } else {
+        app.files.len()
+    };
     render_pane_scrollbar(
         frame,
         inner,

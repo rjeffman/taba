@@ -34,6 +34,7 @@ use crate::{
 };
 
 /// Parsed `taba` arguments, before mode-specific validation.
+#[derive(Default)]
 pub(crate) struct TabaArgs {
     /// `--tui`: start the terminal UI instead of a headless review.
     tui: bool,
@@ -80,33 +81,6 @@ pub(crate) struct TabaArgs {
     first_headless_option: Option<String>,
     /// First TUI-only option seen, for conflict errors.
     first_tui_option: Option<String>,
-}
-
-impl Default for TabaArgs {
-    fn default() -> Self {
-        Self {
-            tui: false,
-            profile: None,
-            config: None,
-            base_url: None,
-            agents: None,
-            patch: None,
-            repo_spec: None,
-            pr_number: None,
-            auto_review: false,
-            prompt: None,
-            label: None,
-            import_report: None,
-            output: None,
-            format: None,
-            model: None,
-            manifest: None,
-            summary: false,
-            positional: Vec::new(),
-            first_headless_option: None,
-            first_tui_option: None,
-        }
-    }
 }
 
 impl TabaArgs {
@@ -272,7 +246,7 @@ impl TabaArgs {
 /// Result of parsing the `taba` command line.
 pub(crate) enum ParseOutcome {
     /// Arguments for one of the two modes.
-    Args(TabaArgs),
+    Args(Box<TabaArgs>),
     /// `-h` / `--help` was requested.
     Help,
 }
@@ -447,7 +421,7 @@ pub(crate) fn parse_args(argv: &[OsString]) -> Result<ParseOutcome, String> {
     } else if let Some(option) = &args.first_tui_option {
         return Err(format!("{option} requires --tui"));
     }
-    Ok(ParseOutcome::Args(args))
+    Ok(ParseOutcome::Args(Box::new(args)))
 }
 
 /// Parse the process arguments and dispatch to the selected mode: the
@@ -455,7 +429,7 @@ pub(crate) fn parse_args(argv: &[OsString]) -> Result<ParseOutcome, String> {
 pub(crate) fn dispatch() -> Result<()> {
     let argv: Vec<OsString> = env::args_os().skip(1).collect();
     let args = match parse_args(&argv) {
-        Ok(ParseOutcome::Args(args)) => args,
+        Ok(ParseOutcome::Args(args)) => *args,
         Ok(ParseOutcome::Help) => {
             print_help();
             return Ok(());
@@ -643,7 +617,7 @@ enum HeadlessTarget {
     /// Diff text for a working-tree or `--patch` review.
     Local(String),
     /// Diff text plus the fetched pull request.
-    PullRequest { diff_text: String, pr: PrData },
+    PullRequest { diff_text: String, pr: Box<PrData> },
 }
 
 fn headless_target(repo: &Repository, args: &TabaArgs) -> Result<HeadlessTarget, HeadlessFailure> {
@@ -662,7 +636,10 @@ fn headless_target(repo: &Repository, args: &TabaArgs) -> Result<HeadlessTarget,
             HeadlessFailure::runtime(format!("could not fetch pull request #{number}: {err:#}"))
         })?;
         return pr_unified_diff(&pr)
-            .map(|diff_text| HeadlessTarget::PullRequest { diff_text, pr })
+            .map(|diff_text| HeadlessTarget::PullRequest {
+                diff_text,
+                pr: Box::new(pr),
+            })
             .map_err(|err| HeadlessFailure::invalid(format!("{err:#}")));
     }
     let text = worktree_unified_diff(repo).map_err(|err| {

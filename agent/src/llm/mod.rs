@@ -364,6 +364,20 @@ pub struct LlmOutput {
     pub tool_calls: Vec<openai::ToolCall>,
 }
 
+pub type RetryHook<'a> = Option<&'a dyn Fn(u32, &LlmError)>;
+pub type ProgressHook<'a> = Option<&'a dyn Fn(&StreamProgress)>;
+
+/// Optional callbacks for one [`LlmClient::complete`] call: `retry`
+/// fires with the 1-based attempt that failed and the error, before
+/// the backoff sleep, so callers can surface retry progress; while
+/// streaming deltas arrive, `progress` fires with the cumulative
+/// characters received so far.
+#[derive(Default)]
+pub struct LlmHooks<'a> {
+    pub retry: RetryHook<'a>,
+    pub progress: ProgressHook<'a>,
+}
+
 pub struct LlmClient {
     transport: std::sync::Arc<dyn Transport>,
     config: LlmConfig,
@@ -427,23 +441,19 @@ impl LlmClient {
         err
     }
 
-    /// Run one chat completion, retrying retryable failures. When a
-    /// retryable failure occurs, `retry_hook` (if given) is invoked with
-    /// the 1-based attempt that failed and the error, before the
-    /// backoff sleep, so callers can surface retry progress. While
-    /// streaming deltas arrive, `progress_hook` (if given) is invoked
-    /// with the cumulative characters received so far.
+    /// Run one chat completion, retrying retryable failures. See
+    /// [`LlmHooks`] for the callback contract.
     pub fn complete(
         &self,
         messages: &[ChatMessage],
-        retry_hook: Option<&dyn Fn(u32, &LlmError)>,
-        progress_hook: Option<&dyn Fn(&StreamProgress)>,
+        hooks: &LlmHooks<'_>,
     ) -> Result<LlmOutput, LlmError> {
+        let retry_hook = hooks.retry;
+        let noop: &dyn Fn(&StreamProgress) = &|_| {};
+        let progress = hooks.progress.unwrap_or(noop);
         let body = openai::build_request_body(&self.config, messages);
         let started = std::time::Instant::now();
         let mut attempt: u32 = 0;
-        let noop: &dyn Fn(&StreamProgress) = &|_| {};
-        let progress = progress_hook.unwrap_or(noop);
         loop {
             attempt += 1;
             let result = if self.config.stream {

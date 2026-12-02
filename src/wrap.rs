@@ -45,7 +45,6 @@ impl WrapMode {
     pub(crate) fn breaks(self) -> bool {
         !matches!(self, WrapMode::NoBreak)
     }
-
 }
 
 /// Columns used by the line-number gutter (`{n:>5} │ `).

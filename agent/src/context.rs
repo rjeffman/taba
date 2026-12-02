@@ -169,7 +169,7 @@ impl RepoContext {
                     continue;
                 }
                 // Fair share of the remaining budget for the files left.
-                let fair_share = (remaining_budget / files_left).max(0);
+                let fair_share = remaining_budget / files_left;
                 match read_expansion(
                     repository,
                     &file.path,
