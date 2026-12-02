@@ -3,6 +3,7 @@ name = "taba"
 version = "0.1.0"
 edition = "2024"
 description = "AI code reviewer: headless review and terminal UI under one command"
+license = "Apache-2.0"
 
 [workspace]
 resolver = "2"
