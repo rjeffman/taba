@@ -1823,3 +1823,259 @@ fn config_max_findings_caps_specialist_output() {
         .unwrap();
     assert_eq!(stats.findings_accepted, 1);
 }
+
+// ---------------------------------------------------------------------------
+// PR claims and PR data in the review context.
+// ---------------------------------------------------------------------------
+
+/// A snapshot with title, description, and two commits.
+fn pr_snapshot() -> reviewer::PrSnapshot {
+    reviewer::PrSnapshot {
+        number: 42,
+        title: "Fix the token refresh race".to_owned(),
+        description: "Two sessions could interleave and drop the refresh \
+                      token; this serializes the refresh."
+            .to_owned(),
+        author: "author".to_owned(),
+        created_at: "2026-10-27".to_owned(),
+        url: "https://github.com/owner/repo/pull/42".to_owned(),
+        base_sha: "basesha".to_owned(),
+        head_sha: "headsha".to_owned(),
+        base_branch: Some("main".to_owned()),
+        labels: vec!["bug".to_owned()],
+        commits: vec![
+            reviewer::PrCommit {
+                sha: "0123456789abcdef".to_owned(),
+                message: "Serialize token refresh".to_owned(),
+            },
+            reviewer::PrCommit {
+                sha: "fedcba9876543210".to_owned(),
+                message: "Add a regression test".to_owned(),
+            },
+        ],
+        files: Vec::new(),
+        review_threads: Vec::new(),
+    }
+}
+
+#[test]
+fn claims_reach_specialists_and_synthesizer() {
+    let (clients, logs) = clients_for(
+        &[
+            (
+                "correctness",
+                vec![ok(&finding_json(
+                    "correctness",
+                    "return left - right;",
+                    2,
+                    "caused-by-patch",
+                ))],
+            ),
+            ("security", vec![ok(&empty_json())]),
+        ],
+        vec![synth_ok()],
+    );
+    let mut review_request = request();
+    review_request.pr = Some(pr_snapshot());
+    let outcome = run_review_with_clients(&review_request, clients, None).expect("review runs");
+    assert_eq!(outcome.report.findings.len(), 1);
+
+    for agent in ["correctness", "security"] {
+        let recorded = logs.get(agent).unwrap().request(0);
+        let content = recorded["messages"][1]["content"].as_str().unwrap();
+        let claims = content
+            .find("--- BEGIN CHANGE CLAIMS ---")
+            .unwrap_or_else(|| panic!("{agent} must receive the claims section", agent = agent));
+        let claims_end = content.find("--- END CHANGE CLAIMS ---").unwrap();
+        let diff = content.find("--- BEGIN DIFF ---").unwrap();
+        let repo_facts = content.find("REPOSITORY CONTEXT").unwrap();
+        // Order: repo header -> repo facts -> change claims -> diff.
+        assert!(
+            repo_facts < claims && claims_end < diff,
+            "{agent} claims must sit between repo facts and the diff:\n{content}"
+        );
+        assert!(
+            content.contains("PR title: Fix the token refresh race"),
+            "{agent} must see the PR title:\n{content}"
+        );
+        assert!(
+            content.contains("- 0123456789ab: Serialize token refresh"),
+            "{agent} must see the commit messages:\n{content}"
+        );
+    }
+
+    // The synthesizer receives the same claims section.
+    let synth_recorded = logs.get("synthesizer").unwrap().request(0);
+    let synth_content = synth_recorded["messages"][1]["content"].as_str().unwrap();
+    assert!(
+        synth_content.contains("--- BEGIN CHANGE CLAIMS ---"),
+        "the synthesizer must see the claims:\n{synth_content}"
+    );
+    assert!(
+        synth_content.contains("Never turn a claim into a finding"),
+        "the synthesizer framing must be present:\n{synth_content}"
+    );
+
+    // Without a snapshot, no message anywhere carries the section.
+    let (clients, logs) = clients_for(
+        &[("correctness", vec![ok(&empty_json())])],
+        vec![synth_empty()],
+    );
+    let review_request = request();
+    assert!(review_request.pr.is_none());
+    run_review_with_clients(&review_request, clients, None).expect("review runs");
+    for log in logs.values() {
+        let recorded = log.request(0);
+        let content = recorded["messages"][1]["content"].as_str().unwrap();
+        assert!(!content.contains("CHANGE CLAIMS"));
+    }
+}
+
+#[test]
+fn skill_bound_agent_receives_claims_section() {
+    let root = tempfile::tempdir().unwrap();
+    let instructions = "CUSTOM SKILL RULES: review with my rules.";
+    write_skill(root.path(), "custom-correctness", instructions, &[]);
+
+    let (mut clients, mut logs) = clients_for(&[], vec![synth_empty()]);
+    let (transport, log) = ScriptedTransport::new(vec![ok(&empty_json())]);
+    clients.insert(
+        "correctness".to_owned(),
+        LlmClient::with_transport(llm_config(), Box::new(transport)),
+    );
+    logs.insert("correctness".to_owned(), log);
+
+    let mut review_request = request();
+    review_request.pr = Some(pr_snapshot());
+    review_request
+        .config
+        .skills
+        .directories
+        .push(root.path().join("skills"));
+    review_request
+        .config
+        .agents
+        .entry("correctness".to_owned())
+        .or_default()
+        .skill = Some("custom-correctness".to_owned());
+
+    let outcome = run_review_with_clients(&review_request, clients, None).expect("review runs");
+    assert!(!outcome.report.has_confirmed_findings());
+
+    // The system prompt is the skill's; the user message still carries
+    // the engine-built claims section — prompt replacement does not
+    // bypass it.
+    let first = logs.get("correctness").unwrap().request(0);
+    let system = first["messages"][0]["content"].as_str().unwrap();
+    assert_eq!(system, instructions);
+    let content = first["messages"][1]["content"].as_str().unwrap();
+    assert!(
+        content.contains("--- BEGIN CHANGE CLAIMS ---"),
+        "the skill-bound agent must still receive the claims:\n{content}"
+    );
+    assert!(content.contains("PR title: Fix the token refresh race"));
+}
+
+#[test]
+fn pr_json_available_to_skill_scripts() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("skills").join("gated");
+    std::fs::create_dir_all(dir.join("scripts")).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: gated\ndescription: \"Skill for testing.\"\n---\n\nbody\n",
+    )
+    .unwrap();
+    // The gate reads the PR number out of the snapshot JSON.
+    std::fs::write(
+        dir.join("scripts").join("gate"),
+        "#!/bin/sh\necho \"pr:$(grep -o '\"number\": 42' \"$TABA_PR_JSON\" | head -1)\"\n",
+    )
+    .unwrap();
+
+    let gated_request = |pr: Option<reviewer::PrSnapshot>| {
+        let mut request = request();
+        request.mode = ReviewMode::PullRequest {
+            base: "basesha".to_owned(),
+            head: "headsha".to_owned(),
+        };
+        request.pr = pr;
+        request
+            .config
+            .skills
+            .directories
+            .push(root.path().join("skills"));
+        let agent = request
+            .config
+            .agents
+            .entry("correctness".to_owned())
+            .or_default();
+        agent.skill = Some("gated".to_owned());
+        agent.preflight.pr = vec!["gate".to_owned()];
+        request
+    };
+
+    // PR review: the snapshot JSON is on disk and readable.
+    let (mut clients, mut logs) = clients_for(&[], vec![synth_empty()]);
+    let (transport, log) = ScriptedTransport::new(vec![ok(&empty_json())]);
+    clients.insert(
+        "correctness".to_owned(),
+        LlmClient::with_transport(llm_config(), Box::new(transport)),
+    );
+    logs.insert("correctness".to_owned(), log);
+    let outcome = run_review_with_clients(&gated_request(Some(pr_snapshot())), clients, None)
+        .expect("review runs");
+    let stats = outcome
+        .manifest
+        .agents
+        .iter()
+        .find(|stats| stats.id == "correctness")
+        .unwrap();
+    assert_eq!(stats.preflight.len(), 1);
+    assert!(stats.preflight[0].ok, "{}", stats.preflight[0].result);
+    assert_eq!(stats.preflight[0].result, "pr:\"number\": 42");
+    let first = logs.get("correctness").unwrap().request(0);
+    let content = first["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "user")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        content.contains("[preflight: gate]\npr:\"number\": 42"),
+        "the gate output must be injected:\n{content}"
+    );
+
+    // No snapshot (local review): the variable is unset.
+    std::fs::write(
+        dir.join("scripts").join("gate"),
+        "#!/bin/sh\necho \"pr:${TABA_PR_JSON:-unset}\"\n",
+    )
+    .unwrap();
+    let (mut clients, _logs) = clients_for(&[], vec![synth_empty()]);
+    let (transport, _log) = ScriptedTransport::new(vec![ok(&empty_json())]);
+    clients.insert(
+        "correctness".to_owned(),
+        LlmClient::with_transport(llm_config(), Box::new(transport)),
+    );
+    let mut local_request = gated_request(None);
+    local_request.mode = ReviewMode::Local;
+    local_request
+        .config
+        .agents
+        .get_mut("correctness")
+        .unwrap()
+        .preflight
+        .local = vec!["gate".to_owned()];
+    let outcome = run_review_with_clients(&local_request, clients, None).expect("review runs");
+    let stats = outcome
+        .manifest
+        .agents
+        .iter()
+        .find(|stats| stats.id == "correctness")
+        .unwrap();
+    assert_eq!(stats.preflight.len(), 1);
+    assert_eq!(stats.preflight[0].result, "pr:unset");
+}

@@ -21,7 +21,7 @@ use validate::{RawFinding, Validated};
 pub const DEFAULT_MODEL_LABEL: &str = "(provider default)";
 
 /// Maximum model-requested script executions per specialist run.
-pub(crate) const MAX_TOOL_ROUNDS: u32 = 8;
+pub(crate) const MAX_TOOL_ROUNDS: u32 = 24;
 
 /// One specialist definition: prompt + limits.
 #[derive(Debug, Clone)]
