@@ -1681,6 +1681,7 @@ impl App {
             agents: self.agents.clone(),
             mode,
             extra_prompt: self.review.extra_prompt.clone(),
+            pr: self.pr.as_ref().map(crate::pr_snapshot),
         };
 
         let (sender, receiver) = std::sync::mpsc::channel();

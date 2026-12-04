@@ -383,6 +383,7 @@ struct PrData {
     /// The branch the PR targets (`base.ref`), when GitHub reports it.
     base_branch: Option<String>,
     title: String,
+    description: String,
     author: String,
     created_at: String,
     url: String,
@@ -437,6 +438,7 @@ struct GithubPullRequest {
     base: GithubBranch,
     labels: Vec<GithubLabel>,
     title: String,
+    body: Option<String>,
     user: Option<GithubUser>,
     created_at: Option<String>,
     html_url: Option<String>,
@@ -2525,6 +2527,7 @@ fn fetch_pr_data(spec: &PrSpec) -> Result<PrData> {
         base_sha: pull.base.sha,
         base_branch: pull.base.r#ref.clone(),
         title: sanitize_terminal_text(&pull.title),
+        description: sanitize_terminal_text(&pull.body.unwrap_or_default()),
         author: sanitize_terminal_text(
             &pull
                 .user
@@ -2550,6 +2553,64 @@ fn fetch_pr_data(spec: &PrSpec) -> Result<PrData> {
         review_comment_counts,
         client,
     })
+}
+
+/// Map fetched PR data to the reviewer's [`reviewer::PrSnapshot`].
+/// All text was sanitized at fetch time; no truncation here — the
+/// claims renderer owns the caps. Review threads are flattened and
+/// sorted by path so the serialized JSON is deterministic.
+pub(crate) fn pr_snapshot(pr: &PrData) -> reviewer::PrSnapshot {
+    let mut review_threads: Vec<reviewer::PrReviewComment> = pr
+        .review_comments
+        .iter()
+        .flat_map(|(path, comments)| {
+            comments.iter().map(|comment| reviewer::PrReviewComment {
+                path: path.clone(),
+                line: comment.line,
+                side: match comment.side {
+                    CommentSide::Left => "left".to_owned(),
+                    CommentSide::Right => "right".to_owned(),
+                },
+                body: comment.body.clone(),
+                author: comment.author.clone(),
+                created_at: comment.created_at.clone(),
+                in_reply_to: comment.in_reply_to_id,
+            })
+        })
+        .collect();
+    review_threads.sort_by(|a, b| a.path.cmp(&b.path));
+    reviewer::PrSnapshot {
+        number: pr.number,
+        title: pr.title.clone(),
+        description: pr.description.clone(),
+        author: pr.author.clone(),
+        created_at: pr.created_at.clone(),
+        url: pr.url.clone(),
+        base_sha: pr.base_sha.clone(),
+        head_sha: pr.head_sha.clone(),
+        base_branch: pr.base_branch.clone(),
+        labels: pr.labels.iter().map(|label| label.name.clone()).collect(),
+        commits: pr
+            .commits
+            .iter()
+            .map(|commit| reviewer::PrCommit {
+                sha: commit.sha.clone(),
+                message: commit.message.clone(),
+            })
+            .collect(),
+        files: pr
+            .files
+            .iter()
+            .map(|file| reviewer::PrFileSummary {
+                filename: file.filename.clone(),
+                previous_filename: file.previous_filename.clone(),
+                status: file.status.clone(),
+                additions: file.additions,
+                deletions: file.deletions,
+            })
+            .collect(),
+        review_threads,
+    }
 }
 
 fn github_json_pages<T: serde::de::DeserializeOwned>(

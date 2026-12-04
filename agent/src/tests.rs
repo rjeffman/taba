@@ -13,6 +13,7 @@ fn request() -> ReviewRequest {
         agents: None,
         mode: ReviewMode::Local,
         extra_prompt: String::new(),
+        pr: None,
     }
 }
 

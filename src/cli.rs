@@ -28,7 +28,7 @@ use git2::Repository;
 use reviewer::cli as headless;
 
 use crate::{
-    LaunchOptions, PrData, PrSpec, RepoSpec, fetch_pr_data, parse_repo_spec,
+    LaunchOptions, PrData, PrSpec, RepoSpec, fetch_pr_data, parse_repo_spec, pr_snapshot,
     review::{materialize_pr_checkout, pr_unified_diff, worktree_unified_diff},
     run,
 };
@@ -562,13 +562,13 @@ fn run_headless(repo: &Repository, args: &TabaArgs) -> i32 {
             return failure.code;
         }
     };
-    let (diff_text, repository, mode) = match target {
+    let (diff_text, repository, mode, pr) = match target {
         HeadlessTarget::Local(diff_text) => {
             let repository = repo
                 .workdir()
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| repo.path().to_path_buf());
-            (diff_text, repository, reviewer::ReviewMode::Local)
+            (diff_text, repository, reviewer::ReviewMode::Local, None)
         }
         HeadlessTarget::PullRequest { diff_text, pr } => {
             let repository = materialize_pr_checkout(&pr, repo).map_err(|err| {
@@ -590,6 +590,7 @@ fn run_headless(repo: &Repository, args: &TabaArgs) -> i32 {
                     base: pr.base_sha.clone(),
                     head: pr.head_sha.clone(),
                 },
+                Some(pr_snapshot(&pr)),
             )
         }
     };
@@ -607,6 +608,7 @@ fn run_headless(repo: &Repository, args: &TabaArgs) -> i32 {
         summary: args.summary,
         mode,
         extra_prompt: args.prompt.clone().unwrap_or_default(),
+        pr,
     };
     headless::run(&run)
 }

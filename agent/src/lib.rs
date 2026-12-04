@@ -29,6 +29,7 @@ pub use report::{
 };
 pub use synthesis::{SynthesisOutcome, pre_merge, run_synthesis};
 
+use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
@@ -65,6 +66,9 @@ pub struct ReviewRequest {
     /// TUI); appended to every specialist's user message, never the
     /// synthesizer's. Empty runs the unmodified pipeline.
     pub extra_prompt: String,
+    /// The pull request under review; `None` for local and `--patch`
+    /// reviews.
+    pub pr: Option<PrSnapshot>,
 }
 
 /// The review's diff written to a temp file for script inspection;
@@ -101,14 +105,59 @@ impl Drop for DiffFileGuard {
     }
 }
 
+/// The review's PR snapshot written to a temp JSON file for script
+/// inspection; removed when the review ends. The `Option` avoids
+/// creating a guard (and a temp file) for local reviews.
+struct PrJsonGuard(Option<PathBuf>);
+
+impl PrJsonGuard {
+    /// Write the snapshot to a uniquely named temp file, mirroring
+    /// [`DiffFileGuard`]'s naming scheme. No size cap: the diff file
+    /// is uncapped too; scripts that read it choose to.
+    fn write(snapshot: &PrSnapshot) -> anyhow::Result<Self> {
+        static PR_JSON_SEQUENCE: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let unique = PR_JSON_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "taba-pr-{}-{nanos}-{unique}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, serde_json::to_string_pretty(snapshot)?)?;
+        Ok(Self(Some(path)))
+    }
+
+    fn path(&self) -> Option<&std::path::Path> {
+        self.0.as_deref()
+    }
+}
+
+impl Drop for PrJsonGuard {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 impl ReviewMode {
     /// Environment every skill script (preflight and tool) runs with:
-    /// the review mode, the reviewed diff on disk, and the diff's git
-    /// endpoints. Local diffs are against the working tree, so the
-    /// base is `HEAD` and there is no head ref.
-    fn script_env(&self, diff_file: &std::path::Path) -> BTreeMap<String, String> {
+    /// the review mode, the reviewed diff on disk, the diff's git
+    /// endpoints, and — for pull-request reviews — the full PR
+    /// snapshot as a JSON temp file. Local diffs are against the
+    /// working tree, so the base is `HEAD` and there is no head ref.
+    fn script_env(
+        &self,
+        diff_file: &std::path::Path,
+        pr_json: Option<&std::path::Path>,
+    ) -> BTreeMap<String, String> {
         let mut env = BTreeMap::new();
         env.insert("TABA_DIFF_FILE".to_owned(), diff_file.display().to_string());
+        if let Some(path) = pr_json {
+            env.insert("TABA_PR_JSON".to_owned(), path.display().to_string());
+        }
         match self {
             ReviewMode::Local => {
                 env.insert("TABA_REVIEW_MODE".to_owned(), "local".to_owned());
@@ -529,7 +578,10 @@ fn run_review_with_clients_inner(
     }
 
     // Skill scripts (preflight and tools) run with the review's mode
-    // and diff facts in their environment.
+    // and diff facts in their environment. A PR review additionally
+    // exposes the full PR snapshot as a JSON temp file (`TABA_PR_JSON`);
+    // the guard must outlive the scoped agent fan-out, like the diff
+    // guard.
     let diff_guard = DiffFileGuard::write(&request.diff_text)?;
     let script_env = std::sync::Arc::new(request.mode.script_env(diff_guard.path()));
 
@@ -558,6 +610,7 @@ fn run_review_with_clients_inner(
                         context: &context,
                         script_env: &script_env,
                         extra_prompt: &request.extra_prompt,
+                        pr: &request.pr,
                         events,
                     },
                 );
@@ -589,6 +642,7 @@ fn run_review_with_clients_inner(
         &merged,
         &files,
         &context,
+        &request.pr,
         &mut questions,
         events,
     )?;

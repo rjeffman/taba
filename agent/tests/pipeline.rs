@@ -31,6 +31,7 @@ fn request() -> ReviewRequest {
         agents: None,
         mode: reviewer::ReviewMode::Local,
         extra_prompt: String::new(),
+        pr: None,
     }
 }
 
