@@ -47,7 +47,7 @@ enum ChangeGroup {
     Staged,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Change {
     code: char,
     path: String,
@@ -77,9 +77,19 @@ struct CodeToken {
 static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
 static THEME_SET: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
 
+#[derive(Clone)]
 struct FileVersions {
     original: Option<Vec<u8>>,
     modified: Option<Vec<u8>>,
+}
+
+impl FileVersions {
+    /// Content equality for change detection. `u8` slice equality
+    /// compiles to a length check plus `memcmp`, so this is cheap
+    /// even for large files; named for intent.
+    fn same_content(&self, other: &Self) -> bool {
+        self.original == other.original && self.modified == other.modified
+    }
 }
 
 struct PatchLine {
@@ -577,6 +587,12 @@ struct App {
     /// Whether mouse capture is enabled; when off, the terminal's native
     /// text selection works.
     mouse_capture: bool,
+    /// What the code panes last displayed, so external file edits are
+    /// detected and the panes refreshed (local mode only).
+    displayed_versions: Option<FileVersions>,
+    /// Instant of the last working-tree poll; spacing the polls keeps
+    /// a large tree from being fingerprinted on every frame.
+    worktree_last_poll: Instant,
     /// Absolute path of the reviewed repository's working tree (or the
     /// git dir for bare repositories); shown on the status line.
     repo_root: PathBuf,
@@ -596,6 +612,12 @@ struct UiAreas {
 
 const MIN_PANE_HEIGHT: u16 = 7;
 const MIN_TERMINAL_HEIGHT: u16 = MIN_PANE_HEIGHT * 3 + 1;
+
+/// How often the TUI polls the working tree for external changes
+/// (files edited, staged, or untracked by another program while the
+/// TUI is open). The loop wakes at 100ms; two ticks space the polls
+/// so a large tree is not fingerprinted on every frame.
+const WORKTREE_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 impl App {
     fn new(repo: &Repository, pr: Option<PrData>, launch: &LaunchOptions) -> Result<Self> {
@@ -715,6 +737,8 @@ impl App {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| repo.path().to_path_buf()),
             review: review::ReviewState::default(),
+            displayed_versions: None,
+            worktree_last_poll: Instant::now(),
             pr_header_rect: None,
             modal_viewport: (0, 0),
             mouse_capture: true,
@@ -1175,6 +1199,9 @@ impl App {
 
     fn refresh_comparison(&mut self, repo: &Repository) -> Result<()> {
         let versions = self.file_versions(repo)?;
+        // What the panes are about to display; the worktree poll
+        // compares against this to detect external edits.
+        self.displayed_versions = versions.clone();
         let Some(FileVersions { original, modified }) = versions else {
             self.diff_rows.clear();
             self.code_layout = None;
@@ -1520,6 +1547,89 @@ impl App {
             Err(TryRecvError::Empty) => self.highlight_rx = Some(receiver),
             Err(TryRecvError::Disconnected) => self.highlight_cancel = None,
         }
+    }
+
+    /// Poll the working tree for external changes and refresh the
+    /// panes when they affect what is displayed. Called from the TUI
+    /// event loop: cheap (a status fingerprint plus a content
+    /// comparison for one file), spaced by [`WORKTREE_POLL_INTERVAL`],
+    /// and inert in PR mode (remote data), with a file list built from
+    /// a `--patch` diff (not the working tree), while a review runs
+    /// (the worker owns the tree), or while a modal/selector/prompt is
+    /// open (an unexpected redraw under a dialog is jarring, and the
+    /// next poll after it closes catches up).
+    pub(crate) fn poll_worktree(&mut self, repo: &Repository) {
+        if self.pr.is_some()
+            || self.patch.is_some()
+            || self.review.is_running()
+            || self.modal.is_some()
+            || self.selector.is_some()
+            || self.profile_selector.is_some()
+            || self.prompt_input.is_some()
+        {
+            return;
+        }
+        let now = Instant::now();
+        if now.duration_since(self.worktree_last_poll) < WORKTREE_POLL_INTERVAL {
+            return;
+        }
+        self.worktree_last_poll = now;
+        if let Err(err) = self.check_worktree(repo) {
+            // The status read failed (e.g. a concurrent git operation
+            // holds the index lock): skip this poll, retry on the next.
+            let _ = err;
+        }
+    }
+
+    /// Refresh the panes when the working tree changed under them:
+    /// always when the selected file's contents moved (the code panes
+    /// display them), and when the change lists moved too (staged/
+    /// unstaged status lists and the file pane). Selections are kept
+    /// on the same path when it still exists, resetting only when the
+    /// selected file disappeared.
+    fn check_worktree(&mut self, repo: &Repository) -> Result<()> {
+        let (unstaged, staged) = load_worktree_changes(repo)?;
+        let statuses_moved = match &self.selected_entry().kind {
+            EntryKind::Unstaged(current) => *current != unstaged,
+            EntryKind::Staged(current) => *current != staged,
+            EntryKind::Commit { .. } => false,
+        };
+        let Some(displayed) = self.displayed_versions.clone() else {
+            return Ok(());
+        };
+        let contents_moved = self
+            .file_versions(repo)?
+            .is_some_and(|versions| !versions.same_content(&displayed));
+        if !statuses_moved && !contents_moved {
+            return Ok(());
+        }
+
+        // Keep the selected file and entry on the same path: external
+        // edits must not yank the user's view to an unrelated file.
+        let selected_path = self
+            .files
+            .get(self.selected_file)
+            .map(|file| file.path.clone());
+        let selected_label = self
+            .entries
+            .get(self.selected)
+            .map(|entry| entry.label.clone());
+        self.rebuild_entries(repo)?;
+        if let Some(label) = selected_label
+            && let Some(index) = self.entries.iter().position(|entry| entry.label == label)
+        {
+            self.selected = index;
+        }
+        self.refresh_files(repo)?;
+        if let Some(path) = selected_path
+            && let Some(index) = self.files.iter().position(|file| file.path == path)
+        {
+            self.selected_file = index;
+            self.diff_vertical = 0;
+            self.diff_horizontal = 0;
+            self.refresh_comparison(repo)?;
+        }
+        Ok(())
     }
 
     fn handle_key(&mut self, code: KeyCode, repo: &Repository) -> Result<bool> {
@@ -4427,6 +4537,7 @@ fn run(repo: &Repository, launch: &LaunchOptions) -> Result<()> {
     loop {
         app.poll_highlighting();
         app.poll_review();
+        app.poll_worktree(repo);
         terminal.draw(|frame| draw(frame, &mut app))?;
 
         if event::poll(Duration::from_millis(100))? {

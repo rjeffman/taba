@@ -1612,3 +1612,195 @@ fn pr_snapshot_maps_fields_and_sorts_review_threads() {
     bare.description = String::new();
     assert_eq!(pr_snapshot(&bare).description, "");
 }
+
+/// A repository with one tracked file and one unstaged edit, plus an
+/// `App` parked on that edit in the file/code panes.
+fn worktree_app() -> (TempDirectory, Repository, App) {
+    let temp = TempDirectory::new();
+    let repo = Repository::init(&temp.0).unwrap();
+    let signature = Signature::now("TUI Test", "tui@example.com").unwrap();
+    fs::write(temp.0.join("tracked.txt"), "line 1\nline 2\nline 3\n").unwrap();
+    let mut index = repo.index().unwrap();
+    index.add_path(std::path::Path::new("tracked.txt")).unwrap();
+    let tree_id = index.write_tree().unwrap();
+    {
+        let tree = repo.find_tree(tree_id).unwrap();
+        repo.commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            "Initial commit",
+            &tree,
+            &[],
+        )
+        .unwrap();
+    }
+    fs::write(
+        temp.0.join("tracked.txt"),
+        "line 1\nline 2 edited\nline 3\n",
+    )
+    .unwrap();
+
+    let app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
+    assert_eq!(app.entries[0].label, "UNSTAGED");
+    assert_eq!(app.selected_file, 0);
+    assert_eq!(app.files[0].path, "tracked.txt");
+    (temp, repo, app)
+}
+
+#[test]
+fn worktree_poll_refreshes_the_displayed_file_contents() {
+    let (temp, repo, mut app) = worktree_app();
+    assert!(app.diff_rows.iter().any(|row| row.modified_changed));
+    assert_eq!(
+        app.diff_rows[1].modified_text, "line 2 edited",
+        "the panes display the unstaged edit"
+    );
+
+    // An external editor rewrites the file. The first poll after the
+    // interval picks it up and re-renders the code panes.
+    fs::write(
+        temp.0.join("tracked.txt"),
+        "line 1\nline 2 externally\nline 3\n",
+    )
+    .unwrap();
+    app.worktree_last_poll = std::time::Instant::now() - std::time::Duration::from_millis(300);
+    app.poll_worktree(&repo);
+    assert_eq!(app.diff_rows[1].modified_text, "line 2 externally");
+    assert_eq!(app.selected, 0, "the entry selection is preserved");
+    assert_eq!(app.selected_file, 0, "the file selection is preserved");
+
+    // No further change: the next poll is a no-op (and cheap).
+    let rows = app.diff_rows.len();
+    app.worktree_last_poll = std::time::Instant::now() - std::time::Duration::from_millis(300);
+    app.poll_worktree(&repo);
+    assert_eq!(app.diff_rows.len(), rows);
+    assert_eq!(app.diff_rows[1].modified_text, "line 2 externally");
+
+    // Within the interval: nothing happens even if the tree changed.
+    fs::write(temp.0.join("tracked.txt"), "line 1\nline 2 again\nline 3\n").unwrap();
+    app.poll_worktree(&repo);
+    assert_eq!(app.diff_rows[1].modified_text, "line 2 externally");
+}
+
+#[test]
+fn worktree_poll_picks_up_new_and_staged_status_changes() {
+    let (temp, repo, mut app) = worktree_app();
+
+    // A new untracked file appears: the unstaged list and the file
+    // pane grow, keeping the selection on the tracked file.
+    fs::write(temp.0.join("new.txt"), "new\n").unwrap();
+    app.worktree_last_poll = std::time::Instant::now() - std::time::Duration::from_millis(300);
+    app.poll_worktree(&repo);
+    assert_eq!(app.files.len(), 2);
+    assert!(app.files.iter().any(|file| file.path == "new.txt"));
+    assert_eq!(app.files[app.selected_file].path, "tracked.txt");
+
+    // The selected file is deleted externally: the list keeps it as a
+    // deletion change, and the modified pane now shows the file as
+    // gone rather than stale content.
+    fs::remove_file(temp.0.join("tracked.txt")).unwrap();
+    app.worktree_last_poll = std::time::Instant::now() - std::time::Duration::from_millis(300);
+    app.poll_worktree(&repo);
+    let tracked = app
+        .files
+        .iter()
+        .find(|file| file.path == "tracked.txt")
+        .expect("a deletion is still a change: the file stays listed");
+    assert_eq!(tracked.code, 'D');
+    assert!(app.selected_file < app.files.len());
+    assert_eq!(
+        app.modified_note.as_deref(),
+        Some("(file does not exist)"),
+        "the pane must not keep the deleted file's content"
+    );
+
+    // Staging content externally: the poll rebuilds the entries (the
+    // file moves from UNSTAGED to STAGED); with STAGED then selected,
+    // a later re-stage of different content refreshes the panes from
+    // the new index content even though the status lists are
+    // unchanged (same path and code both times).
+    let (temp2, repo2, mut app2) = worktree_app();
+    let mut index = repo2.index().unwrap();
+    index.add_path(std::path::Path::new("tracked.txt")).unwrap();
+    index.write().unwrap();
+    app2.worktree_last_poll = std::time::Instant::now() - std::time::Duration::from_millis(300);
+    app2.poll_worktree(&repo2);
+    app2.move_selection(1, &repo2).unwrap();
+    assert_eq!(app2.entries[app2.selected].label, "STAGED");
+    assert_eq!(app2.diff_rows[1].modified_text, "line 2 edited");
+
+    fs::write(temp2.0.join("tracked.txt"), "line 1\nstaged edit\nline 3\n").unwrap();
+    let mut index = repo2.index().unwrap();
+    index.add_path(std::path::Path::new("tracked.txt")).unwrap();
+    index.write().unwrap();
+    app2.worktree_last_poll = std::time::Instant::now() - std::time::Duration::from_millis(300);
+    app2.poll_worktree(&repo2);
+    assert_eq!(app2.entries[app2.selected].label, "STAGED");
+    assert_eq!(app2.files[app2.selected_file].path, "tracked.txt");
+    assert_eq!(app2.diff_rows[1].modified_text, "staged edit");
+}
+
+#[test]
+fn worktree_poll_is_inert_while_a_modal_is_open_or_in_pr_mode() {
+    let (temp, repo, mut app) = worktree_app();
+
+    // A modal is open: the poll must not redraw under it.
+    app.modal = Some(super::Modal {
+        title: "Test".to_owned(),
+        message: "modal".to_owned(),
+        scroll: 0,
+        close_button: true,
+        no_scroll: false,
+        labels: Vec::new(),
+        buttons: Vec::new(),
+        button_selection: 0,
+    });
+    fs::write(
+        temp.0.join("tracked.txt"),
+        "line 1\nchanged under modal\nline 3\n",
+    )
+    .unwrap();
+    app.worktree_last_poll = std::time::Instant::now() - std::time::Duration::from_millis(300);
+    app.poll_worktree(&repo);
+    assert_eq!(app.diff_rows[1].modified_text, "line 2 edited");
+
+    // The modal closes: the next poll catches up.
+    app.modal = None;
+    app.poll_worktree(&repo);
+    assert_eq!(app.diff_rows[1].modified_text, "changed under modal");
+
+    // PR mode: the panes show remote data, never the working tree.
+    let (temp2, repo2, mut pr_app) = worktree_app();
+    pr_app.pr = Some(PrData {
+        owner: "o".to_owned(),
+        repository: "r".to_owned(),
+        number: 7,
+        head_sha: "h".to_owned(),
+        base_sha: "b".to_owned(),
+        base_branch: None,
+        title: "T".to_owned(),
+        description: String::new(),
+        author: "a".to_owned(),
+        created_at: "2026-01-01".to_owned(),
+        url: "https://github.com/o/r/pull/7".to_owned(),
+        commits: Vec::new(),
+        files: Vec::new(),
+        labels: Vec::new(),
+        comments: HashMap::new(),
+        review_comments: HashMap::new(),
+        review_comment_counts: HashMap::new(),
+        client: reqwest::blocking::Client::new(),
+    });
+    fs::write(
+        temp2.0.join("tracked.txt"),
+        "line 1\npr mode edit\nline 3\n",
+    )
+    .unwrap();
+    pr_app.worktree_last_poll = std::time::Instant::now() - std::time::Duration::from_millis(300);
+    pr_app.poll_worktree(&repo2);
+    assert_eq!(
+        pr_app.diff_rows[1].modified_text, "line 2 edited",
+        "PR mode must not refresh from the working tree"
+    );
+}
