@@ -50,6 +50,15 @@ review runs with (the same text the `Ctrl+P` window edits).
 On commit or file selection, source text appears immediately and
 syntax highlighting updates in the background.
 
+The panes track the working tree while the TUI is open (local mode
+only): files edited, staged, or deleted by any other program — an
+editor, a build, `git add` in another terminal — appear within a
+fraction of a second, keeping the current entry and file selected
+when they still exist. The panes never refresh under an open modal or
+while a review runs; they catch up as soon as it closes or finishes.
+In PR mode the panes show the remote pull request, so they change
+only when `R` re-fetches it.
+
 ## Keys
 
 - `Tab`: cycle focus between commits, changed files, patch summary,
