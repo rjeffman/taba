@@ -11,10 +11,10 @@ use git2::{Repository, Signature};
 
 use super::{
     App, Color, CommentSide, EntryKind, LaunchOptions, MIN_TERMINAL_HEIGHT, Pane, PrCommentAnchor,
-    PrCommit, PrData, PrFile, PrReviewComment, ProfileChoice, Rect, align_file_lines,
+    PrCommit, PrData, PrFile, PrLabel, PrReviewComment, ProfileChoice, Rect, align_file_lines,
     build_patch_summary, label_foreground, mark_pr_comments, modal_close_rect, parse_github_color,
     parse_pr_spec, parse_repo_spec, pr_file_change, pr_file_has_comment, pr_header_height,
-    review_thread_for_row, sanitize_terminal_text, ui_areas, wrap::WrapMode,
+    pr_snapshot, review_thread_for_row, sanitize_terminal_text, ui_areas, wrap::WrapMode,
 };
 
 struct TempDirectory(PathBuf);
@@ -89,6 +89,7 @@ fn review_comment_lines_are_marked_on_the_matching_side() {
         base_sha: "base".to_owned(),
         base_branch: None,
         title: "PR title".to_owned(),
+        description: String::new(),
         author: "author".to_owned(),
         created_at: "2026-01-01".to_owned(),
         url: "https://github.com/owner/repo/pull/1".to_owned(),
@@ -408,6 +409,7 @@ fn worktree_entries_precede_history_and_selection_updates_details() {
             base_sha: "fedcba9876543210fedcba9876543210fedcba98".to_owned(),
             base_branch: None,
             title: "Test PR".to_owned(),
+            description: String::new(),
             author: "octocat".to_owned(),
             created_at: "2026-10-27".to_owned(),
             url: "https://github.com/octocat/hello-world/pull/1".to_owned(),
@@ -591,6 +593,7 @@ fn r_refreshes_pr_updates_entries_and_keeps_prompt() {
         base_sha: "base".to_owned(),
         base_branch: None,
         title: "T".to_owned(),
+        description: String::new(),
         author: "a".to_owned(),
         created_at: "2026-01-01".to_owned(),
         url: "https://github.com/o/r/pull/7".to_owned(),
@@ -1469,4 +1472,143 @@ fn shorten_path_keeps_the_tail() {
     }
     let outside_home = "/opt/other/repository";
     assert_eq!(super::shorten_path(outside_home, 32), outside_home);
+}
+
+#[test]
+fn pr_snapshot_maps_fields_and_sorts_review_threads() {
+    let pr = PrData {
+        owner: "owner".to_owned(),
+        repository: "repo".to_owned(),
+        number: 42,
+        head_sha: "headsha".to_owned(),
+        base_sha: "basesha".to_owned(),
+        base_branch: Some("main".to_owned()),
+        title: "Fix the login race".to_owned(),
+        description: "Two sessions could drop the token.".to_owned(),
+        author: "author".to_owned(),
+        created_at: "2026-10-27".to_owned(),
+        url: "https://github.com/owner/repo/pull/42".to_owned(),
+        commits: vec![PrCommit {
+            sha: "0123456789abcdef".to_owned(),
+            message: "Serialize token refresh".to_owned(),
+        }],
+        files: vec![PrFile {
+            filename: "src/login.rs".to_owned(),
+            previous_filename: Some("src/auth.rs".to_owned()),
+            status: "renamed".to_owned(),
+            additions: 10,
+            deletions: 4,
+            patch: Some("@@ -1 +1 @@\n+fn f() {}".to_owned()),
+        }],
+        labels: vec![
+            PrLabel {
+                name: "bug".to_owned(),
+                background: Color::Red,
+                foreground: Color::White,
+            },
+            PrLabel {
+                name: "ui".to_owned(),
+                background: Color::Blue,
+                foreground: Color::White,
+            },
+        ],
+        comments: HashMap::new(),
+        review_comments: HashMap::from([
+            (
+                "src/zeta.rs".to_owned(),
+                vec![PrReviewComment {
+                    id: 2,
+                    in_reply_to_id: None,
+                    line: Some(3),
+                    side: CommentSide::Left,
+                    body: "Consider the left side.".to_owned(),
+                    author: "reviewer".to_owned(),
+                    created_at: "2026-10-27T10:00:00Z".to_owned(),
+                }],
+            ),
+            (
+                "src/alpha.rs".to_owned(),
+                vec![
+                    PrReviewComment {
+                        id: 10,
+                        in_reply_to_id: None,
+                        line: Some(1),
+                        side: CommentSide::Right,
+                        body: "Please clarify.".to_owned(),
+                        author: "reviewer".to_owned(),
+                        created_at: "2026-10-27T09:00:00Z".to_owned(),
+                    },
+                    PrReviewComment {
+                        id: 11,
+                        in_reply_to_id: Some(10),
+                        line: Some(1),
+                        side: CommentSide::Right,
+                        body: "Updated.".to_owned(),
+                        author: "author".to_owned(),
+                        created_at: "2026-10-27T11:00:00Z".to_owned(),
+                    },
+                ],
+            ),
+        ]),
+        review_comment_counts: HashMap::new(),
+        client: reqwest::blocking::Client::new(),
+    };
+
+    let snapshot = pr_snapshot(&pr);
+    assert_eq!(snapshot.number, 42);
+    assert_eq!(snapshot.title, "Fix the login race");
+    assert_eq!(snapshot.description, "Two sessions could drop the token.");
+    assert_eq!(snapshot.author, "author");
+    assert_eq!(snapshot.created_at, "2026-10-27");
+    assert_eq!(snapshot.url, "https://github.com/owner/repo/pull/42");
+    assert_eq!(snapshot.base_sha, "basesha");
+    assert_eq!(snapshot.head_sha, "headsha");
+    assert_eq!(snapshot.base_branch.as_deref(), Some("main"));
+    assert_eq!(snapshot.labels, vec!["bug".to_owned(), "ui".to_owned()]);
+    assert_eq!(snapshot.commits.len(), 1);
+    assert_eq!(snapshot.commits[0].sha, "0123456789abcdef");
+    assert_eq!(snapshot.commits[0].message, "Serialize token refresh");
+    assert_eq!(snapshot.files.len(), 1);
+    assert_eq!(snapshot.files[0].filename, "src/login.rs");
+    assert_eq!(
+        snapshot.files[0].previous_filename.as_deref(),
+        Some("src/auth.rs")
+    );
+    assert_eq!(snapshot.files[0].status, "renamed");
+    assert_eq!(snapshot.files[0].additions, 10);
+    assert_eq!(snapshot.files[0].deletions, 4);
+
+    // Review threads flatten and sort by path; replies keep their
+    // root's id; sides map to strings.
+    let paths: Vec<&str> = snapshot
+        .review_threads
+        .iter()
+        .map(|comment| comment.path.as_str())
+        .collect();
+    assert_eq!(paths, vec!["src/alpha.rs", "src/alpha.rs", "src/zeta.rs"]);
+    let first = &snapshot.review_threads[0];
+    assert_eq!(first.in_reply_to, None);
+    assert_eq!(first.side, "right");
+    assert_eq!(first.line, Some(1));
+    let reply = &snapshot.review_threads[1];
+    assert_eq!(reply.in_reply_to, Some(10));
+    let left = &snapshot.review_threads[2];
+    assert_eq!(left.side, "left");
+
+    // The snapshot serializes with every field the scripts need.
+    let json = serde_json::to_string(&snapshot).unwrap();
+    for expected in [
+        "\"number\":42",
+        "\"title\":\"Fix the login race\"",
+        "\"description\":\"Two sessions could drop the token.\"",
+        "\"side\":\"left\"",
+        "\"in_reply_to\":10",
+    ] {
+        assert!(json.contains(expected), "missing {expected} in:\n{json}");
+    }
+
+    // An empty body maps to an empty description.
+    let mut bare = pr;
+    bare.description = String::new();
+    assert_eq!(pr_snapshot(&bare).description, "");
 }

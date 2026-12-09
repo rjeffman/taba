@@ -315,6 +315,7 @@ fn ctrl_r_on_worktree_matches_standalone_review() {
         agents: None,
         mode: reviewer::ReviewMode::Local,
         extra_prompt: String::new(),
+        pr: None,
     };
     let tui_outcome =
         reviewer::run_review_with_clients(&request(diff.clone()), scripted_clients(), None)
@@ -1023,6 +1024,7 @@ fn save_report_in_pr_mode_tags_pr_number_and_head() {
         base_sha: "b".to_owned(),
         base_branch: None,
         title: "T".to_owned(),
+        description: String::new(),
         author: "a".to_owned(),
         created_at: "2026-01-01".to_owned(),
         url: "https://github.com/o/r/pull/42".to_owned(),
@@ -1059,6 +1061,7 @@ fn pr_diff_headers_wrap_github_patches() {
         base_sha: "b".to_owned(),
         base_branch: None,
         title: "T".to_owned(),
+        description: String::new(),
         author: "a".to_owned(),
         created_at: "2026-01-01".to_owned(),
         url: "https://github.com/o/r/pull/1".to_owned(),
@@ -1230,6 +1233,7 @@ fn checkout_spec_from_pr_builds_github_url() {
         base_sha: "b".to_owned(),
         base_branch: Some("main".to_owned()),
         title: "T".to_owned(),
+        description: String::new(),
         author: "a".to_owned(),
         created_at: "2026-01-01".to_owned(),
         url: "https://github.com/o/r/pull/42".to_owned(),
@@ -1275,6 +1279,7 @@ fn auto_review_with_cached_pr_review_asks_confirmation() {
         base_sha: "b".to_owned(),
         base_branch: None,
         title: "T".to_owned(),
+        description: String::new(),
         author: "a".to_owned(),
         created_at: "2026-01-01".to_owned(),
         url: "https://github.com/o/r/pull/1".to_owned(),

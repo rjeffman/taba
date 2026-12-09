@@ -50,6 +50,9 @@ pub struct ReviewRun {
     pub mode: ReviewMode,
     /// Extra instructions for the reviewing agents (`--prompt`).
     pub extra_prompt: String,
+    /// The pull request under review; `None` for local and `--patch`
+    /// reviews.
+    pub pr: Option<crate::PrSnapshot>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -123,6 +126,7 @@ fn run_inner(run: &ReviewRun) -> Result<i32, CliError> {
         agents: run.agents.clone(),
         mode: run.mode.clone(),
         extra_prompt: run.extra_prompt.trim().to_owned(),
+        pr: run.pr.clone(),
     };
     let outcome =
         run_review(&request, None).map_err(|e| CliError::Runtime(format!("Review failed: {e}")))?;
