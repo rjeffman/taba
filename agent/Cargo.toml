@@ -15,6 +15,12 @@ serde_json = "1"
 toml = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 keyring = { version = "3", features = ["apple-native", "sync-secret-service"] }
+[features]
+# Exposes config-loading test hooks (the global-config override and
+# the load lock) so dependent crates' test suites can isolate
+# themselves from the user's real global configuration.
+test-util = []
+
 
 [dev-dependencies]
 tempfile = "3"

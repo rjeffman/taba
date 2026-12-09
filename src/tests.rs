@@ -45,6 +45,34 @@ impl Drop for TempDirectory {
     }
 }
 
+/// Isolate configuration loading from the user's environment: hold the
+/// reviewer config-load lock (serializing tests that mutate process
+/// state) and point the global `~/.config/reviewer/reviewer.toml` slot
+/// at a nonexistent path, so only the project/explicit config file
+/// under test is loaded. The slot is restored and the lock released
+/// when the guard drops.
+pub(crate) struct ReviewerConfigGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+pub(crate) fn isolate_reviewer_config() -> ReviewerConfigGuard {
+    let guard = reviewer::config::CONFIG_LOAD_LOCK.lock().unwrap();
+    reviewer::config::GLOBAL_CONFIG_FILE_OVERRIDE
+        .lock()
+        .unwrap()
+        .replace(std::path::PathBuf::from(
+            "/nonexistent-global-reviewer.toml",
+        ));
+    ReviewerConfigGuard(guard)
+}
+
+impl Drop for ReviewerConfigGuard {
+    fn drop(&mut self) {
+        reviewer::config::GLOBAL_CONFIG_FILE_OVERRIDE
+            .lock()
+            .unwrap()
+            .take();
+    }
+}
+
 #[test]
 fn terminal_control_characters_are_rendered_as_text() {
     assert_eq!(
@@ -482,6 +510,7 @@ fn profile_selector_lists_selects_and_applies_profiles() {
     // selector still opens with the base configuration entry.
     // Run from the temp directory so reviewer.toml discovery
     // cannot pick up a configuration from the working tree.
+    let _config_guard = isolate_reviewer_config();
     let original_dir = std::env::current_dir().unwrap();
     std::env::set_current_dir(&temp.0).unwrap();
     let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();

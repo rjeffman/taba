@@ -32,6 +32,13 @@ impl Drop for TempRepo {
     }
 }
 
+/// Monotonic per-process counter for unique test-repo commit messages.
+static TEST_REPO_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn test_repo_nonce() -> u64 {
+    TEST_REPO_NONCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+}
+
 fn test_repo() -> (TempRepo, Repository) {
     let temp = TempRepo::new();
     let repo = Repository::init(temp.path()).unwrap();
@@ -42,8 +49,19 @@ fn test_repo() -> (TempRepo, Repository) {
     index.write().unwrap();
     let tree_id = index.write_tree().unwrap();
     let tree = repo.find_tree(tree_id).unwrap();
-    repo.commit(Some("HEAD"), &signature, &signature, "init", &tree, &[])
-        .unwrap();
+    // A distinct commit message makes the commit SHA — the review-cache
+    // key — unique: repos created within the same second would
+    // otherwise share it, letting one test's cached review leak into
+    // another test's app through the process-global cache-home override.
+    repo.commit(
+        Some("HEAD"),
+        &signature,
+        &signature,
+        &format!("init-{}", test_repo_nonce()),
+        &tree,
+        &[],
+    )
+    .unwrap();
     drop(tree);
 
     std::fs::write(temp.path().join("tracked.txt"), "committed version\n").unwrap();
@@ -340,6 +358,7 @@ fn ctrl_r_on_worktree_matches_standalone_review() {
 
 #[test]
 fn review_scope_and_status_flow() {
+    let _config_guard = crate::tests::isolate_reviewer_config();
     let _global = GLOBAL_STATE.lock().unwrap();
     let (_temp, repo) = test_repo();
     let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
@@ -1843,6 +1862,7 @@ fn patch_reports_are_named_after_the_patch_file() {
 fn launch_options_flow_into_the_review_configuration() {
     let (temp, repo) = test_repo();
     let config = temp.path().join("reviewer.toml");
+    let _config_guard = crate::tests::isolate_reviewer_config();
     std::fs::write(&config, "[provider]\napi_key_env = \"TUI_TEST_KEY\"\n").unwrap();
     let mut app = App::new(
         &repo,

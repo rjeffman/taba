@@ -642,7 +642,7 @@ impl Config {
 
 /// The user-global configuration file, when present.
 fn global_config_file() -> Option<PathBuf> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     if let Some(path) = GLOBAL_CONFIG_FILE_OVERRIDE.lock().unwrap().clone() {
         return path.is_file().then_some(path);
     }
@@ -669,11 +669,19 @@ fn parse_config_file(path: &Path) -> anyhow::Result<ConfigFile> {
     })
 }
 
-#[cfg(test)]
-pub(crate) static GLOBAL_CONFIG_FILE_OVERRIDE: std::sync::Mutex<Option<PathBuf>> =
+/// Test-only global-config slot override: when set (under `cfg(test)`
+/// or the `test-util` feature), [`Config::load`] reads this path
+/// instead of `~/.config/reviewer/reviewer.toml`, so test suites can
+/// isolate themselves from the user's real global configuration.
+#[cfg(any(test, feature = "test-util"))]
+pub static GLOBAL_CONFIG_FILE_OVERRIDE: std::sync::Mutex<Option<PathBuf>> =
     std::sync::Mutex::new(None);
-#[cfg(test)]
-pub(crate) static CONFIG_LOAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Test-only serialization for config loading: hold this lock while
+/// the global-config override (or the process working directory) is
+/// mutated, so concurrent tests cannot observe each other's isolation.
+#[cfg(any(test, feature = "test-util"))]
+pub static CONFIG_LOAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests;
