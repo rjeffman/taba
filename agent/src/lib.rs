@@ -18,7 +18,7 @@ pub mod skills;
 pub mod synthesis;
 
 pub use agents::{AgentDefinition, AgentRunOutcome, AgentStats, registry};
-pub use config::{Config, LimitsConfig, Pricing, PricingConfig, ProfileSelection};
+pub use config::{Config, GithubConfig, LimitsConfig, Pricing, PricingConfig, ProfileSelection};
 pub use context::{RepoContext, Toolchain};
 pub use diff::{FileDiff, Hunk, parse_unified_diff};
 pub use llm::{LlmClient, LlmConfig, LlmError, LlmOutput};

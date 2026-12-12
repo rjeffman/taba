@@ -404,6 +404,9 @@ struct PrData {
     review_comments: HashMap<String, Vec<PrReviewComment>>,
     review_comment_counts: HashMap<String, usize>,
     client: reqwest::blocking::Client,
+    /// GitHub API token used for this fetch, replayed by the
+    /// checkout materialization's `git fetch`. Never rendered.
+    pub(crate) github_token: Option<String>,
 }
 
 struct PrCommit {
@@ -858,11 +861,14 @@ impl App {
             .items
             .get(selector.selected)
             .context("invalid pull-request selection")?;
-        let pr = fetch_pr_data(&PrSpec {
-            owner: selector.owner,
-            repository: selector.repository,
-            number: item.number,
-        })?;
+        let pr = fetch_pr_data(
+            &PrSpec {
+                owner: selector.owner,
+                repository: selector.repository,
+                number: item.number,
+            },
+            self.github_token().as_deref(),
+        )?;
         self.pr = Some(pr);
         self.rebuild_entries(repo)?;
         self.restore_cached_review(repo);
@@ -889,8 +895,15 @@ impl App {
             repository: pr.repository.clone(),
             number: pr.number,
         };
-        let fresh = fetch_pr_data(&spec)?;
+        let fresh = fetch_pr_data(&spec, self.github_token().as_deref())?;
         Ok(self.apply_pr_refresh(repo, fresh))
+    }
+
+    /// The GitHub API token for this session, resolved once from the
+    /// governing reviewer configuration ([github] token_env, or
+    /// GITHUB_TOKEN). Anonymous when unset.
+    fn github_token(&self) -> Option<String> {
+        github_token(self.config_path.as_deref(), self.profile.name())
     }
 
     /// Install a freshly fetched pull request: rebuild the commit
@@ -2456,12 +2469,44 @@ fn parse_pr_spec(owner: &RepoSpec, value: &str) -> Result<PrSpec> {
     })
 }
 
-fn fetch_pull_requests_by_label(repo: &RepoSpec, label: &str) -> Result<Vec<PrSummary>> {
-    let client = reqwest::blocking::Client::builder()
+/// Resolve the GitHub API token from the reviewer configuration that
+/// governs this run (`--config`/`--profile` honored): the environment
+/// variable named by `[github] token_env`, `REVIEWER_GITHUB_TOKEN_ENV`,
+/// or `GITHUB_TOKEN`. Anonymous when none is set. A broken
+/// configuration degrades to anonymous access: GitHub data still
+/// loads, and the review reports the configuration error later when
+/// the provider is resolved.
+fn github_token(config_path: Option<&Path>, profile: Option<&str>) -> Option<String> {
+    reviewer::Config::load(config_path, profile)
+        .ok()
+        .and_then(|config| config.github_token())
+}
+
+/// GitHub API client: `taba` user agent, 20 s timeout, and a bearer
+/// token when one is configured.
+fn github_client(token: Option<&str>) -> Result<reqwest::blocking::Client> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(token) = token {
+        // A malformed token must fail loudly, not silently deauthenticate
+        // the request into rate-limited anonymous access.
+        let value = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+            .context("could not build the GitHub Authorization header (invalid token)")?;
+        headers.insert(reqwest::header::AUTHORIZATION, value);
+    }
+    reqwest::blocking::Client::builder()
         .user_agent("taba")
+        .default_headers(headers)
         .timeout(Duration::from_secs(20))
         .build()
-        .context("could not initialize the GitHub API client")?;
+        .context("could not initialize the GitHub API client")
+}
+
+fn fetch_pull_requests_by_label(
+    repo: &RepoSpec,
+    label: &str,
+    token: Option<&str>,
+) -> Result<Vec<PrSummary>> {
+    let client = github_client(token)?;
     let mut results = Vec::new();
     let mut page = 1_u32;
     loop {
@@ -2519,12 +2564,8 @@ fn fetch_pull_requests_by_label(repo: &RepoSpec, label: &str) -> Result<Vec<PrSu
     Ok(results)
 }
 
-fn fetch_pr_data(spec: &PrSpec) -> Result<PrData> {
-    let client = reqwest::blocking::Client::builder()
-        .user_agent("taba")
-        .timeout(Duration::from_secs(20))
-        .build()
-        .context("could not initialize the GitHub API client")?;
+fn fetch_pr_data(spec: &PrSpec, token: Option<&str>) -> Result<PrData> {
+    let client = github_client(token)?;
     let base_url = format!(
         "https://api.github.com/repos/{}/{}/pulls/{}",
         spec.owner, spec.repository, spec.number
@@ -2662,6 +2703,7 @@ fn fetch_pr_data(spec: &PrSpec) -> Result<PrData> {
         review_comments,
         review_comment_counts,
         client,
+        github_token: token.map(str::to_owned),
     })
 }
 
@@ -4497,12 +4539,13 @@ fn run(repo: &Repository, launch: &LaunchOptions) -> Result<()> {
     match launch.pr_spec.clone() {
         Some((repo_spec, Some(number), None)) => {
             let spec = parse_pr_spec(&repo_spec, &number.to_string())?;
-            app.pr = Some(fetch_pr_data(&spec)?);
+            app.pr = Some(fetch_pr_data(&spec, app.github_token().as_deref())?);
             app.rebuild_entries(repo)?;
             app.restore_cached_review(repo);
         }
         Some((repo_spec, None, Some(label))) => {
-            let items = fetch_pull_requests_by_label(&repo_spec, &label)?;
+            let items =
+                fetch_pull_requests_by_label(&repo_spec, &label, app.github_token().as_deref())?;
             if !items.is_empty() {
                 app.open_selector(repo_spec, label, items);
             }

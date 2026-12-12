@@ -638,3 +638,90 @@ provider = { default_model = "fast-model" }
     assert_eq!(config.default_model.as_deref(), Some("fast-model"));
     assert_eq!(config.base_url.as_deref(), Some("https://global.test/v1"));
 }
+
+#[test]
+fn github_token_env_is_named_by_config_or_defaults_to_github_token() {
+    let _guard = isolate_global_config();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reviewer.toml");
+
+    // No [github] section: GITHUB_TOKEN is the variable consulted.
+    std::fs::write(&path, "").unwrap();
+    let config = Config::load(Some(&path), None).unwrap();
+    assert_eq!(config.github_token_env, None);
+    unsafe {
+        std::env::set_var("GITHUB_TOKEN", "gh-default");
+    }
+    assert_eq!(config.github_token().as_deref(), Some("gh-default"));
+    unsafe {
+        std::env::remove_var("GITHUB_TOKEN");
+    }
+    assert_eq!(config.github_token(), None);
+
+    // [github] token_env names a different variable.
+    std::fs::write(&path, "[github]\ntoken_env = \"TABA_GH_TEST_KEY\"\n").unwrap();
+    let config = Config::load(Some(&path), None).unwrap();
+    assert_eq!(config.github_token_env.as_deref(), Some("TABA_GH_TEST_KEY"));
+    unsafe {
+        std::env::set_var("TABA_GH_TEST_KEY", "gh-custom");
+    }
+    assert_eq!(config.github_token().as_deref(), Some("gh-custom"));
+    // An unset GITHUB_TOKEN does not matter when another name is given.
+    assert!(std::env::var("GITHUB_TOKEN").is_err());
+    unsafe {
+        std::env::remove_var("TABA_GH_TEST_KEY");
+    }
+    assert_eq!(config.github_token(), None);
+}
+
+#[test]
+fn reviewer_github_token_env_overrides_the_variable_name() {
+    let _guard = isolate_global_config();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reviewer.toml");
+    std::fs::write(&path, "[github]\ntoken_env = \"TABA_GH_FILE_KEY\"\n").unwrap();
+    unsafe {
+        std::env::set_var("REVIEWER_GITHUB_TOKEN_ENV", "TABA_GH_OVERRIDE_KEY");
+        std::env::set_var("TABA_GH_OVERRIDE_KEY", "gh-overridden");
+    }
+    let config = Config::load(Some(&path), None).unwrap();
+    assert_eq!(
+        config.github_token_env.as_deref(),
+        Some("TABA_GH_OVERRIDE_KEY")
+    );
+    assert_eq!(config.github_token().as_deref(), Some("gh-overridden"));
+    unsafe {
+        std::env::remove_var("REVIEWER_GITHUB_TOKEN_ENV");
+        std::env::remove_var("TABA_GH_OVERRIDE_KEY");
+    }
+    // The env override wins over the file's name for the duration of
+    // the load; cleanup was done above while the vars were still set.
+}
+
+#[test]
+fn github_section_replaces_global_whole_and_merges_over_base() {
+    let _guard = isolate_global_config();
+    let global = tempfile::tempdir().unwrap();
+    let global_path = global.path().join("reviewer.toml");
+    std::fs::write(&global_path, "[github]\ntoken_env = \"GLOBAL_GH_KEY\"\n").unwrap();
+    crate::config::GLOBAL_CONFIG_FILE_OVERRIDE
+        .lock()
+        .unwrap()
+        .replace(global_path.clone());
+
+    // A project file without [github] inherits the global section.
+    let project = tempfile::tempdir().unwrap();
+    let project_path = project.path().join("reviewer.toml");
+    std::fs::write(&project_path, "").unwrap();
+    let config = Config::load(Some(&project_path), None).unwrap();
+    assert_eq!(
+        config.github_token_env.as_deref(),
+        Some("GLOBAL_GH_KEY"),
+        "an empty project file keeps the global [github]"
+    );
+
+    crate::config::GLOBAL_CONFIG_FILE_OVERRIDE
+        .lock()
+        .unwrap()
+        .take();
+}

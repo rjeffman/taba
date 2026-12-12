@@ -11,8 +11,18 @@ repository path, and `ReviewMode::PullRequest { base, head }`.
 ## Endpoints
 
 All clients are `reqwest::blocking` with user-agent `taba`, a 20 s
-timeout, and no auth header (public PRs only; subject to GitHub's
-anonymous rate limits):
+timeout, and — when a GitHub token is configured — an
+`Authorization: Bearer` header on every request. The token is named,
+never stored: `[github] token_env` in `reviewer.toml`
+(`REVIEWER_GITHUB_TOKEN_ENV` overrides the name; `GITHUB_TOKEN` is
+the default), resolved from the reviewer configuration that governs
+the run (`--config`/`--profile` honored). Anonymous access without a
+token remains supported (public PRs only; subject to GitHub's
+anonymous rate limits), and a broken configuration degrades to
+anonymous access: the review reports the configuration error when
+the provider is resolved. The PR-head `git fetch` authenticates with
+the same token as `x-access:<token>` credentials, so private
+repositories work end to end:
 
 - PR detail: `GET api.github.com/repos/{owner}/{repo}/pulls/{n}`
 - Commits: `GET …/pulls/{n}/commits` (reversed to oldest-first)

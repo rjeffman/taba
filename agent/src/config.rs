@@ -343,6 +343,19 @@ pub struct SkillsConfig {
     pub directories: Vec<PathBuf>,
 }
 
+/// GitHub API access settings. The token itself is never stored in
+/// configuration: `token_env` names the environment variable holding
+/// it, exactly like `provider.api_key_env`.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct GithubConfig {
+    /// Name of the environment variable holding the GitHub token
+    /// (e.g. `GH_TOKEN`). Unset or empty means anonymous access,
+    /// subject to GitHub's rate limits. When the whole `[github]`
+    /// section is absent, taba still checks `GITHUB_TOKEN`.
+    pub token_env: Option<String>,
+}
+
 /// A named provider/roles profile selected with `--profile NAME`.
 /// Profile fields merge over their base counterparts (set fields win,
 /// unset fields inherit).
@@ -395,6 +408,9 @@ pub struct ConfigFile {
     /// Skill discovery: directories scanned for skill folders.
     #[serde(default)]
     pub skills: Option<SkillsConfig>,
+    /// GitHub API access; `[github]` replaces the global section whole.
+    #[serde(default)]
+    pub github: Option<GithubConfig>,
 }
 
 impl ConfigFile {
@@ -435,6 +451,7 @@ impl ConfigFile {
                 pricing
             },
             skills: self.skills.or_else(|| base.skills.clone()),
+            github: self.github.or_else(|| base.github.clone()),
         }
     }
 }
@@ -480,6 +497,10 @@ pub struct Config {
     pub pricing: Pricing,
     /// Skill discovery: directories scanned for skill folders.
     pub skills: SkillsConfig,
+    /// Name of the environment variable holding the GitHub API token
+    /// ([github] token_env; `GITHUB_TOKEN` when unset). Empty access
+    /// is anonymous when the variable is missing or empty.
+    pub github_token_env: Option<String>,
     /// Path of the overlay file (`-c` or project), else the global
     /// file; for metadata.
     pub source: Option<PathBuf>,
@@ -502,6 +523,7 @@ impl Default for Config {
             agents: std::collections::BTreeMap::new(),
             pricing: Pricing::new(),
             skills: SkillsConfig::default(),
+            github_token_env: None,
             active_profile: None,
             available_profiles: Vec::new(),
             source: None,
@@ -611,6 +633,7 @@ impl Config {
             agents: file.agents,
             pricing: file.pricing,
             skills: file.skills.unwrap_or_default(),
+            github_token_env: file.github.and_then(|g| g.token_env),
             source: None,
         }
     }
@@ -624,6 +647,7 @@ impl Config {
                 "REVIEWER_API_KEY_ACCOUNT",
                 &mut self.api_key_keyring_account,
             ),
+            ("REVIEWER_GITHUB_TOKEN_ENV", &mut self.github_token_env),
         ] {
             if let Ok(v) = std::env::var(var)
                 && !v.is_empty()
@@ -637,6 +661,15 @@ impl Config {
             self.specialist_model = Some(v.clone());
             self.synthesizer_model = Some(v);
         }
+    }
+
+    /// The GitHub API token, when configured: the environment variable
+    /// named by `[github] token_env` / `REVIEWER_GITHUB_TOKEN_ENV`, or
+    /// `GITHUB_TOKEN` when neither names one. `None` means anonymous
+    /// access (public data, subject to GitHub's rate limits).
+    pub fn github_token(&self) -> Option<String> {
+        let var = self.github_token_env.as_deref().unwrap_or("GITHUB_TOKEN");
+        std::env::var(var).ok().filter(|token| !token.is_empty())
     }
 }
 

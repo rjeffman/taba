@@ -1054,6 +1054,7 @@ fn save_report_in_pr_mode_tags_pr_number_and_head() {
         review_comments: Default::default(),
         review_comment_counts: Default::default(),
         client: reqwest::blocking::Client::new(),
+        github_token: None,
     };
     let mut app = App::new(&repo, Some(pr), &LaunchOptions::default()).unwrap();
     app.review.status = ReviewStatus::Finished;
@@ -1091,6 +1092,7 @@ fn pr_diff_headers_wrap_github_patches() {
         review_comments: Default::default(),
         review_comment_counts: Default::default(),
         client,
+        github_token: None,
     };
     let diff = pr_unified_diff(&pr).unwrap();
     let files = reviewer::parse_unified_diff(&diff).unwrap();
@@ -1177,6 +1179,7 @@ fn materialize_checkout_fetches_pr_head_and_base() {
         number: 7,
         base_branch: Some("main".to_owned()),
         head_sha: head.clone(),
+        github_token: None,
     };
     let path = materialize_checkout(&spec, &work_repo, &cache_home).unwrap();
 
@@ -1216,6 +1219,7 @@ fn materialize_checkout_reuses_and_resets_cached_tree() {
         number: 7,
         base_branch: None,
         head_sha: head.clone(),
+        github_token: None,
     };
     let first = materialize_checkout(&spec, &work_repo, &cache_home).unwrap();
 
@@ -1263,6 +1267,7 @@ fn checkout_spec_from_pr_builds_github_url() {
         review_comments: Default::default(),
         review_comment_counts: Default::default(),
         client,
+        github_token: None,
     };
     let spec = CheckoutSpec::from_pr(&pr);
     assert_eq!(spec.fetch_url, "https://github.com/o/r.git");
@@ -1312,6 +1317,7 @@ fn auto_review_with_cached_pr_review_asks_confirmation() {
         review_comments: Default::default(),
         review_comment_counts: Default::default(),
         client: reqwest::blocking::Client::new(),
+        github_token: None,
     };
     let key = review_cache_key(&repo, Some(&pr));
     assert!(key.starts_with("pr-"), "PR reviews key by head sha: {key}");

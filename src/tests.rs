@@ -128,6 +128,7 @@ fn review_comment_lines_are_marked_on_the_matching_side() {
         review_comments: HashMap::new(),
         review_comment_counts: HashMap::new(),
         client: reqwest::blocking::Client::new(),
+        github_token: None,
     };
     mark_pr_comments(&mut rows, "src/file.rs", "head", &pr);
     assert!(rows[0].original_has_comment);
@@ -472,6 +473,7 @@ fn worktree_entries_precede_history_and_selection_updates_details() {
                 2,
             )]),
             client: reqwest::blocking::Client::new(),
+            github_token: None,
         }),
         &LaunchOptions::default(),
     )
@@ -636,6 +638,7 @@ fn r_refreshes_pr_updates_entries_and_keeps_prompt() {
         review_comments: Default::default(),
         review_comment_counts: Default::default(),
         client: reqwest::blocking::Client::new(),
+        github_token: None,
     };
     let old_head = "1111111111111111111111111111111111111111".to_owned();
     let new_head = "2222222222222222222222222222222222222222".to_owned();
@@ -1581,6 +1584,7 @@ fn pr_snapshot_maps_fields_and_sorts_review_threads() {
         ]),
         review_comment_counts: HashMap::new(),
         client: reqwest::blocking::Client::new(),
+        github_token: None,
     };
 
     let snapshot = pr_snapshot(&pr);
@@ -1820,6 +1824,7 @@ fn worktree_poll_is_inert_while_a_modal_is_open_or_in_pr_mode() {
         review_comments: HashMap::new(),
         review_comment_counts: HashMap::new(),
         client: reqwest::blocking::Client::new(),
+        github_token: None,
     });
     fs::write(
         temp2.0.join("tracked.txt"),

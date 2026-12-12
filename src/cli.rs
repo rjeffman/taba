@@ -28,7 +28,8 @@ use git2::Repository;
 use reviewer::cli as headless;
 
 use crate::{
-    LaunchOptions, PrData, PrSpec, RepoSpec, fetch_pr_data, parse_repo_spec, pr_snapshot,
+    LaunchOptions, PrData, PrSpec, RepoSpec, fetch_pr_data, github_token, parse_repo_spec,
+    pr_snapshot,
     review::{materialize_pr_checkout, pr_unified_diff, worktree_unified_diff},
     run,
 };
@@ -629,11 +630,15 @@ fn headless_target(repo: &Repository, args: &TabaArgs) -> Result<HeadlessTarget,
             .map_err(HeadlessFailure::invalid);
     }
     if let (Some(spec), Some(number)) = (&args.repo_spec, args.pr_number) {
-        let pr = fetch_pr_data(&PrSpec {
-            owner: spec.owner.clone(),
-            repository: spec.repository.clone(),
-            number,
-        })
+        let token = github_token(args.config.as_deref(), args.profile.as_deref());
+        let pr = fetch_pr_data(
+            &PrSpec {
+                owner: spec.owner.clone(),
+                repository: spec.repository.clone(),
+                number,
+            },
+            token.as_deref(),
+        )
         .map_err(|err| {
             HeadlessFailure::runtime(format!("could not fetch pull request #{number}: {err:#}"))
         })?;

@@ -1176,6 +1176,8 @@ pub(crate) struct CheckoutSpec {
     pub number: u64,
     pub base_branch: Option<String>,
     pub head_sha: String,
+    /// GitHub API token; `None` fetches anonymously.
+    pub github_token: Option<String>,
 }
 
 impl CheckoutSpec {
@@ -1185,6 +1187,7 @@ impl CheckoutSpec {
             number: pr.number,
             base_branch: pr.base_branch.clone(),
             head_sha: pr.head_sha.clone(),
+            github_token: pr.github_token.clone(),
         }
     }
 }
@@ -1245,6 +1248,7 @@ fn materialize_checkout(spec: &CheckoutSpec, source: &Repository, root: &Path) -
         &cloned,
         &spec.fetch_url,
         &format!("refs/pull/{}/head", spec.number),
+        spec.github_token.as_deref(),
     ) {
         fetch_error = Some(err);
     }
@@ -1267,7 +1271,12 @@ fn materialize_checkout(spec: &CheckoutSpec, source: &Repository, root: &Path) -
     // branch may be gone, and the local clone may already have it) so
     // scripts can diff `base..head`.
     if let Some(branch) = &spec.base_branch {
-        let _ = fetch_ref(&cloned, &spec.fetch_url, &format!("refs/heads/{branch}"));
+        let _ = fetch_ref(
+            &cloned,
+            &spec.fetch_url,
+            &format!("refs/heads/{branch}"),
+            spec.github_token.as_deref(),
+        );
     }
 
     cloned
@@ -1306,11 +1315,21 @@ fn reset_cached_checkout(path: &Path, head_sha: &str) -> Result<()> {
 }
 
 /// Fetch one refspec from `url` into the repository's object store,
-/// downloading no tags.
-fn fetch_ref(repo: &Repository, url: &str, refspec: &str) -> Result<()> {
+/// downloading no tags. With `token`, authenticate to GitHub the way
+/// its HTTPS git endpoint expects: username `x-access`, the token as
+/// the password. Anonymous when `token` is `None` (public data).
+fn fetch_ref(repo: &Repository, url: &str, refspec: &str, token: Option<&str>) -> Result<()> {
     let mut remote = repo.remote_anonymous(url)?;
     let mut options = git2::FetchOptions::new();
     options.download_tags(git2::AutotagOption::None);
+    if let Some(token) = token {
+        let token = token.to_owned();
+        let mut callbacks = git2::RemoteCallbacks::new();
+        callbacks.credentials(move |_url, _user_from_url, _allowed| {
+            git2::Cred::userpass_plaintext("x-access", &token)
+        });
+        options.remote_callbacks(callbacks);
+    }
     remote.fetch(&[refspec], Some(&mut options), None)?;
     Ok(())
 }
