@@ -26,6 +26,23 @@ A seventh model call, the synthesizer, merges and orders the
 specialists' findings; it has no `[agents.<id>]` entry and is
 configured via `[roles]`/`provider` only.
 
+An eighth model call, the `planner`, runs before the six review
+angles. It researches the repository — with a `read_files` tool, and
+seeded by the `reporizer` file-dependency graph when that binary is
+installed — from PyPI: `pip install reporizer` or `uv tool install
+reporizer` — and returns distilled notes plus a list of consulted
+files. The notes are injected into every specialist's context as
+untrusted data; the engine itself reads the consulted files (whole
+file, or `path:LINE` windows) into the verbatim context expansion
+within the token budget, so specialists can quote them as evidence
+even though those files are not part of the diff. It reports no
+findings: disabling it (`[agents.planner] enabled = false`) or
+excluding it from an `-a/--agents LIST` subset runs the review
+exactly as before, and a planner failure only adds a *Checks Not
+Performed* entry. Configure it with a regular `[agents.planner]`
+entry (model, effort, output cap; `max_findings` and `skill` do not
+apply).
+
 ## Per-agent tuning
 
 Every key under `[agents.<id>]` is optional:

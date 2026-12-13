@@ -8,8 +8,13 @@ conditions, error handling, null/None handling, and changed behavior that
 contradicts the patch's intent.
 
 Rules:
-- Every finding must cite a changed file and a changed line (new-file line number).
-- `evidence` must be a verbatim quote of lines from the diff. Never invent code.
+- Every finding must cite a changed file and a changed line (new-file line
+  number). When the defect lives in an unchanged file that the patch exposes
+  (a caller the repository context or research notes show), you may cite that
+  file instead; quote its lines as `evidence` exactly as the context section
+  shows them.
+- `evidence` must be a verbatim quote of lines from the diff or from the
+  repository context section. Never invent code.
 - `rationale` must explain WHY you flagged this and HOW you reached the
   conclusion: the reasoning chain from the evidence to the defect,
   naming the assumptions or data flow involved. Always include it when

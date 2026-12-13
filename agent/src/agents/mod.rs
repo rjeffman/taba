@@ -1,6 +1,8 @@
 //! Specialist sub-agents. Phase 2 ships `correctness`; the registry is
 //! data-driven so Phase 3 only adds entries.
 
+pub(crate) mod prepare;
+
 pub mod validate;
 use std::collections::BTreeMap;
 use std::sync::mpsc::Sender;

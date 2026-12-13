@@ -121,7 +121,7 @@ const CLAIMS_MAX_COMMITS: usize = 50;
 /// `--- USER REVIEW INSTRUCTIONS ---`, `--- BEGIN/END FINDINGS ---`
 /// — which all begin with a column-0 hyphen run. Short runs (list
 /// bullets, `--`, prose dashes) and interior hyphens are untouched.
-fn neutralize_marker_lines(text: &str) -> String {
+pub(crate) fn neutralize_marker_lines(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for (index, line) in text.split('\n').enumerate() {
         if index > 0 {
@@ -363,6 +363,13 @@ pub enum ReviewEvent {
         expanded_files: usize,
         truncated_files: usize,
     },
+    /// The context-preparation (planner) agent started; it researches
+    /// the repository before the specialist fan-out.
+    PreparationStarted,
+    /// The context-preparation agent finished; `ok` is false when it
+    /// failed (the review proceeds without its notes and records the
+    /// gap under *Checks Not Performed*).
+    PreparationFinished { ok: bool },
     /// A specialist agent started.
     AgentStarted { agent: String },
     /// Live token usage for one completed LLM round of an agent;
@@ -627,6 +634,19 @@ fn run_review_default(
         LlmClient::new(synth_config, api_key.clone())?,
     );
 
+    // The context-preparation (planner) agent runs before the
+    // specialists; a client is added whenever it is enabled, and the
+    // pipeline decides the rest (`--agents` subsets, plan config).
+    let planner_enabled =
+        agents::prepare::planner_wanted(&request.config.agents, request.agents.as_deref());
+    if planner_enabled {
+        let config = specialist_config(&request.config, &llm_config, agents::prepare::PLANNER_ID);
+        clients.insert(
+            agents::prepare::PLANNER_ID.to_owned(),
+            LlmClient::new(config, api_key.clone())?,
+        );
+    }
+
     let mut outcome = run_review_with_clients(request, clients, events)?;
     outcome.manifest.provider.api_key_used = api_key.is_some();
     Ok(outcome)
@@ -683,13 +703,87 @@ fn run_review_with_clients_inner(
     if let Some(tx) = events {
         tx.send(ReviewEvent::ContextStarted)?;
     }
-    let context = context::RepoContext::build(
+
+    // Preparation step: the planner agent researches the repository
+    // (optionally seeded by reporizer's file-dependency graph) and
+    // runs while the context phase is open — before the fan-out, so
+    // its consulted files can be surfaced as verbatim context.
+    // Failures degrade to a recorded gap, never a failed review.
+    // Enabled by default; `[agents.planner] enabled = false` skips
+    // it, and a `--agents` subset that does not name the planner
+    // skips it too.
+    let mut planner_notes = String::new();
+    let mut consulted_files: Vec<String> = Vec::new();
+    let mut planner_stats: Option<agents::AgentStats> = None;
+    let planner_wanted =
+        agents::prepare::planner_wanted(&request.config.agents, request.agents.as_deref());
+    let planner_client = clients.get(agents::prepare::PLANNER_ID);
+    let planner_enabled = planner_wanted && planner_client.is_some();
+    let mut preparation_note = String::new();
+    if planner_enabled {
+        if let Some(tx) = events {
+            tx.send(ReviewEvent::PreparationStarted)?;
+        }
+        let client = planner_client.expect("checked above");
+        let graph = agents::prepare::reporizer_graph(&request.repository);
+        let user_message =
+            agents::prepare::build_planner_message(&request.diff_text, &files, &graph);
+        match agents::prepare::run_planner(
+            client,
+            include_str!("../prompts/planner.md"),
+            &user_message,
+            &request.repository,
+            events,
+        ) {
+            Ok(agents::prepare::PreparationOutcome {
+                notes,
+                files,
+                stats,
+            }) => {
+                planner_notes = notes;
+                consulted_files = files;
+                planner_stats = Some(stats);
+                if let Some(tx) = events {
+                    tx.send(ReviewEvent::PreparationFinished { ok: true })?;
+                }
+            }
+            Err(err) => {
+                preparation_note = format!("Context preparation (planner agent) failed: {err:#}.",);
+                if let Some(tx) = events {
+                    tx.send(ReviewEvent::PreparationFinished { ok: false })?;
+                }
+            }
+        }
+    } else if planner_client.is_some() {
+        // A planner could run but the user disabled it (config) or
+        // narrowed it out (-a/--agents): record the gap; without a
+        // planner client the review is exactly the pre-planner
+        // pipeline and says nothing.
+        preparation_note = "Context preparation (planner agent) did not run in this \
+             review."
+            .to_owned();
+    }
+
+    let mut context = context::RepoContext::build(
         &request.repository,
         &files,
         request.config.limits.context_expansion_lines,
         request.config.limits.max_diff_tokens.unwrap_or(60_000) as usize,
         request.diff_text.len(),
     );
+    // The planner's consulted files join the verbatim expansion
+    // channel — engine-read within the same budget, so specialists
+    // can quote them as evidence.
+    if !consulted_files.is_empty() {
+        let changed_paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
+        context.add_consulted_files(
+            &request.repository,
+            &consulted_files,
+            &changed_paths,
+            request.config.limits.context_expansion_lines,
+        );
+    }
+    context.planner_notes = planner_notes;
     if let Some(tx) = events {
         tx.send(ReviewEvent::ContextFinished {
             expanded_files: context.expansion.len(),
@@ -828,6 +922,9 @@ fn run_review_with_clients_inner(
         events,
     )?;
     merged.clear();
+    if let Some(stats) = planner_stats.take() {
+        agent_stats.push(stats);
+    }
     agent_stats.push(synthesis_outcome.stats.clone());
 
     let min_confidence = request.config.limits.min_question_confidence;
@@ -853,6 +950,9 @@ fn run_review_with_clients_inner(
         .push("Repository contents were not inspected (diff-only review).".to_owned());
     for check in context.checks_not_performed() {
         report.checks_not_performed.push(check);
+    }
+    if !preparation_note.is_empty() {
+        report.checks_not_performed.push(preparation_note);
     }
     for def in registry() {
         if !defs.iter().any(|d| d.id == def.id) {

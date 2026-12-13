@@ -98,7 +98,7 @@ enabled` (default true) intersected with the request's agent
 subset (`-a/--agents`); an empty selection fails before any client
 is built. The `[roles] specialist`/`synthesizer` models and
 `provider.default_model` set per-client models. The `planner` role
-key is reserved: no pipeline stage consumes it today.
+key sets the context-preparation agent's model the same way.
 
 ## JSON mode and tools
 

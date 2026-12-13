@@ -104,6 +104,11 @@ pub struct ReviewState {
     agent_tool_calls: BTreeMap<String, u32>,
     /// Preflight script currently running: (agent: script, started).
     preflight_running: Option<(String, Instant)>,
+    /// Context-preparation (planner) phase: None before/after, Some(ok)
+    /// once finished.
+    preparation: Option<bool>,
+    /// When the context-preparation agent started, for elapsed display.
+    preparation_start: Option<Instant>,
     /// Finished preflight scripts: (agent: script, ok, seconds, result).
     preflight_done: Vec<(String, bool, u64, String)>,
     /// Agents whose current LLM round has returned and whose output is
@@ -172,6 +177,8 @@ impl ReviewState {
         self.agent_round_done.clear();
         self.agent_tool_calls.clear();
         self.preflight_running = None;
+        self.preparation = None;
+        self.preparation_start = None;
         self.preflight_done.clear();
         self.enabled_agents = enabled_agents;
         self.scope_files = 0;
@@ -214,6 +221,13 @@ impl ReviewState {
                         }
                         ReviewEvent::ContextStarted => {
                             self.context_running = true;
+                        }
+                        ReviewEvent::PreparationStarted => {
+                            self.preparation_start = Some(Instant::now());
+                        }
+                        ReviewEvent::PreparationFinished { ok } => {
+                            self.preparation_start = None;
+                            self.preparation = Some(*ok);
                         }
                         ReviewEvent::ContextFinished {
                             expanded_files,
@@ -443,6 +457,20 @@ impl ReviewState {
             out.push_str(&format!(
                 "✓ context          {expanded} file(s) expanded · {truncated} truncated\n\n"
             ));
+        }
+        if let Some(started) = self.preparation_start {
+            out.push_str(&format!(
+                "● preparation     researching repository context ({}s)…\n\n",
+                started.elapsed().as_secs()
+            ));
+        } else if let Some(ok) = self.preparation {
+            let mark = if ok { "✓" } else { "✗" };
+            let outcome = if ok {
+                "done"
+            } else {
+                "failed; continuing without it"
+            };
+            out.push_str(&format!("{mark} preparation     {outcome}\n\n"));
         }
         if let Some((label, started)) = &self.preflight_running {
             out.push_str(&format!(

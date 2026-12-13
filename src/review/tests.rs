@@ -146,6 +146,48 @@ fn finding_signature(outcome: &reviewer::ReviewOutcome) -> Vec<(String, u32, Str
 }
 
 #[test]
+fn progress_modal_shows_preparation_phase() {
+    let (_temp, repo) = test_repo();
+    let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.review
+        .begin("WORKING TREE".to_owned(), Vec::new(), None, receiver);
+
+    // While the planner researches the repository, the modal shows
+    // it as a running phase; once it finishes, its outcome shows
+    // like the context line.
+    sender.send(ReviewEvent::PreparationStarted).unwrap();
+    app.poll_review();
+    let running = app.review.progress_message();
+    assert!(
+        running.contains("● preparation     researching repository context"),
+        "{running}"
+    );
+
+    sender
+        .send(ReviewEvent::PreparationFinished { ok: true })
+        .unwrap();
+    app.poll_review();
+    let done = app.review.progress_message();
+    assert!(done.contains("✓ preparation     done"), "{done}");
+
+    // A failed preparation is visible too: the review continues.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.review
+        .begin("WORKING TREE".to_owned(), Vec::new(), None, receiver);
+    sender.send(ReviewEvent::PreparationStarted).unwrap();
+    sender
+        .send(ReviewEvent::PreparationFinished { ok: false })
+        .unwrap();
+    app.poll_review();
+    let failed = app.review.progress_message();
+    assert!(
+        failed.contains("✗ preparation     failed; continuing without it"),
+        "{failed}"
+    );
+}
+
+#[test]
 fn progress_modal_shows_agent_stats_without_scrolling() {
     let (_temp, repo) = test_repo();
     let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();

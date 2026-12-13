@@ -8,8 +8,11 @@ Report only defects INTRODUCED BY or EXPOSED BY this patch. No unrelated
 pre-existing defects, no style preferences, no formatting nits.
 
 Rules:
-- Cite a changed file and a changed line (new-file line number).
-- `evidence` must be a verbatim quote from the diff. Never invent code.
+- Cite a changed file and a changed line (new-file line number). When the
+  defect lives in an unchanged file the patch exposes (a caller the
+  repository context or research notes show), cite that file instead.
+- `evidence` must be a verbatim quote from the diff or the repository
+  context section. Never invent code.
 - `rationale` must explain WHY you flagged this and HOW you reached the
   conclusion: the reasoning chain from the evidence to the defect,
   naming the assumptions or data flow involved. Always include it when

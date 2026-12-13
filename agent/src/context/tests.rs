@@ -93,6 +93,88 @@ fn unsafe_paths_never_read_the_disk() {
 }
 
 #[test]
+fn consulted_files_expand_whole_files_and_anchors() {
+    let diff = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/valid.diff"),
+    )
+    .unwrap();
+    let files = parse(&diff);
+    let mut context = RepoContext::build(&fixture_repo(), &files, 5, 60_000, diff.len());
+    let changed: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
+    let (expanded, truncated) = context.add_consulted_files(
+        &fixture_repo(),
+        &["Cargo.toml".to_owned(), "src/example.c:6".to_owned()],
+        &changed,
+        2,
+    );
+    // Whole file reads; the anchor on an already-expanded changed
+    // file is skipped (the diff covers it).
+    assert_eq!((expanded, truncated), (1, 0));
+    assert_eq!(context.expansion.len(), 2);
+    assert_eq!(context.expansion[1].path, "Cargo.toml");
+    assert_eq!(context.expansion[1].lines.first().unwrap().line, 1);
+    assert_eq!(
+        context.expansion[1].lines.last().unwrap().text,
+        "version = \"0.1.0\""
+    );
+}
+
+#[test]
+fn consulted_window_anchor_respects_boundaries() {
+    let WindowRead::Read(window) =
+        read_file_window(&fixture_repo(), "src/example.c", Some(6), 2, 600)
+    else {
+        panic!("the anchored window must read")
+    };
+    assert_eq!(
+        window.lines.iter().map(|l| l.line).collect::<Vec<_>>(),
+        vec![4, 5, 6, 7, 8]
+    );
+    assert!(window.lines.iter().any(|l| l.text.contains("multiply")));
+    // Beyond-EOF anchors read nothing (stale citation).
+    assert!(matches!(
+        read_file_window(&fixture_repo(), "src/example.c", Some(500), 5, 600),
+        WindowRead::Unreadable
+    ));
+    // Empty files and missing files read nothing.
+    assert!(matches!(
+        read_file_window(&fixture_repo(), "nope.c", None, 5, 600),
+        WindowRead::Unreadable
+    ));
+    // Unsafe paths are rejected before disk access.
+    assert!(matches!(
+        read_file_window(&fixture_repo(), "../Cargo.toml", None, 5, 600),
+        WindowRead::Unreadable
+    ));
+}
+
+#[test]
+fn consulted_files_respect_the_budget() {
+    let diff = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/valid.diff"),
+    )
+    .unwrap();
+    let files = parse(&diff);
+    let mut context = RepoContext::build(&fixture_repo(), &files, 5, 60_000, diff.len());
+    let changed: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
+    // A budget too small for even the first consulted file: the file
+    // exists (so it is not a silent skip) but nothing of it fits —
+    // recorded as truncated.
+    context.remaining_budget_tokens = 2;
+    let (expanded, truncated) =
+        context.add_consulted_files(&fixture_repo(), &["Cargo.toml".to_owned()], &changed, 5);
+    assert_eq!((expanded, truncated), (0, 1));
+    assert!(
+        context
+            .truncated
+            .iter()
+            .any(|t| t.contains("(planner-consulted)")),
+        "{:?}",
+        context.truncated
+    );
+}
+
+#[test]
 fn missing_files_are_skipped_silently() {
     let diff = "--- a/nope.c\n+++ b/nope.c\n@@ -1,1 +1,1 @@\n-a\n+b\n";
     let files = parse(diff);

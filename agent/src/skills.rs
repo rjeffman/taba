@@ -186,7 +186,7 @@ impl ScriptDef {
 }
 
 /// Result of spawning and waiting for a script process.
-enum ProcessOutcome {
+pub(crate) enum ProcessOutcome {
     SpawnFailed(std::io::Error),
     WaitFailed(std::io::Error),
     TimedOut,
@@ -196,7 +196,7 @@ enum ProcessOutcome {
 /// Spawn `command` with `args` written to its stdin and wait up to
 /// `timeout` (killing the child at the deadline). Captures stdout and
 /// stderr.
-fn run_process(
+pub(crate) fn run_process(
     mut command: std::process::Command,
     args: &str,
     timeout: std::time::Duration,
@@ -256,7 +256,7 @@ fn read_all(pipe: Option<impl std::io::Read>) -> Vec<u8> {
 }
 
 /// Cap `text` at `max_bytes` on a char boundary, marking the cut.
-fn truncate_utf8(text: &mut String, max_bytes: usize) {
+pub(crate) fn truncate_utf8(text: &mut String, max_bytes: usize) {
     if text.len() <= max_bytes {
         return;
     }

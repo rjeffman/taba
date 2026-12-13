@@ -70,8 +70,8 @@ default_model = "local-model"
 # api_key_keyring_account = "api_key"
 
 # Per-role model overrides; each wins over provider.default_model.
-# `planner` is accepted but reserved: no pipeline stage consumes it
-# today.
+# `planner` is the context-preparation agent that runs before the
+# specialists.
 # [roles]
 # specialist  = { model = "specialist-model" }
 # synthesizer = { model = "synthesizer-model" }
@@ -118,6 +118,21 @@ preflight_timeout_secs = 3600
 # every key is optional. `correctness` is shown fully populated; the
 # other five follow the same pattern.
 # ---------------------------------------------------------------------------
+
+# The context-preparation planner. It runs BEFORE the six review
+# angles, researches the repository (with a read_files tool, seeded by
+# `reporizer`'s file-dependency graph when that binary is on PATH
+# — installable from PyPI, e.g. `pip install reporizer` or `uv tool
+# install reporizer`),
+# and returns distilled notes plus a list of consulted files. The
+# notes are injected into every specialist's context; the engine
+# itself reads the consulted files (whole file, or "path:LINE"
+# windows) into the verbatim context expansion within the token
+# budget, so specialists can quote them as evidence. When
+# enabled = false (or absent from an `-a/--agents LIST` subset) the
+# review runs exactly as before, diff plus hunk expansion only.
+[agents.planner]
+enabled = true
 
 [agents.correctness]
 # Run this agent at all. Default true. The `-a/--agents LIST` CLI

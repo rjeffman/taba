@@ -2079,3 +2079,294 @@ fn pr_json_available_to_skill_scripts() {
     assert_eq!(stats.preflight.len(), 1);
     assert_eq!(stats.preflight[0].result, "pr:unset");
 }
+
+#[test]
+fn planner_notes_reach_every_specialist_prompt() {
+    // The planner runs before the fan-out and its notes are injected
+    // into every specialist's user message as untrusted data.
+    let (mut clients, mut logs) = clients_for(&[], vec![synth_empty()]);
+    let (transport, log) = ScriptedTransport::new(vec![ok(
+        r#"{"agent":"planner","notes":"src/example.c is included by src/caller.c (line 3)."}"#,
+    )]);
+    clients.insert(
+        "planner".to_owned(),
+        LlmClient::with_transport(llm_config(), Box::new(transport)),
+    );
+    logs.insert("planner".to_owned(), log);
+    let (transport, log) = ScriptedTransport::new(vec![ok(&empty_json())]);
+    clients.insert(
+        "correctness".to_owned(),
+        LlmClient::with_transport(llm_config(), Box::new(transport)),
+    );
+    logs.insert("correctness".to_owned(), log);
+
+    let outcome = run_review_with_clients(&request(), clients, None).expect("review runs");
+    assert_eq!(outcome.report.verdict, ReviewVerdict::ApproveMerge);
+
+    // The specialist's user message carries the notes between
+    // engine-built markers.
+    let content = logs.get("correctness").unwrap().request(0)["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "user")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        content.contains("--- RESEARCH NOTES (produced by a preparation agent"),
+        "notes section must open with the framing line:\n{content}"
+    );
+    assert!(
+        content.contains("src/example.c is included by src/caller.c (line 3)."),
+        "the distilled notes must be verbatim:\n{content}"
+    );
+    assert!(content.contains("--- END RESEARCH NOTES ---"));
+
+    // The manifest records the planner as a run agent.
+    assert!(
+        outcome
+            .manifest
+            .agents
+            .iter()
+            .any(|stats| stats.id == "planner"),
+        "planner stats must be recorded"
+    );
+}
+
+#[test]
+fn planner_consulted_files_become_quotable_context() {
+    // The planner's `files` picks are engine-read into the expansion
+    // channel: specialists see the verbatim contents and can cite
+    // them as evidence for findings about unchanged files.
+    let (mut clients, mut logs) = clients_for(&[], vec![synth_empty()]);
+    let (transport, log) = ScriptedTransport::new(vec![ok(
+        r#"{"agent":"planner","notes":"the manifest pins the crate name",
+        "files":["Cargo.toml","src/example.c"]}"#,
+    )]);
+    clients.insert(
+        "planner".to_owned(),
+        LlmClient::with_transport(llm_config(), Box::new(transport)),
+    );
+    logs.insert("planner".to_owned(), log);
+    let finding = concat!(
+        r#"{"agent":"correctness","findings":[{"#,
+        r#""title":"Manifest advertises the wrong name","#,
+        r#""severity":"medium","confidence":"high","file":"Cargo.toml","line":3,"#,
+        r#""category":"caused-by-patch","rationale":"the manifest no longer matches","#,
+        r#""problem":"p","impact":"i","evidence":"name = \"example-fixture-repo\"","#,
+        r#""recommendation":"r"}]}"#
+    );
+    let (transport, log) = ScriptedTransport::new(vec![ok(finding)]);
+    clients.insert(
+        "correctness".to_owned(),
+        LlmClient::with_transport(llm_config(), Box::new(transport)),
+    );
+    logs.insert("correctness".to_owned(), log);
+    let final_finding = concat!(
+        r#"[{"title":"Manifest advertises the wrong name","#,
+        r#""severity":"medium","confidence":"high","file":"Cargo.toml","line":3,"#,
+        r#""category":"caused-by-patch","rationale":"the manifest no longer matches","#,
+        r#""problem":"p","impact":"i","evidence":"name = \"example-fixture-repo\"","#,
+        r#""recommendation":"r","sources":["correctness"]}]"#
+    );
+    let (transport, log) = ScriptedTransport::new(vec![ok(&synth_body(
+        final_finding,
+        "One confirmed finding about the consulted manifest.",
+    ))]);
+    clients.insert(
+        "synthesizer".to_owned(),
+        LlmClient::with_transport(llm_config(), Box::new(transport)),
+    );
+    logs.insert("synthesizer".to_owned(), log);
+
+    let outcome = run_review_with_clients(&request(), clients, None).expect("review runs");
+
+    // The specialist's user message carries the consulted file's
+    // verbatim contents inside the repository context section.
+    let content = logs.get("correctness").unwrap().request(0)["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "user")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        content.contains("name = \"example-fixture-repo\""),
+        "the consulted manifest must be verbatim in the prompt:\n{content}"
+    );
+
+    // The consulted-file evidence validates at both stages, so the
+    // finding survives synthesis and confirms — even though
+    // Cargo.toml is not in the diff.
+    assert!(
+        outcome
+            .report
+            .findings
+            .iter()
+            .any(|f| f.file == "Cargo.toml"),
+        "the indirectly-cited finding must confirm; findings: {:#?}\nquestions: {:#?}",
+        outcome.report.findings,
+        outcome.report.questions
+    );
+}
+
+#[test]
+fn planner_failure_degrades_to_a_recorded_gap() {
+    // A planner that cannot produce notes must not fail the review;
+    // the gap is recorded under *Checks Not Performed*.
+    let (mut clients, _logs) = clients_for(&[], vec![synth_empty()]);
+    let (transport, _log) = ScriptedTransport::new(vec![ok("not json at all")]);
+    clients.insert(
+        "planner".to_owned(),
+        LlmClient::with_transport(llm_config(), Box::new(transport)),
+    );
+    let (transport, _log) = ScriptedTransport::new(vec![ok(&empty_json())]);
+    clients.insert(
+        "correctness".to_owned(),
+        LlmClient::with_transport(llm_config(), Box::new(transport)),
+    );
+
+    let outcome = run_review_with_clients(&request(), clients, None).expect("review runs");
+    assert!(
+        outcome
+            .report
+            .checks_not_performed
+            .iter()
+            .any(|check| check.contains("planner agent) failed")),
+        "the failure must be recorded: {:?}",
+        outcome.report.checks_not_performed
+    );
+    // And no notes section is injected.
+}
+
+#[test]
+fn planner_disabled_by_config_skips_the_step() {
+    // `[agents.planner] enabled = false` restores the old pipeline:
+    // no planner call even when a client is present.
+    let mut config = Config::default();
+    config
+        .agents
+        .entry("planner".to_owned())
+        .or_default()
+        .enabled = Some(false);
+    let (mut clients, mut logs) = clients_for(&[], vec![synth_empty()]);
+    let (transport, log) = ScriptedTransport::new(vec![Step::Fail(LlmError::Network(
+        "must not be called".into(),
+    ))]);
+    clients.insert(
+        "planner".to_owned(),
+        LlmClient::with_transport(llm_config(), Box::new(transport)),
+    );
+    logs.insert("planner".to_owned(), log);
+    let (transport, _log) = ScriptedTransport::new(vec![ok(&empty_json())]);
+    clients.insert(
+        "correctness".to_owned(),
+        LlmClient::with_transport(llm_config(), Box::new(transport)),
+    );
+
+    let outcome = run_review_with_clients(
+        &reviewer::ReviewRequest {
+            config,
+            ..request()
+        },
+        clients,
+        None,
+    )
+    .expect("review runs");
+    assert_eq!(logs.get("planner").unwrap().request_count(), 0);
+    assert!(
+        outcome
+            .report
+            .checks_not_performed
+            .iter()
+            .any(|check| check.contains("did not run")),
+        "the skip must be recorded: {:?}",
+        outcome.report.checks_not_performed
+    );
+}
+
+#[test]
+fn planner_absence_is_recorded_but_review_is_unchanged() {
+    // No planner client at all: exactly the pre-planner behavior —
+    // no preparation note in the report, no RESEARCH NOTES framing.
+    let (clients, logs) = clients_for(
+        &[("correctness", vec![ok(&empty_json())])],
+        vec![synth_empty()],
+    );
+    let outcome = run_review_with_clients(&request(), clients, None).expect("review runs");
+    assert!(
+        !outcome
+            .report
+            .checks_not_performed
+            .iter()
+            .any(|check| check.contains("planner") || check.contains("preparation")),
+        "no planner entry without a planner client or config: {:?}",
+        outcome.report.checks_not_performed
+    );
+    let content = logs.get("correctness").unwrap().request(0)["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "user")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!content.contains("RESEARCH NOTES"));
+}
+
+#[test]
+fn planner_reads_files_through_the_tool() {
+    // The planner may call read_files; a real file read populates the
+    // next tool message, and the planner's final notes flow as above.
+    let (mut clients, _logs) = clients_for(&[], vec![synth_empty()]);
+    let read_call = serde_json::json!({
+        "model": "test-model",
+        "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+            "content": null,
+            "tool_calls": [{
+                "id": "call-1",
+                "type": "function",
+                "function": {
+                    "name": "read_files",
+                    "arguments": "{\"paths\": \"src/example.c\"}"
+                }
+            }]
+        }}]
+    })
+    .to_string();
+    let (transport, log) = ScriptedTransport::new(vec![
+        Step::Ok(read_call.clone()),
+        ok(r#"{"agent":"planner","notes":"read it"}"#),
+    ]);
+    clients.insert(
+        "planner".to_owned(),
+        LlmClient::with_transport(llm_config(), Box::new(transport)),
+    );
+    let (transport, _log) = ScriptedTransport::new(vec![ok(&empty_json())]);
+    clients.insert(
+        "correctness".to_owned(),
+        LlmClient::with_transport(llm_config(), Box::new(transport)),
+    );
+
+    let outcome = run_review_with_clients(&request(), clients, None).expect("review runs");
+    assert!(
+        outcome
+            .manifest
+            .agents
+            .iter()
+            .any(|stats| stats.id == "planner"),
+        "planner must complete with notes"
+    );
+    // The second planner request carries the tool result message.
+    let second = log.request(1)["messages"].as_array().unwrap().clone();
+    assert!(
+        second.iter().any(|message| message["role"] == "tool"
+            && message["content"].as_str().unwrap().contains("int add(")),
+        "the read file content must flow back: {second:?}"
+    );
+}
