@@ -21,6 +21,11 @@ pub struct ContextSummary {
     pub toolchains: Vec<String>,
     pub expanded_files: usize,
     pub truncated_files: usize,
+    /// The expansion budget in approx tokens when model-aware
+    /// budgeting was active; `None` on the legacy `max_diff_tokens`
+    /// path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget_tokens: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]

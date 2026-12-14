@@ -37,6 +37,64 @@ fn token_counts_accept_k_and_m_suffixes() {
 }
 
 #[test]
+fn context_window_parses_and_prefers_agent_over_provider() {
+    let text = r#"
+[provider]
+base_url = "https://api.example.test/v1"
+context_window = "256K"
+
+[agents.correctness]
+context_window = "1M"
+
+[agents.planner]
+context_window = 0
+"#;
+    let file: ConfigFile = toml::from_str(text).unwrap();
+    let config = Config::from_file(file);
+    assert_eq!(config.provider_context_window, Some(256 * 1024));
+    assert_eq!(
+        config.agents["correctness"].context_window,
+        Some(1024 * 1024)
+    );
+    assert_eq!(config.agents["planner"].context_window, Some(0));
+
+    // Per-agent wins over the provider default; other agents fall
+    // back to it.
+    assert_eq!(config.context_window_for("correctness"), Some(1024 * 1024));
+    assert_eq!(config.context_window_for("security"), Some(256 * 1024));
+    // 0 is an explicit "off", not a missing value.
+    assert_eq!(config.context_window_for("planner"), Some(0));
+
+    // No window anywhere: the legacy path.
+    let config = Config::from_file(ConfigFile::default());
+    assert_eq!(config.provider_context_window, None);
+    assert_eq!(config.context_window_for("correctness"), None);
+}
+
+#[test]
+fn context_window_profiles_merge_with_base() {
+    let text = r#"
+[provider]
+base_url = "https://api.example.test/v1"
+context_window = "256K"
+
+[profiles.big]
+[profiles.big.provider]
+context_window = "1M"
+"#;
+    let file: ConfigFile = toml::from_str(text).unwrap();
+    let base = file.provider.clone().unwrap();
+    let profile_provider = file.profiles["big"].provider.clone().unwrap();
+    // Profile provider merges over the base provider, field by field.
+    let overlaid = profile_provider.merged_over(&base);
+    assert_eq!(overlaid.context_window, Some(1024 * 1024));
+    // Inheriting: a profile that sets nothing keeps the base window.
+    let empty = ProviderConfig::default();
+    let inherited = empty.merged_over(&base);
+    assert_eq!(inherited.context_window, Some(256 * 1024));
+}
+
+#[test]
 fn provider_reasoning_effort_is_parsed() {
     let text = r#"
 [provider]
@@ -82,7 +140,8 @@ fn partial_limits_section_keeps_defaults_for_unset_fields() {
     let config = Config::from_file(file);
     assert_eq!(config.limits.max_concurrency, 2);
     assert_eq!(config.limits.max_output_tokens, Some(16_384));
-    assert_eq!(config.limits.max_diff_tokens, Some(60_000));
+    // Expansion budget is auto-sized unless explicitly capped.
+    assert_eq!(config.limits.max_diff_tokens, None);
 }
 
 #[test]

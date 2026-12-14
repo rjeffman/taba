@@ -76,6 +76,12 @@ pub struct ProviderConfig {
     /// slower than free-form generation, and the pipeline already
     /// tolerates non-JSON replies, so set this to false there.
     pub json_mode: Option<bool>,
+    /// Context window of `default_model` in tokens, K and M suffixes
+    /// accepted (e.g. `context_window = "256K"`). Drives the expansion
+    /// budget: window - output cap - 10% reserve, minus the diff's
+    /// approx-token cost. `0` disables model-aware budgeting.
+    #[serde(default, deserialize_with = "de_token_count")]
+    pub context_window: Option<u32>,
     /// Name of the env var holding the API key. The key itself is never
     /// stored in config.
     pub api_key_env: Option<String>,
@@ -99,6 +105,7 @@ impl ProviderConfig {
                 .reasoning_effort
                 .or_else(|| base.reasoning_effort.clone()),
             json_mode: self.json_mode.or(base.json_mode),
+            context_window: self.context_window.or(base.context_window),
             api_key_env: self.api_key_env.or_else(|| base.api_key_env.clone()),
             api_key_keyring: self
                 .api_key_keyring
@@ -173,8 +180,11 @@ pub struct RawLimitsConfig {
     pub request_timeout_secs: Option<u64>,
     pub max_retries: Option<u32>,
     pub retry_base_delay_ms: Option<u64>,
-    /// Maximum tokens of diff context; plain integer or `K`/`M` string
-    /// ("60K").
+    /// Expansion budget cap in tokens; plain integer or `K`/`M` string
+    /// ("60K"). When unset, the builder auto-sizes: model-aware sizing
+    /// from each participating agent's `context_window` when set, else
+    /// the legacy 60K fallback. When set, it hard-caps the budget on
+    /// both paths.
     #[serde(default, deserialize_with = "de_token_count")]
     pub max_diff_tokens: Option<u32>,
     /// Output token cap per LLM round; plain integer or `K`/`M` string;
@@ -221,7 +231,7 @@ impl RawLimitsConfig {
             request_timeout_secs: self.request_timeout_secs.unwrap_or(d.request_timeout_secs),
             max_retries: self.max_retries.unwrap_or(d.max_retries),
             retry_base_delay_ms: self.retry_base_delay_ms.unwrap_or(d.retry_base_delay_ms),
-            max_diff_tokens: self.max_diff_tokens.or(d.max_diff_tokens),
+            max_diff_tokens: self.max_diff_tokens,
             max_output_tokens: self.max_output_tokens.or(d.max_output_tokens),
             context_expansion_lines: self
                 .context_expansion_lines
@@ -244,8 +254,10 @@ pub struct LimitsConfig {
     pub request_timeout_secs: u64,
     pub max_retries: u32,
     pub retry_base_delay_ms: u64,
-    /// Maximum tokens of diff context; plain integer or `K`/`M` string
-    /// ("60K").
+    /// Expansion budget cap in tokens. `None` = auto-size (model-aware
+    /// from each participating agent's `context_window` when set,
+    /// otherwise the legacy 60K fallback); `Some(n)` hard-caps the
+    /// budget on both paths.
     pub max_diff_tokens: Option<u32>,
     /// Output token cap per LLM round; plain integer or `K`/`M` string;
     /// `Some(0)` disables the cap.
@@ -269,7 +281,7 @@ impl Default for LimitsConfig {
             request_timeout_secs: 120,
             max_retries: 3,
             retry_base_delay_ms: 500,
-            max_diff_tokens: Some(60_000),
+            max_diff_tokens: None,
             // ~4x the largest legitimate specialist answer (bounded
             // JSON: max_findings findings + one repair round); only
             // runaway generation ever hits it.
@@ -320,6 +332,11 @@ pub struct AgentConfig {
     /// for this angle; `Some(0)` disables the cap.
     #[serde(default, deserialize_with = "de_token_count")]
     pub max_output_tokens: Option<u32>,
+    /// Context window of this agent's model in tokens (K/M suffixes
+    /// accepted). Overrides `provider.context_window` for this agent.
+    /// `0` disables model-aware budgeting for this agent.
+    #[serde(default, deserialize_with = "de_token_count")]
+    pub context_window: Option<u32>,
     /// Thinking depth for this angle's model
     /// ("minimal"|"low"|"medium"|"high"|"xhigh"); forwarded as the
     /// `reasoning_effort` request field.
@@ -501,6 +518,9 @@ pub struct Config {
     /// ([github] token_env; `GITHUB_TOKEN` when unset). Empty access
     /// is anonymous when the variable is missing or empty.
     pub github_token_env: Option<String>,
+    /// Context window of `[provider] default_model` in tokens
+    /// (`[provider] context_window`). `None` when unset.
+    pub provider_context_window: Option<u32>,
     /// Path of the overlay file (`-c` or project), else the global
     /// file; for metadata.
     pub source: Option<PathBuf>,
@@ -524,6 +544,7 @@ impl Default for Config {
             pricing: Pricing::new(),
             skills: SkillsConfig::default(),
             github_token_env: None,
+            provider_context_window: None,
             active_profile: None,
             available_profiles: Vec::new(),
             source: None,
@@ -532,6 +553,16 @@ impl Default for Config {
 }
 
 impl Config {
+    /// The context window for `agent_id`'s model in tokens: the
+    /// per-agent `[agents.<id>] context_window` when set, else the
+    /// provider default. `Some(0)` means model-aware budgeting is
+    /// explicitly disabled for that agent.
+    pub fn context_window_for(&self, agent_id: &str) -> Option<u32> {
+        self.agents
+            .get(agent_id)
+            .and_then(|agent| agent.context_window)
+            .or(self.provider_context_window)
+    }
     /// Load the merged configuration: the global file
     /// `~/.config/reviewer/reviewer.toml` always loads when present,
     /// then exactly one overlay is applied on top of it — the project
@@ -627,6 +658,7 @@ impl Config {
                 .or(default_model.clone()),
             planner_model: roles.planner.and_then(|r| r.model).or(default_model),
             reasoning_effort: provider.reasoning_effort,
+            provider_context_window: provider.context_window,
             active_profile: None,
             available_profiles: Vec::new(),
             limits: file.limits.map(|l| l.resolved()).unwrap_or_default(),

@@ -53,6 +53,17 @@ default_model = "local-model"
 # [agents.<id>] reasoning_effort overrides it.
 # (default: unset — the request omits the field)
 # reasoning_effort = "medium"
+# Context window of `default_model` in tokens. Plain integer or K/M
+# suffix. Drives the expansion budget automatically: the engine
+# sizes the budget as window - output cap - 10% reserve, bounded by
+# the tightest window among the participating agents (per-agent
+# context_window overrides this for that angle and the planner).
+# `0` disables model-aware sizing. When no window is set anywhere,
+# the engine falls back to 60K tokens unless max_diff_tokens is set.
+# context_window = "256K"
+# Note: with an unlimited output cap (0) on any participating agent,
+# the engine refuses to fabricate a reserve and falls back to the
+# legacy 60000 ceiling (or an explicit max_diff_tokens) instead.
 # Request JSON-mode responses (`response_format:
 # {"type": "json_object"}`). Default true. Set false for
 # guided-decoding gateways (vLLM, EnMaaS) where grammar-constrained
@@ -98,11 +109,14 @@ request_timeout_secs = 120
 max_retries = 3
 # First backoff delay in milliseconds; doubles per attempt.
 retry_base_delay_ms = 500
-# Maximum tokens of diff context. Plain integer or a string with a
-# binary unit suffix ("10K", "2M"). Token counts use a chars/4
+# Expansion budget cap. Plain integer or a string with a binary
+# unit suffix ("10K", "2M"). Token counts use a chars/4
 # heuristic. The budget caps context expansion — the diff itself is
-# never truncated.
-max_diff_tokens = 60000
+# never truncated. When unset, the engine auto-sizes the budget from
+# the participating models' context windows (see
+# [provider] context_window); explicit value here hard-caps both
+# paths. 60000 is the legacy fallback when no windows are configured.
+# max_diff_tokens = 60000
 # Output token cap per LLM round. Plain integer or K/M string; 0 =
 # unlimited. Hitting the cap fails the round.
 max_output_tokens = 16384
@@ -150,6 +164,10 @@ max_findings = 10
 # limits.max_output_tokens. Plain integer or K/M string; 0 =
 # unlimited.
 # max_output_tokens = 16384
+# Context window of this angle's model; overrides provider.context_window
+# for the shared expansion budget. `0` disables model-aware sizing for
+# this agent's share.
+# context_window = "128K"
 # Thinking depth for this angle's model, overriding
 # provider.reasoning_effort ("minimal"|"low"|"medium"|"high"|
 # "xhigh").

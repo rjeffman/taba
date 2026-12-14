@@ -39,7 +39,21 @@ even though those files are not part of the diff. It reports no
 findings: disabling it (`[agents.planner] enabled = false`) or
 excluding it from an `-a/--agents LIST` subset runs the review
 exactly as before, and a planner failure only adds a *Checks Not
-Performed* entry. Configure it with a regular `[agents.planner]`
+Performed* entry. A context window is a provider- or agent-level setting, not a
+recommended practice:
+`[provider] context_window = "256K"` (or a per-agent
+`[agents.<id>] context_window = "128K"` override) makes the engine size
+the shared context budget as window − output cap − 10% reserve,
+bounded below by the tightest participating window. When no window is
+set anywhere, the budget stays at the legacy 60 000 approx-token
+value; an explicit `limits.max_diff_tokens` is a hard ceiling on both
+paths, and 60 000 is the fallback only with no window at all. If any
+participating agent has an unlimited output cap (`0`), the engine
+refuses to fabricate a reserve for the unbounded output share and
+falls back to the legacy 60 000 ceiling (or an explicit
+`max_diff_tokens`), recording no model-aware budget in the manifest.
+
+Configure it with a regular `[agents.planner]`
 entry (model, effort, output cap; `max_findings` and `skill` do not
 apply).
 

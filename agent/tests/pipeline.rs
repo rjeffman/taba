@@ -2370,3 +2370,191 @@ fn planner_reads_files_through_the_tool() {
         "the read file content must flow back: {second:?}"
     );
 }
+
+// ───────────────────────────────────────────────────────────────────────
+// Model-aware context budgeting.
+// ───────────────────────────────────────────────────────────────────────
+
+#[test]
+fn window_sizes_the_expansion_budget() {
+    // A per-agent window sizes the shared expansion budget: the
+    // tightest participating window wins (here correctness, 96K);
+    // the provider window (256K) would otherwise dominate.
+    let mut config = Config {
+        provider_context_window: Some(256 * 1024),
+        ..Config::default()
+    };
+    config
+        .agents
+        .entry("correctness".to_owned())
+        .or_default()
+        .context_window = Some(96 * 1024);
+    config
+        .agents
+        .entry("planner".to_owned())
+        .or_default()
+        .enabled = Some(false);
+
+    let request = request_with_config(config);
+    // max_diff_tokens unset: auto. Tightest participating window
+    // (correctness: 96K); provider window (256K) would be looser.
+    // reserve = window/10; output cap default 16_384.
+    let expected_budget = 96 * 1024 - 16_384 - (96 * 1024) / 10;
+
+    let (clients, _logs) = clients_for(
+        &[("correctness", vec![ok(&empty_json())])],
+        vec![synth_empty()],
+    );
+    let outcome = run_review_with_clients(&request, clients, None).expect("review runs");
+
+    let budget = outcome.manifest.context.as_ref().unwrap().budget_tokens;
+    assert_eq!(budget, Some(expected_budget));
+    // The window lets the single changed file expand (as it always
+    // did); the budget on the manifest pins the model-aware path —
+    // without it the engine would have spent unknown share of a
+    // windowless default.
+    assert_eq!(outcome.manifest.context.as_ref().unwrap().expanded_files, 1);
+}
+
+#[test]
+fn max_diff_tokens_caps_the_window_budget() {
+    let mut config = Config {
+        provider_context_window: Some(256 * 1024),
+        ..Config::default()
+    };
+    config.limits.max_diff_tokens = Some(10); // below the diff's approx tokens, like the legacy cap test
+    config
+        .agents
+        .entry("planner".to_owned())
+        .or_default()
+        .enabled = Some(false);
+
+    let request = request_with_config(config);
+    let (clients, _logs) = clients_for(
+        &[(
+            "correctness",
+            vec![ok(&finding_json(
+                "correctness",
+                "return left - right;",
+                3,
+                "caused-by-patch",
+            ))],
+        )],
+        vec![synth_ok()],
+    );
+    let outcome = run_review_with_clients(&request, clients, None).expect("review runs");
+
+    assert_eq!(
+        outcome.manifest.context.as_ref().unwrap().budget_tokens,
+        Some(10)
+    );
+    // 100 tokens is below the diff itself: expansion is skipped and
+    // the skip is recorded, exactly like the legacy cap test.
+    assert!(
+        outcome
+            .report
+            .checks_not_performed
+            .iter()
+            .any(|c| c.contains("exceeds the token budget"))
+    );
+    assert_eq!(outcome.manifest.context.as_ref().unwrap().expanded_files, 0);
+}
+
+#[test]
+fn no_window_keeps_the_legacy_budget() {
+    // No window anywhere: the manifest records no model-aware budget,
+    // and the review is exactly the pre-change pipeline.
+    let mut config = Config::default();
+    config
+        .agents
+        .entry("planner".to_owned())
+        .or_default()
+        .enabled = Some(false);
+    let request = request_with_config(config);
+    let (clients, _logs) = clients_for(
+        &[(
+            "correctness",
+            vec![ok(&finding_json(
+                "correctness",
+                "return left - right;",
+                3,
+                "caused-by-patch",
+            ))],
+        )],
+        vec![synth_ok()],
+    );
+    let outcome = run_review_with_clients(&request, clients, None).expect("review runs");
+
+    assert_eq!(
+        outcome.manifest.context.as_ref().unwrap().budget_tokens,
+        None
+    );
+    // The legacy expansion still happens for the one changed file.
+    assert_eq!(outcome.manifest.context.as_ref().unwrap().expanded_files, 1);
+}
+
+#[allow(dead_code)]
+fn last_user_prompt(log: &common::RequestLog) -> String {
+    let request = log.request(log.request_count() - 1);
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "user")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn uncapped_output_cap_falls_back_to_legacy_budget() {
+    // An explicit 0 output cap means unlimited: the window's output
+    // share is unbounded, so the model-aware derivation is refused
+    // and the legacy path (60K, no max_diff_tokens) records None.
+    let mut config = Config {
+        provider_context_window: Some(256 * 1024),
+        ..Config::default()
+    };
+    config
+        .agents
+        .entry("correctness".to_owned())
+        .or_default()
+        .max_output_tokens = Some(0);
+
+    let request = request_with_config(config);
+    let (clients, _logs) = clients_for(
+        &[("correctness", vec![ok(&empty_json())])],
+        vec![synth_empty()],
+    );
+    let outcome = run_review_with_clients(&request, clients, None).expect("review runs");
+
+    assert_eq!(
+        outcome.manifest.context.as_ref().unwrap().budget_tokens,
+        None
+    );
+    assert_eq!(outcome.manifest.context.as_ref().unwrap().expanded_files, 1);
+}
+
+#[test]
+fn global_uncapped_output_cap_falls_back_to_legacy_budget() {
+    // Same, at the [limits] level: it applies to every agent.
+    let mut config = Config {
+        provider_context_window: Some(256 * 1024),
+        ..Config::default()
+    };
+    config.limits.max_output_tokens = Some(0);
+
+    let request = request_with_config(config);
+    let (clients, _logs) = clients_for(
+        &[("correctness", vec![ok(&empty_json())])],
+        vec![synth_empty()],
+    );
+    let outcome = run_review_with_clients(&request, clients, None).expect("review runs");
+
+    assert_eq!(
+        outcome.manifest.context.as_ref().unwrap().budget_tokens,
+        None
+    );
+    assert_eq!(outcome.manifest.context.as_ref().unwrap().expanded_files, 1);
+}

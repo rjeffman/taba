@@ -581,6 +581,106 @@ fn specialist_config(config: &Config, base: &LlmConfig, agent_id: &str) -> LlmCo
     llm_config
 }
 
+/// Resolve the effective output cap for one agent the same way
+/// `specialist_config` does. `None` means the cap is explicitly
+/// `0` (unlimited): providers' output share cannot be bounded, so
+/// the model-aware budget refuses to fabricate a reserve and falls
+/// back to the legacy path. Absence means the default cap applies
+/// (16_384).
+fn output_cap(config: &Config, agent_id: &str) -> Option<usize> {
+    let agent_cap = config
+        .agents
+        .get(agent_id)
+        .and_then(|a| a.max_output_tokens);
+    match agent_cap.or(config.limits.max_output_tokens) {
+        Some(cap) => normalize_output_cap(cap).map(|n| n as usize),
+        None => Some(16_384),
+    }
+}
+
+/// The expansion budget for the specialist fan-out.
+///
+/// Model-aware when any participating agent (planner, when enabled,
+/// plus the six specialists selected for this run) has a
+/// context_window`: take the tightest participating window, minus
+/// that agent's output cap, minus a 10% reserve. The result is the
+/// total allowance handed to `RepoContext::build`, which subtracts
+/// the diff's approx-token cost itself — so the diff is counted
+/// exactly once. `limits.max_diff_tokens`, when explicitly set, is a
+/// hard ceiling over that derived value.
+///
+/// When no participating agent has a window, the legacy path runs:
+/// `max_diff_tokens.unwrap_or(60_000)`, unchanged.
+///
+/// An explicit `0` cap (unlimited) on any participating agent makes
+/// the window's output share unbounded, so the derived number is
+/// meaningless; in that case the legacy path runs (explicit
+/// `max_diff_tokens` when set, otherwise the 60K fallback), and the
+/// manifest records no model-aware budget.
+///
+/// Returns `(budget, budget_tokens_recorded)`: `true` only on the
+/// model-aware path (an uncapped participant records `false`).
+fn expansion_budget(
+    request: &ReviewRequest,
+    planner_enabled: bool,
+    specialist_ids: &[&str],
+) -> (usize, bool) {
+    let mut participating: Vec<&str> = specialist_ids.to_vec();
+    if planner_enabled {
+        participating.push(agents::prepare::PLANNER_ID);
+    }
+    let legacy = || {
+        (
+            request.config.limits.max_diff_tokens.unwrap_or(60_000) as usize,
+            false,
+        )
+    };
+    // Any window-bearing participating agent with an unlimited output
+    // cap poisons the derivation: fall back rather than fabricate a
+    // reserve. Agents whose window is disabled (0) or unset take no
+    // share and cannot poison it.
+    for id in &participating {
+        let Some(window) = request.config.context_window_for(id) else {
+            continue;
+        };
+        if window == 0 {
+            continue;
+        }
+        if output_cap(&request.config, id).is_none() {
+            return legacy();
+        }
+    }
+    // Keep the tightest window across participating agents; the shared
+    // rendered context is bounded by the smallest one.
+    let mut tightest: Option<usize> = None;
+    for id in participating {
+        let Some(window) = request.config.context_window_for(id) else {
+            continue;
+        };
+        if window == 0 {
+            // Explicitly disabled for this agent: it takes no share of
+            // a window-derived budget.
+            continue;
+        }
+        let window = window as usize;
+        let output = output_cap(&request.config, id).expect("uncapped checked above");
+        let reserve = window / 10;
+        let usable = window.saturating_sub(output).saturating_sub(reserve);
+        tightest = Some(tightest.map_or(usable, |cur: usize| cur.min(usable)));
+    }
+    match tightest {
+        Some(usable) => {
+            let budget = match request.config.limits.max_diff_tokens {
+                // Explicit ceiling applies on the model-aware path too.
+                Some(cap) => usable.min(cap as usize),
+                None => usable,
+            };
+            (budget, true)
+        }
+        None => legacy(),
+    }
+}
+
 /// Run a full review over the default HTTP transport, selecting agents
 /// from configuration and the request's agent subset. Failures are
 /// reported as [`ReviewEvent::Failed`] before being returned.
@@ -764,11 +864,34 @@ fn run_review_with_clients_inner(
             .to_owned();
     }
 
+    // The specialist fan-out selection: registry order, the user's
+    // `-a/--agents` subset, and the planner when enabled. Captured
+    // here because the manifest wants the model-aware budget record.
+    let specialist_ids: Vec<&'static str> = registry()
+        .into_iter()
+        .filter(|def| {
+            request
+                .config
+                .agents
+                .get(def.id)
+                .and_then(|agent| agent.enabled)
+                .unwrap_or(true)
+        })
+        .filter(|def| {
+            request
+                .agents
+                .as_ref()
+                .is_none_or(|subset| subset.iter().any(|id| id == def.id))
+        })
+        .map(|def| def.id)
+        .collect();
+    let (expansion_budget_tokens, model_aware) =
+        expansion_budget(request, planner_enabled, &specialist_ids);
     let mut context = context::RepoContext::build(
         &request.repository,
         &files,
         request.config.limits.context_expansion_lines,
-        request.config.limits.max_diff_tokens.unwrap_or(60_000) as usize,
+        expansion_budget_tokens,
         request.diff_text.len(),
     );
     // The planner's consulted files join the verbatim expansion
@@ -987,6 +1110,7 @@ fn run_review_with_clients_inner(
             .collect(),
         expanded_files: context.expansion.len(),
         truncated_files: context.truncated.len() + usize::from(context.budget_exceeded),
+        budget_tokens: model_aware.then_some(expansion_budget_tokens),
     });
     for stats in agent_stats {
         manifest.record(stats);

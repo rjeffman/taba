@@ -14,8 +14,11 @@ on `run_review_with_clients_inner`.
    detection from marker files (e.g. `Cargo.toml` → rust),
    heuristic triage notes, and hunk expansion reading ±
    `limits.context_expansion_lines` around each hunk from the
-   working tree within `limits.max_diff_tokens` (a chars/4 token
-   heuristic). Lockfiles, generated paths (`dist/`, `vendor/`,
+   working tree within the expansion budget — model-aware from the
+   participating context windows when configured (10% reserve,
+   tightest participating window wins), otherwise the legacy 60K
+   fallback; an explicit `limits.max_diff_tokens` caps both — a
+   chars/4 token heuristic. Lockfiles, generated paths (`dist/`, `vendor/`,
    `build/`, `node_modules/`, `target/`), binary, and deleted files
    are never expanded (recorded under *Checks Not Performed*). The
    budget degrades to "no expansion", never truncating the diff
@@ -87,7 +90,21 @@ errors, timeouts, HTTP 429, HTTP ≥ 500 — with exponential backoff
 from `limits.retry_base_delay_ms`, up to `limits.max_retries`.
 `limits.request_timeout_secs` bounds each HTTP request;
 `limits.max_output_tokens` caps each round's output (0 = disabled)
-and hitting the cap fails the round. Per-agent
+and hitting the cap fails the round. The expansion budget
+(`RepoContext::build`'s `budget_tokens`) auto-sizes from the 
+participating models' context windows when configured: `provider
+context_window` (K/M-suffixed token counts) is the default, per-agent
+`[agents.<id>] context_window` overrides it, the tightest participating
+window wins, and the reserve is 10% of that window plus that agent's
+output cap. Both paths are capped hard by an explicit
+`limits.max_diff_tokens`; with no window configured anywhere the legacy
+60 000-token fallback applies. A participating agent with an
+unlimited output cap (`0`) disables model-aware sizing entirely —
+the unbounded output share has no finite reserve — so the legacy
+fallback (explicit `max_diff_tokens` when set, otherwise 60 000)
+applies and the manifest records no model-aware budget. The
+synthesizer does not receive the expansion; the planner participates
+in the sizing. Per-agent
 `[agents.<id>] max_output_tokens` and `reasoning_effort` override
 the global values via `specialist_config`.
 
