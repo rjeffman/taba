@@ -18,7 +18,7 @@ use reviewer::{
     self, Config as ReviewerConfig, Finding, Question, ReviewEvent, ReviewRequest, Severity,
 };
 
-use crate::{App, Modal, Pane, PrData};
+use crate::{App, Modal, Pane, PrData, provider::ProviderSpec};
 
 pub const FINDINGS_MODAL_PREFIX: &str = "Review findings";
 pub const PROGRESS_MODAL_PREFIX: &str = "Review in progress";
@@ -1154,8 +1154,10 @@ pub(crate) fn worktree_unified_diff(repo: &Repository) -> Result<String> {
     diff_to_text(&diff)
 }
 
-/// The unified diff of a pull request: every file's GitHub patch
-/// wrapped in the file headers the diff parser expects.
+/// The unified diff of a pull request: every file's patch wrapped in
+/// the file headers the diff parser expects. For GitHub the patch
+/// comes from `/files`; for Forgejo it is synthesized from
+/// `pulls/{n}.diff`. Both are unified diffs.
 pub(crate) fn pr_unified_diff(pr: &PrData) -> Result<String> {
     let mut out = String::new();
     for file in &pr.files {
@@ -1199,23 +1201,27 @@ fn diff_to_text(diff: &git2::Diff<'_>) -> Result<String> {
 
 /// Everything needed to materialize a PR-head checkout.
 pub(crate) struct CheckoutSpec {
-    /// Git URL the PR refs are fetched from (the upstream repository).
+    /// Git URL the PR refs are fetched from (the upstream repository):
+    /// `{provider.url}/{owner}/{repo}.git`.
     pub fetch_url: String,
     pub number: u64,
     pub base_branch: Option<String>,
     pub head_sha: String,
-    /// GitHub API token; `None` fetches anonymously.
-    pub github_token: Option<String>,
+    /// The provider the pull request was fetched from.
+    pub provider: ProviderSpec,
+    /// Provider API token; `None` fetches anonymously.
+    pub provider_token: Option<String>,
 }
 
 impl CheckoutSpec {
     fn from_pr(pr: &PrData) -> Self {
         Self {
-            fetch_url: format!("https://github.com/{}/{}.git", pr.owner, pr.repository),
+            fetch_url: format!("{}/{}/{}.git", pr.provider.url, pr.owner, pr.repository),
             number: pr.number,
             base_branch: pr.base_branch.clone(),
             head_sha: pr.head_sha.clone(),
-            github_token: pr.github_token.clone(),
+            provider: pr.provider.clone(),
+            provider_token: pr.provider_token.clone(),
         }
     }
 }
@@ -1234,8 +1240,12 @@ pub(crate) fn materialize_pr_checkout(pr: &PrData, source: &Repository) -> Resul
 
 fn materialize_checkout(spec: &CheckoutSpec, source: &Repository, root: &Path) -> Result<PathBuf> {
     let sha12 = &spec.head_sha[..spec.head_sha.len().min(12)];
-    let path = root.join(format!("pr-{}-{}", spec.number, sha12));
-    let staging = root.join(format!(".staging-pr-{}-{}", spec.number, sha12));
+    let cache_name = crate::provider::cache_component(&spec.provider.name);
+    let path = root.join(format!("{cache_name}-pr-{}-{}", spec.number, sha12));
+    let staging = root.join(format!(
+        ".staging-{cache_name}-pr-{}-{}",
+        spec.number, sha12
+    ));
     let marker = path.join(".taba-checkout-sha");
 
     // Cache hit: the marker names the head this tree already holds.
@@ -1276,7 +1286,8 @@ fn materialize_checkout(spec: &CheckoutSpec, source: &Repository, root: &Path) -
         &cloned,
         &spec.fetch_url,
         &format!("refs/pull/{}/head", spec.number),
-        spec.github_token.as_deref(),
+        spec.provider_token.as_deref(),
+        spec.provider.git_username(),
     ) {
         fetch_error = Some(err);
     }
@@ -1303,7 +1314,8 @@ fn materialize_checkout(spec: &CheckoutSpec, source: &Repository, root: &Path) -
             &cloned,
             &spec.fetch_url,
             &format!("refs/heads/{branch}"),
-            spec.github_token.as_deref(),
+            spec.provider_token.as_deref(),
+            spec.provider.git_username(),
         );
     }
 
@@ -1343,18 +1355,26 @@ fn reset_cached_checkout(path: &Path, head_sha: &str) -> Result<()> {
 }
 
 /// Fetch one refspec from `url` into the repository's object store,
-/// downloading no tags. With `token`, authenticate to GitHub the way
-/// its HTTPS git endpoint expects: username `x-access`, the token as
-/// the password. Anonymous when `token` is `None` (public data).
-fn fetch_ref(repo: &Repository, url: &str, refspec: &str, token: Option<&str>) -> Result<()> {
+/// downloading no tags. With `token`, authenticate over HTTPS the way
+/// the provider's git endpoint expects: username `x-access` (GitHub)
+/// or `oauth2` (Forgejo), the token as the password. Anonymous when
+/// `token` is `None` (public data).
+fn fetch_ref(
+    repo: &Repository,
+    url: &str,
+    refspec: &str,
+    token: Option<&str>,
+    username: &str,
+) -> Result<()> {
     let mut remote = repo.remote_anonymous(url)?;
     let mut options = git2::FetchOptions::new();
     options.download_tags(git2::AutotagOption::None);
     if let Some(token) = token {
         let token = token.to_owned();
+        let username = username.to_owned();
         let mut callbacks = git2::RemoteCallbacks::new();
         callbacks.credentials(move |_url, _user_from_url, _allowed| {
-            git2::Cred::userpass_plaintext("x-access", &token)
+            git2::Cred::userpass_plaintext(&username, &token)
         });
         options.remote_callbacks(callbacks);
     }
@@ -1400,10 +1420,16 @@ fn preview_line(text: &str, max_chars: usize) -> String {
 
 /// The cache key for a review target: the commit the diff is built
 /// against. For the working tree that is `HEAD` (or `worktree` before
-/// the first commit); for a pull request, the PR head SHA.
+/// the first commit); for a pull request, `<provider>-pr-<head sha>`
+/// with the provider name sanitized to lowercase `[a-z0-9-_]` (other
+/// characters become `?`).
 fn review_cache_key(repo: &Repository, pr: Option<&PrData>) -> String {
     match pr {
-        Some(pr) => format!("pr-{}", pr.head_sha),
+        Some(pr) => format!(
+            "{}-pr-{}",
+            crate::provider::cache_component(&pr.provider.name),
+            pr.head_sha
+        ),
         None => repo
             .head()
             .ok()

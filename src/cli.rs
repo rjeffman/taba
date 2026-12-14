@@ -28,8 +28,8 @@ use git2::Repository;
 use reviewer::cli as headless;
 
 use crate::{
-    LaunchOptions, PrData, PrSpec, RepoSpec, fetch_pr_data, github_token, parse_repo_spec,
-    pr_snapshot,
+    LaunchOptions, PrData, PrLaunch, PrSpec, RepoSpec, fetch_pr_data, parse_repo_spec, pr_snapshot,
+    provider::ProviderSpec,
     review::{materialize_pr_checkout, pr_unified_diff, worktree_unified_diff},
     run,
 };
@@ -50,8 +50,11 @@ pub(crate) struct TabaArgs {
     agents: Option<Vec<String>>,
     /// `--patch FILE`: diff file to review.
     patch: Option<PathBuf>,
-    /// `--repo OWNER/REPO`: GitHub repository for pull-request review.
+    /// `--repo OWNER/REPO`: repository on the selected provider for
+    /// pull-request review.
     repo_spec: Option<RepoSpec>,
+    /// `--provider NAME`: git provider for pull-request review.
+    provider: Option<String>,
     /// `--pr NUM`: pull-request number.
     pr_number: Option<u64>,
     /// `--review`: start the review right away (headless mode always
@@ -146,6 +149,17 @@ impl TabaArgs {
             return Err("--repo may only be specified once".to_owned());
         }
         self.repo_spec = Some(parse_repo_spec(value).map_err(|err| err.to_string())?);
+        Ok(())
+    }
+
+    fn set_provider(&mut self, value: &str) -> Result<(), String> {
+        if self.provider.is_some() {
+            return Err("--provider may only be specified once".to_owned());
+        }
+        if value.is_empty() {
+            return Err("--provider requires a provider name".to_owned());
+        }
+        self.provider = Some(value.to_owned());
         Ok(())
     }
 
@@ -315,6 +329,13 @@ pub(crate) fn parse_args(argv: &[OsString]) -> Result<ParseOutcome, String> {
                     .ok_or_else(|| "--repo argument must be valid UTF-8".to_owned())?;
                 args.set_repo_spec(value)?;
             }
+            "--provider" => {
+                let value = next_value(&mut it, "--provider requires a provider name")?;
+                let value = value
+                    .to_str()
+                    .ok_or_else(|| "--provider argument must be valid UTF-8".to_owned())?;
+                args.set_provider(value)?;
+            }
             "--pr" => {
                 let value = next_value(&mut it, "--pr requires a number")?;
                 let value = value
@@ -382,6 +403,8 @@ pub(crate) fn parse_args(argv: &[OsString]) -> Result<ParseOutcome, String> {
                     args.set_patch(OsString::from(value))?;
                 } else if let Some(value) = other.strip_prefix("--repo=") {
                     args.set_repo_spec(value)?;
+                } else if let Some(value) = other.strip_prefix("--provider=") {
+                    args.set_provider(value)?;
                 } else if let Some(value) = other.strip_prefix("--pr=") {
                     args.set_pr_number(value)?;
                 } else if let Some(value) = other.strip_prefix("--prompt=") {
@@ -413,6 +436,9 @@ pub(crate) fn parse_args(argv: &[OsString]) -> Result<ParseOutcome, String> {
         || args.pr_number.is_some() && args.label.is_some()
     {
         return Err("--patch, --pr, and --label are mutually exclusive".to_owned());
+    }
+    if args.provider.is_some() && args.repo_spec.is_none() {
+        return Err("--provider requires --repo".to_owned());
     }
     // Mode conflicts, checked once the final `--tui` state is known.
     if args.tui {
@@ -470,6 +496,19 @@ fn repository_path(args: &TabaArgs) -> Result<PathBuf, String> {
     }
 }
 
+/// Resolve `--provider NAME` for this run (default `github`). Only
+/// called when `--repo` is present: the provider is a pull-request
+/// modifier only. On error the message is returned; callers map it to
+/// their mode's failure (exit 2).
+fn resolve_provider(args: &TabaArgs) -> Result<ProviderSpec, String> {
+    ProviderSpec::resolve(
+        args.provider.as_deref().unwrap_or("github"),
+        args.config.as_deref(),
+        args.profile.as_deref(),
+    )
+    .map_err(|err| format!("{err:#}"))
+}
+
 /// Report an invalid-input failure and exit with code 2, matching the
 /// headless review CLI's contract.
 fn exit_invalid_input(message: &str) -> ! {
@@ -490,6 +529,10 @@ fn run_tui(repo: &Repository, args: &TabaArgs) -> Result<()> {
     if args.pr_number.is_none() && args.label.is_none() && args.repo_spec.is_some() {
         exit_invalid_input("--repo requires --pr or --label");
     }
+    let provider = args
+        .repo_spec
+        .as_ref()
+        .map(|_| resolve_provider(args).unwrap_or_else(|message| exit_invalid_input(&message)));
     if let Some(path) = &args.patch
         && !path.is_file()
     {
@@ -504,10 +547,14 @@ fn run_tui(repo: &Repository, args: &TabaArgs) -> Result<()> {
         ));
     }
     let launch = LaunchOptions {
-        pr_spec: args
-            .repo_spec
-            .clone()
-            .map(|spec| (spec, args.pr_number, args.label.clone())),
+        pr_spec: args.repo_spec.clone().map(|spec| PrLaunch {
+            provider: provider
+                .clone()
+                .expect("provider resolved when repo_spec is set"),
+            spec,
+            number: args.pr_number,
+            label: args.label.clone(),
+        }),
         auto_review: args.auto_review,
         profile: args.profile.clone(),
         config: args.config.clone(),
@@ -553,7 +600,11 @@ fn run_headless(repo: &Repository, args: &TabaArgs) -> i32 {
     if args.pr_number.is_none() && args.repo_spec.is_some() {
         exit_invalid_input("--repo requires --pr");
     }
-    let target = match headless_target(repo, args) {
+    let provider = args
+        .repo_spec
+        .as_ref()
+        .map(|_| resolve_provider(args).unwrap_or_else(|message| exit_invalid_input(&message)));
+    let target = match headless_target(repo, args, provider.as_ref()) {
         Ok(target) => target,
         Err(failure) => {
             eprintln!("{}", failure.message);
@@ -623,24 +674,32 @@ enum HeadlessTarget {
     PullRequest { diff_text: String, pr: Box<PrData> },
 }
 
-fn headless_target(repo: &Repository, args: &TabaArgs) -> Result<HeadlessTarget, HeadlessFailure> {
+fn headless_target(
+    repo: &Repository,
+    args: &TabaArgs,
+    provider: Option<&ProviderSpec>,
+) -> Result<HeadlessTarget, HeadlessFailure> {
     if let Some(patch) = &args.patch {
         return load_patch(patch)
             .map(HeadlessTarget::Local)
             .map_err(HeadlessFailure::invalid);
     }
     if let (Some(spec), Some(number)) = (&args.repo_spec, args.pr_number) {
-        let token = github_token(args.config.as_deref(), args.profile.as_deref());
+        let provider = provider.expect("provider resolved when repo_spec is set");
         let pr = fetch_pr_data(
             &PrSpec {
+                provider: provider.clone(),
                 owner: spec.owner.clone(),
                 repository: spec.repository.clone(),
                 number,
             },
-            token.as_deref(),
+            provider.token().as_deref(),
         )
         .map_err(|err| {
-            HeadlessFailure::runtime(format!("could not fetch pull request #{number}: {err:#}"))
+            HeadlessFailure::runtime(format!(
+                "could not fetch pull request #{number} (provider '{}'): {err:#}",
+                provider.name
+            ))
         })?;
         return pr_unified_diff(&pr)
             .map(|diff_text| HeadlessTarget::PullRequest {
@@ -695,9 +754,7 @@ fn load_patch(path: &Path) -> Result<String, String> {
     Ok(text)
 }
 
-fn print_help() {
-    println!(
-        r#"Usage: taba [OPTION]... REPOSITORY_PATH
+const HELP_TEXT: &str = r#"Usage: taba [OPTION]... REPOSITORY_PATH
        taba --tui [OPTION]... REPOSITORY_PATH
 
 Run an AI code review, or browse changes in the terminal UI. Without
@@ -728,13 +785,18 @@ Options:
                          (headless only)
       --patch DIFF_FILE  review the unified diff in DIFF_FILE
       --pr NUM           review pull request NUM of --repo OWNER/REPO
+      --provider NAME    git provider for --repo/--pr/--label; built-in:
+                         github (default), codeberg, fedoraforge, or a
+                         custom [providers.NAME] section from
+                         reviewer.toml
   -p, --profile NAME     select a reviewer.toml [profiles.<name>]
                          entry
       --prompt TEXT      extra instructions for the reviewing agents,
                          appended to every specialist's prompt; in the
                          TUI it seeds the Ctrl+P window
-      --repo OWNER/REPO  GitHub repository used for pull-request
-                         review; requires --pr or --label
+      --repo OWNER/REPO  OWNER/REPO repository on the selected
+                         provider (default github); requires --pr or
+                         --label
       --report FILE      load a previously saved review report into
                          the TUI: a code-review-report-*.md file, or
                          raw JSON (TUI only)
@@ -768,8 +830,16 @@ Exit status:
   1  findings (headless reviews) or a runtime error (TUI)
   2  invalid input
   3  runtime failure (headless reviews)
-"#
-    );
+"#;
+
+fn print_help() {
+    println!("{HELP_TEXT}");
+}
+
+/// The help text, exposed for tests.
+#[cfg(test)]
+pub(crate) fn print_help_for_test() -> &'static str {
+    HELP_TEXT
 }
 
 #[cfg(test)]

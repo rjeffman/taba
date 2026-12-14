@@ -89,7 +89,7 @@ context_window = "1M"
     let overlaid = profile_provider.merged_over(&base);
     assert_eq!(overlaid.context_window, Some(1024 * 1024));
     // Inheriting: a profile that sets nothing keeps the base window.
-    let empty = ProviderConfig::default();
+    let empty = LlmProviderConfig::default();
     let inherited = empty.merged_over(&base);
     assert_eq!(inherited.context_window, Some(256 * 1024));
 }
@@ -699,88 +699,103 @@ provider = { default_model = "fast-model" }
 }
 
 #[test]
-fn github_token_env_is_named_by_config_or_defaults_to_github_token() {
-    let _guard = isolate_global_config();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("reviewer.toml");
+fn provider_section_parses_with_defaults_and_explicit_fields() {
+    let text = r#"
+[providers.selfhosted]
+type = "forgejo"
+url = "https://git.example.com"
+token_env = "TABA_SELFHOSTED_KEY"
+"#;
+    let file: ConfigFile = toml::from_str(text).unwrap();
+    let provider = &file.providers["selfhosted"];
+    assert_eq!(provider.kind, Some(ProviderKind::Forgejo));
+    assert_eq!(provider.url.as_deref(), Some("https://git.example.com"));
+    assert_eq!(provider.token_env.as_deref(), Some("TABA_SELFHOSTED_KEY"));
 
-    // No [github] section: GITHUB_TOKEN is the variable consulted.
-    std::fs::write(&path, "").unwrap();
-    let config = Config::load(Some(&path), None).unwrap();
-    assert_eq!(config.github_token_env, None);
-    unsafe {
-        std::env::set_var("GITHUB_TOKEN", "gh-default");
-    }
-    assert_eq!(config.github_token().as_deref(), Some("gh-default"));
-    unsafe {
-        std::env::remove_var("GITHUB_TOKEN");
-    }
-    assert_eq!(config.github_token(), None);
+    // `kind`/url/token_env may all be omitted at parse time
+    // (resolution rules live in the binary).
+    let bare: ConfigFile = toml::from_str("[providers.x]\n").unwrap();
+    assert_eq!(bare.providers["x"].kind, None);
+    assert_eq!(bare.providers["x"].url, None);
+    assert_eq!(bare.providers["x"].token_env, None);
 
-    // [github] token_env names a different variable.
-    std::fs::write(&path, "[github]\ntoken_env = \"TABA_GH_TEST_KEY\"\n").unwrap();
-    let config = Config::load(Some(&path), None).unwrap();
-    assert_eq!(config.github_token_env.as_deref(), Some("TABA_GH_TEST_KEY"));
-    unsafe {
-        std::env::set_var("TABA_GH_TEST_KEY", "gh-custom");
-    }
-    assert_eq!(config.github_token().as_deref(), Some("gh-custom"));
-    // An unset GITHUB_TOKEN does not matter when another name is given.
-    assert!(std::env::var("GITHUB_TOKEN").is_err());
-    unsafe {
-        std::env::remove_var("TABA_GH_TEST_KEY");
-    }
-    assert_eq!(config.github_token(), None);
+    let github: ConfigFile =
+        toml::from_str("[providers.ghe]\ntype = \"github\"\nurl = \"https://ghe.test\"\n").unwrap();
+    assert_eq!(github.providers["ghe"].kind, Some(ProviderKind::Github));
 }
 
 #[test]
-fn reviewer_github_token_env_overrides_the_variable_name() {
-    let _guard = isolate_global_config();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("reviewer.toml");
-    std::fs::write(&path, "[github]\ntoken_env = \"TABA_GH_FILE_KEY\"\n").unwrap();
-    unsafe {
-        std::env::set_var("REVIEWER_GITHUB_TOKEN_ENV", "TABA_GH_OVERRIDE_KEY");
-        std::env::set_var("TABA_GH_OVERRIDE_KEY", "gh-overridden");
-    }
-    let config = Config::load(Some(&path), None).unwrap();
-    assert_eq!(
-        config.github_token_env.as_deref(),
-        Some("TABA_GH_OVERRIDE_KEY")
-    );
-    assert_eq!(config.github_token().as_deref(), Some("gh-overridden"));
-    unsafe {
-        std::env::remove_var("REVIEWER_GITHUB_TOKEN_ENV");
-        std::env::remove_var("TABA_GH_OVERRIDE_KEY");
-    }
-    // The env override wins over the file's name for the duration of
-    // the load; cleanup was done above while the vars were still set.
-}
-
-#[test]
-fn github_section_replaces_global_whole_and_merges_over_base() {
+fn providers_section_merges_keyed_whole_over_global() {
     let _guard = isolate_global_config();
     let global = tempfile::tempdir().unwrap();
     let global_path = global.path().join("reviewer.toml");
-    std::fs::write(&global_path, "[github]\ntoken_env = \"GLOBAL_GH_KEY\"\n").unwrap();
+    std::fs::write(
+        &global_path,
+        "[providers.selfhosted]\ntype = \"forgejo\"\nurl = \"https://global.test\"\ntoken_env = \"GLOBAL_KEY\"\n\n[providers.keep]\ntype = \"github\"\ntoken_env = \"KEEP_KEY\"\n",
+    )
+    .unwrap();
     crate::config::GLOBAL_CONFIG_FILE_OVERRIDE
         .lock()
         .unwrap()
         .replace(global_path.clone());
 
-    // A project file without [github] inherits the global section.
+    // A project file without [providers] inherits the global sections wholesale.
     let project = tempfile::tempdir().unwrap();
     let project_path = project.path().join("reviewer.toml");
     std::fs::write(&project_path, "").unwrap();
     let config = Config::load(Some(&project_path), None).unwrap();
     assert_eq!(
-        config.github_token_env.as_deref(),
-        Some("GLOBAL_GH_KEY"),
-        "an empty project file keeps the global [github]"
+        config.providers["selfhosted"].url.as_deref(),
+        Some("https://global.test"),
+        "an empty project file keeps the global [providers]"
+    );
+    assert_eq!(
+        config.providers["keep"].token_env.as_deref(),
+        Some("KEEP_KEY")
+    );
+
+    // A project [providers.NAME] replaces the global same-key section
+    // whole (not field-merged); other keys keep their global values.
+    let project_path = project.path().join("reviewer.toml");
+    std::fs::write(
+        &project_path,
+        "[providers.selfhosted]\ntype = \"forgejo\"\nurl = \"https://project.test\"\n",
+    )
+    .unwrap();
+    let config = Config::load(Some(&project_path), None).unwrap();
+    assert_eq!(
+        config.providers["selfhosted"].url.as_deref(),
+        Some("https://project.test")
+    );
+    assert_eq!(
+        config.providers["selfhosted"].token_env, None,
+        "the project entry replaces the global one whole (no field merge)"
+    );
+    assert_eq!(
+        config.providers["keep"].token_env.as_deref(),
+        Some("KEEP_KEY"),
+        "unrelated global providers are kept"
     );
 
     crate::config::GLOBAL_CONFIG_FILE_OVERRIDE
         .lock()
         .unwrap()
         .take();
+}
+
+#[test]
+fn providers_reject_unknown_keys_and_unknown_type() {
+    let err = toml::from_str::<ConfigFile>("[providers.x]\nextraneous = true\n").unwrap_err();
+    let message = format!("{err}");
+    assert!(
+        message.contains("extraneous") || message.contains("unknown"),
+        "unexpected error: {message}"
+    );
+
+    let err = toml::from_str::<ConfigFile>("[providers.x]\ntype = \"bogus\"\n").unwrap_err();
+    let message = format!("{err}");
+    assert!(
+        message.contains("bogus") || message.contains("unknown"),
+        "unexpected error: {message}"
+    );
 }

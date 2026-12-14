@@ -18,7 +18,9 @@ pub mod skills;
 pub mod synthesis;
 
 pub use agents::{AgentDefinition, AgentRunOutcome, AgentStats, registry};
-pub use config::{Config, GithubConfig, LimitsConfig, Pricing, PricingConfig, ProfileSelection};
+pub use config::{
+    Config, LimitsConfig, Pricing, PricingConfig, ProfileSelection, ProviderConfig, ProviderKind,
+};
 pub use context::{RepoContext, Toolchain};
 pub use diff::{FileDiff, Hunk, parse_unified_diff};
 pub use llm::{LlmClient, LlmConfig, LlmError, LlmOutput};
@@ -43,7 +45,7 @@ pub enum ReviewMode {
     #[default]
     Local,
     /// A pull request; `base`/`head` are the SHAs the diff spans,
-    /// as reported by GitHub.
+    /// as reported by the git provider.
     PullRequest { base: String, head: String },
 }
 

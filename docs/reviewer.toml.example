@@ -29,8 +29,6 @@
 #   REVIEWER_API_KEY_ENV     name of the env var holding the API key
 #   REVIEWER_API_KEY_KEYRING keyring service name for the API key
 #   REVIEWER_API_KEY_ACCOUNT keyring account name for the API key
-#   REVIEWER_GITHUB_TOKEN_ENV name of the env var holding the GitHub
-#                            token ([github] token_env)
 #
 # This file must keep `profile = "local"` matching a
 # `[profiles.<name>]` entry below: the file-level `profile` key must
@@ -88,15 +86,20 @@ default_model = "local-model"
 # synthesizer = { model = "synthesizer-model" }
 # planner     = { model = "planner-model" }
 
-# GitHub API access for pull-request data (REST, raw file contents,
-# and the PR-head git fetch). Without a token, taba reads public
-# repositories anonymously, subject to GitHub's rate limits. The
-# token itself is never stored in config: `token_env` names the
-# environment variable holding it. When this whole section is absent,
-# GITHUB_TOKEN is consulted; REVIEWER_GITHUB_TOKEN_ENV overrides the
-# variable name for one run.
-# [github]
-# token_env = "GH_TOKEN"
+# Named git providers for pull-request review (`taba --provider NAME`).
+# Built-in: github (https://github.com, token env GITHUB_TOKEN),
+# codeberg (https://codeberg.org, token env CODEBERG_TOKEN),
+# fedoraforge (https://forge.fedoraproject.org, token env
+# FEDORAFORGE_TOKEN). The token itself is never stored in config:
+# `token_env` names the environment variable holding it. Unset or
+# empty env => anonymous access.
+# Keyed entries replace same-key global sections whole (not
+# field-merged): each [providers.NAME] replaces the global same-name
+# section entirely.
+# [providers.selfhosted]
+# type = "forgejo"                    # default; "github" also allowed
+# url  = "https://git.example.com"    # required (forgejo or Enterprise github)
+# token_env = "MY_FORGEJO_TOKEN"      # default for forgejo: FORGEJO_TOKEN
 
 [limits]
 # All optional; these are the defaults.

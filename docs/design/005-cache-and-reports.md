@@ -18,7 +18,7 @@ engine never reads or writes it.
   requires `schema == 1`; the stored `markdown` string is replayed
   verbatim, not re-rendered.
 - Keys (`src/review.rs::review_cache_key`):
-  - PR mode: `pr-<head SHA>`.
+  - PR mode: `<provider>-pr-<head SHA>` (provider name sanitized).
   - Working tree: the full `HEAD` commit id; the literal `"worktree"`
     before the first commit.
   - `--patch` reviews: no key — never cached, always run fresh.

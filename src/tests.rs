@@ -10,11 +10,13 @@ use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEven
 use git2::{Repository, Signature};
 
 use super::{
-    App, Color, CommentSide, EntryKind, LaunchOptions, MIN_TERMINAL_HEIGHT, Pane, PrCommentAnchor,
-    PrCommit, PrData, PrFile, PrLabel, PrReviewComment, ProfileChoice, Rect, align_file_lines,
-    build_patch_summary, label_foreground, mark_pr_comments, modal_close_rect, parse_github_color,
-    parse_pr_spec, parse_repo_spec, pr_file_change, pr_file_has_comment, pr_header_height,
-    pr_snapshot, review_thread_for_row, sanitize_terminal_text, ui_areas, wrap::WrapMode,
+    App, Color, CommentSide, EntryKind, FjFile, FjIssueSummary, FjPull, FjReview, FjReviewComment,
+    LaunchOptions, MIN_TERMINAL_HEIGHT, Pane, PrCommentAnchor, PrCommit, PrData, PrFile, PrLabel,
+    PrReviewComment, ProfileChoice, Rect, absorb_forgejo_review_comments, align_file_lines,
+    build_patch_summary, comment_sinks, forgejo_files, label_foreground, mark_pr_comments,
+    modal_close_rect, parse_github_color, parse_pr_spec, parse_repo_spec, pr_file_change,
+    pr_file_has_comment, pr_header_height, pr_snapshot, provider, review_thread_for_row,
+    sanitize_terminal_text, ui_areas, wrap::WrapMode,
 };
 
 struct TempDirectory(PathBuf);
@@ -84,12 +86,12 @@ fn terminal_control_characters_are_rendered_as_text() {
 #[test]
 fn parses_public_pr_identifiers() {
     let repo = parse_repo_spec("octocat/hello-world").unwrap();
-    let pr = parse_pr_spec(&repo, "42").unwrap();
+    let pr = parse_pr_spec(provider::test_spec_github(), &repo, "42").unwrap();
     assert_eq!(pr.owner, "octocat");
     assert_eq!(pr.repository, "hello-world");
     assert_eq!(pr.number, 42);
     assert!(parse_repo_spec("octocat").is_err());
-    assert!(parse_pr_spec(&repo, "0").is_err());
+    assert!(parse_pr_spec(provider::test_spec_github(), &repo, "0").is_err());
 }
 
 #[test]
@@ -128,7 +130,8 @@ fn review_comment_lines_are_marked_on_the_matching_side() {
         review_comments: HashMap::new(),
         review_comment_counts: HashMap::new(),
         client: reqwest::blocking::Client::new(),
-        github_token: None,
+        provider: provider::test_spec_github(),
+        provider_token: None,
     };
     mark_pr_comments(&mut rows, "src/file.rs", "head", &pr);
     assert!(rows[0].original_has_comment);
@@ -473,7 +476,8 @@ fn worktree_entries_precede_history_and_selection_updates_details() {
                 2,
             )]),
             client: reqwest::blocking::Client::new(),
-            github_token: None,
+            provider: provider::test_spec_github(),
+            provider_token: None,
         }),
         &LaunchOptions::default(),
     )
@@ -638,7 +642,8 @@ fn r_refreshes_pr_updates_entries_and_keeps_prompt() {
         review_comments: Default::default(),
         review_comment_counts: Default::default(),
         client: reqwest::blocking::Client::new(),
-        github_token: None,
+        provider: provider::test_spec_github(),
+        provider_token: None,
     };
     let old_head = "1111111111111111111111111111111111111111".to_owned();
     let new_head = "2222222222222222222222222222222222222222".to_owned();
@@ -1584,7 +1589,8 @@ fn pr_snapshot_maps_fields_and_sorts_review_threads() {
         ]),
         review_comment_counts: HashMap::new(),
         client: reqwest::blocking::Client::new(),
-        github_token: None,
+        provider: provider::test_spec_github(),
+        provider_token: None,
     };
 
     let snapshot = pr_snapshot(&pr);
@@ -1824,7 +1830,8 @@ fn worktree_poll_is_inert_while_a_modal_is_open_or_in_pr_mode() {
         review_comments: HashMap::new(),
         review_comment_counts: HashMap::new(),
         client: reqwest::blocking::Client::new(),
-        github_token: None,
+        provider: provider::test_spec_github(),
+        provider_token: None,
     });
     fs::write(
         temp2.0.join("tracked.txt"),
@@ -1837,4 +1844,160 @@ fn worktree_poll_is_inert_while_a_modal_is_open_or_in_pr_mode() {
         pr_app.diff_rows[1].modified_text, "line 2 edited",
         "PR mode must not refresh from the working tree"
     );
+}
+
+#[test]
+fn forgejo_detail_json_deserializes() {
+    let json = r#"{
+            "head": {"sha": "abc123", "ref": "feature"},
+            "base": {"sha": "def456", "ref": "main"},
+            "labels": [{"name": "bug", "color": "0052cc"}],
+            "title": "Fix the thing",
+            "body": "description text",
+            "user": {"login": "octocat"},
+            "created_at": "2026-01-02T03:04:05Z",
+            "html_url": "https://git.example.com/o/r/pulls/7",
+            "draft": false
+        }"#;
+    let pull: FjPull = serde_json::from_str(json).unwrap();
+    assert_eq!(pull.head.sha, "abc123");
+    assert_eq!(pull.base.sha, "def456");
+    assert_eq!(pull.base.ref_.as_deref(), Some("main"));
+    assert_eq!(pull.labels.len(), 1);
+    assert_eq!(pull.labels[0].color, "0052cc");
+    assert_eq!(pull.user.as_ref().unwrap().login, "octocat");
+    assert_eq!(
+        pull.html_url.as_deref(),
+        Some("https://git.example.com/o/r/pulls/7")
+    );
+}
+
+#[test]
+fn forgejo_issue_summary_keeps_pull_request_meta() {
+    let json = r#"{
+            "number": 15664,
+            "title": "Bump xz",
+            "state": "open",
+            "updated_at": "2026-12-14T19:09:23+01:00",
+            "labels": [{"name": "dependency-upgrade", "color": "0052cc"}],
+            "user": {"login": "renovate"},
+            "pull_request": {"merged": false, "draft": true, "html_url": "https://git.example.com/o/r/pulls/15664"}
+        }"#;
+    let issue: FjIssueSummary = serde_json::from_str(json).unwrap();
+    assert_eq!(issue.number, 15664);
+    assert_eq!(issue.pull_request.as_ref().unwrap().draft, Some(true));
+
+    // A plain issue: no pull_request marker.
+    let plain = r#"{
+            "number": 1, "title": "t", "state": "open", "updated_at": "2026-12-14T19:09:23+01:00",
+            "labels": [], "user": null
+        }"#;
+    let issue: FjIssueSummary = serde_json::from_str(plain).unwrap();
+    assert!(issue.pull_request.is_none());
+    assert!(issue.user.is_none());
+}
+
+#[test]
+fn forgejo_reviews_and_comments_json_deserialize() {
+    let json = r#"[{"id": 42, "commit_id": "deadbeef", "comments_count": 2, "state": "COMMENT"}]"#;
+    let reviews: Vec<FjReview> = serde_json::from_str(json).unwrap();
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0].id, 42);
+    assert_eq!(reviews[0].comments_count, 2);
+
+    let json = r#"[{
+            "id": 900,
+            "pull_request_review_id": 42,
+            "path": "src/lib.rs",
+            "position": 107,
+            "original_position": 88,
+            "body": "nit",
+            "user": {"login": "reviewer"},
+            "created_at": "2026-12-14T20:00:00+01:00",
+            "commit_id": "deadbeef",
+            "original_commit_id": null
+        }]"#;
+    let comments: Vec<FjReviewComment> = serde_json::from_str(json).unwrap();
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0].position, 107);
+    assert_eq!(comments[0].original_position, 88);
+    assert_eq!(comments[0].commit_id.as_deref(), Some("deadbeef"));
+}
+
+#[test]
+fn forgejo_comment_mapping_counts_and_positions() {
+    let mut comments = HashMap::<String, Vec<PrCommentAnchor>>::new();
+    let mut review_comments = HashMap::<String, Vec<PrReviewComment>>::new();
+    let mut counts = HashMap::<String, usize>::new();
+    let json = r#"[
+            {"id": 1, "pull_request_review_id": 42, "path": "a.rs", "position": 107,
+             "original_position": 0, "body": "right side", "user": {"login": "r"},
+             "created_at": "2026-12-14T20:00:00Z", "commit_id": "headsha",
+             "original_commit_id": null},
+            {"id": 2, "pull_request_review_id": 42, "path": "b.rs", "position": 0,
+             "original_position": 88, "body": "left side", "user": {"login": "r"},
+             "created_at": "2026-12-14T20:01:00Z", "commit_id": null,
+             "original_commit_id": "basesha"}
+        ]"#;
+    let list: Vec<FjReviewComment> = serde_json::from_str(json).unwrap();
+    absorb_forgejo_review_comments(
+        list,
+        &mut comment_sinks(&mut comments, &mut review_comments, &mut counts),
+    );
+    assert_eq!(comments["a.rs"][0].line, 107);
+    assert_eq!(comments["a.rs"][0].side, CommentSide::Right);
+    assert_eq!(comments["b.rs"][0].line, 88);
+    assert_eq!(comments["b.rs"][0].side, CommentSide::Left);
+    assert_eq!(counts["headsha"], 1);
+    assert_eq!(counts["basesha"], 1);
+    assert_eq!(review_comments["a.rs"][0].in_reply_to_id, None);
+}
+
+#[test]
+fn forgejo_file_status_is_normalized_at_mapping() {
+    let files = vec![
+        FjFile {
+            filename: "a".to_owned(),
+            previous_filename: None,
+            status: "deleted".to_owned(),
+            additions: 0,
+            deletions: 3,
+        },
+        FjFile {
+            filename: "b".to_owned(),
+            previous_filename: None,
+            status: "changed".to_owned(),
+            additions: 1,
+            deletions: 1,
+        },
+        FjFile {
+            filename: "c".to_owned(),
+            previous_filename: None,
+            status: "renamed".to_owned(),
+            additions: 0,
+            deletions: 0,
+        },
+        FjFile {
+            filename: "d".to_owned(),
+            previous_filename: Some("d0".to_owned()),
+            status: "added".to_owned(),
+            additions: 5,
+            deletions: 0,
+        },
+    ];
+    let patches: std::collections::HashMap<String, Option<String>> = [
+        ("a".to_owned(), Some("@@ -1,3 +0,0 @@\n-x\n".to_owned())),
+        ("b".to_owned(), Some("@@ -1,1 +1,1 @@\n-y\n+z\n".to_owned())),
+        ("c".to_owned(), None),
+        ("d".to_owned(), Some("@@ -0,0 +1,5 @@\n+new\n".to_owned())),
+    ]
+    .into_iter()
+    .collect();
+    let files = forgejo_files(files, &patches);
+    assert_eq!(files[0].status, "removed");
+    assert_eq!(files[1].status, "modified");
+    assert_eq!(files[2].status, "renamed");
+    assert_eq!(files[2].patch, None);
+    assert_eq!(files[3].previous_filename.as_deref(), Some("d0"));
+    assert!(files[3].patch.as_deref().unwrap().starts_with("@@"));
 }

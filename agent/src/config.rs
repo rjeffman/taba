@@ -58,7 +58,7 @@ pub const CONFIG_FILE_NAME: &str = "reviewer.toml";
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-pub struct ProviderConfig {
+pub struct LlmProviderConfig {
     pub base_url: Option<String>,
     /// Default model for every role (specialist, synthesizer, planner)
     /// that does not name its own model. Multi-model gateways such as
@@ -94,7 +94,7 @@ pub struct ProviderConfig {
     pub api_key_keyring_account: Option<String>,
 }
 
-impl ProviderConfig {
+impl LlmProviderConfig {
     /// Overlay `self` on top of `base`: every field of `self` that is
     /// set replaces the base value; unset fields inherit from `base`.
     fn merged_over(self, base: &Self) -> Self {
@@ -360,17 +360,31 @@ pub struct SkillsConfig {
     pub directories: Vec<PathBuf>,
 }
 
-/// GitHub API access settings. The token itself is never stored in
-/// configuration: `token_env` names the environment variable holding
-/// it, exactly like `provider.api_key_env`.
-#[derive(Debug, Clone, Deserialize, Default)]
+/// Configuration of a named git provider (used with `taba --provider NAME`).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct GithubConfig {
-    /// Name of the environment variable holding the GitHub token
-    /// (e.g. `GH_TOKEN`). Unset or empty means anonymous access,
-    /// subject to GitHub's rate limits. When the whole `[github]`
-    /// section is absent, taba still checks `GITHUB_TOKEN`.
+pub struct ProviderConfig {
+    /// Provider kind: `"github"` or `"forgejo"`. `None` (the key is
+    /// omitted) means "not configured"; resolution defaults to
+    /// `forgejo` for custom providers and to the built-in's kind when
+    /// overriding a built-in entry. `github` is only useful for
+    /// GitHub Enterprise with a custom URL.
+    #[serde(rename = "type")]
+    pub kind: Option<ProviderKind>,
+    /// Instance base URL, e.g. `https://codeberg.org`. Required for
+    /// `type = "forgejo"` (custom instances). For `github`, omit to
+    /// use github.com; only needed for GitHub Enterprise.
+    pub url: Option<String>,
+    /// Name of the environment variable holding the API/git token.
+    /// Empty or unset env var ⇒ anonymous access.
     pub token_env: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    Forgejo,
+    Github,
 }
 
 /// A named provider/roles profile selected with `--profile NAME`.
@@ -379,7 +393,7 @@ pub struct GithubConfig {
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileConfig {
-    pub provider: Option<ProviderConfig>,
+    pub provider: Option<LlmProviderConfig>,
     pub roles: Option<RolesConfig>,
 }
 
@@ -412,7 +426,7 @@ pub struct ConfigFile {
     /// the `REVIEWER_PROFILE` environment variable override it. Must
     /// name a `[profiles.<name>]` entry.
     pub profile: Option<String>,
-    pub provider: Option<ProviderConfig>,
+    pub provider: Option<LlmProviderConfig>,
     pub roles: Option<RolesConfig>,
     pub limits: Option<RawLimitsConfig>,
     #[serde(default)]
@@ -425,16 +439,18 @@ pub struct ConfigFile {
     /// Skill discovery: directories scanned for skill folders.
     #[serde(default)]
     pub skills: Option<SkillsConfig>,
-    /// GitHub API access; `[github]` replaces the global section whole.
+    /// Named git providers for pull-request review
+    /// (`taba --provider NAME`); keyed entries replace same-key global
+    /// counterparts whole, same merge rule as `agents`/`profiles`.
     #[serde(default)]
-    pub github: Option<GithubConfig>,
+    pub providers: std::collections::BTreeMap<String, ProviderConfig>,
 }
 
 impl ConfigFile {
     /// Overlay `self` on top of `base`: `profile`, `provider`, `roles`,
     /// and `limits` merge field by field (set fields win); keyed entries
-    /// (`agents`, `profiles`, `pricing`) replace same-key entries in
-    /// `base` whole; `[skills]` replaces the global section whole.
+    /// (`agents`, `profiles`, `pricing`, `providers`) replace same-key
+    /// entries in `base` whole; `[skills]` replaces the global section whole.
     fn merged_over(self, base: &Self) -> Self {
         fn overlay<T: Clone>(
             over: Option<T>,
@@ -467,8 +483,12 @@ impl ConfigFile {
                 pricing.extend(self.pricing);
                 pricing
             },
+            providers: {
+                let mut p = base.providers.clone();
+                p.extend(self.providers);
+                p
+            },
             skills: self.skills.or_else(|| base.skills.clone()),
-            github: self.github.or_else(|| base.github.clone()),
         }
     }
 }
@@ -514,10 +534,9 @@ pub struct Config {
     pub pricing: Pricing,
     /// Skill discovery: directories scanned for skill folders.
     pub skills: SkillsConfig,
-    /// Name of the environment variable holding the GitHub API token
-    /// ([github] token_env; `GITHUB_TOKEN` when unset). Empty access
-    /// is anonymous when the variable is missing or empty.
-    pub github_token_env: Option<String>,
+    /// Named git providers for pull-request review, keyed by name
+    /// (`[providers.NAME]`). Empty when no file defines any.
+    pub providers: std::collections::BTreeMap<String, ProviderConfig>,
     /// Context window of `[provider] default_model` in tokens
     /// (`[provider] context_window`). `None` when unset.
     pub provider_context_window: Option<u32>,
@@ -543,7 +562,7 @@ impl Default for Config {
             agents: std::collections::BTreeMap::new(),
             pricing: Pricing::new(),
             skills: SkillsConfig::default(),
-            github_token_env: None,
+            providers: std::collections::BTreeMap::new(),
             provider_context_window: None,
             active_profile: None,
             available_profiles: Vec::new(),
@@ -570,8 +589,9 @@ impl Config {
     /// (`-c/--config`), which replaces the project slot and does not
     /// stack on it. In the overlay, `profile`, `provider`, `roles`,
     /// and `limits` merge field by field (set fields win); keyed
-    /// entries (`agents`, `profiles`, `pricing`) and `[skills]`
-    /// replace same-key global counterparts whole. When `profile` is
+    /// entries (`agents`, `profiles`, `pricing`, `providers`) and
+    /// `[skills]` replace same-key global counterparts whole. When
+    /// `profile` is
     /// given (or the merged file's `profile` key, or the
     /// `REVIEWER_PROFILE` environment variable, in that precedence),
     /// the named profile's provider/roles merge field-by-field over
@@ -665,7 +685,7 @@ impl Config {
             agents: file.agents,
             pricing: file.pricing,
             skills: file.skills.unwrap_or_default(),
-            github_token_env: file.github.and_then(|g| g.token_env),
+            providers: file.providers,
             source: None,
         }
     }
@@ -679,7 +699,6 @@ impl Config {
                 "REVIEWER_API_KEY_ACCOUNT",
                 &mut self.api_key_keyring_account,
             ),
-            ("REVIEWER_GITHUB_TOKEN_ENV", &mut self.github_token_env),
         ] {
             if let Ok(v) = std::env::var(var)
                 && !v.is_empty()
@@ -693,15 +712,6 @@ impl Config {
             self.specialist_model = Some(v.clone());
             self.synthesizer_model = Some(v);
         }
-    }
-
-    /// The GitHub API token, when configured: the environment variable
-    /// named by `[github] token_env` / `REVIEWER_GITHUB_TOKEN_ENV`, or
-    /// `GITHUB_TOKEN` when neither names one. `None` means anonymous
-    /// access (public data, subject to GitHub's rate limits).
-    pub fn github_token(&self) -> Option<String> {
-        let var = self.github_token_env.as_deref().unwrap_or("GITHUB_TOKEN");
-        std::env::var(var).ok().filter(|token| !token.is_empty())
     }
 }
 

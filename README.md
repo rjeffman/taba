@@ -6,7 +6,7 @@ history, and a headless mode that writes a review report and exits
 with CI-friendly status codes.
 
 The goal is one command for the whole review workflow. Point it at a
-working tree, a diff file, or a GitHub pull request; taba shows the
+working tree, a diff file, or a pull request; taba shows the
 change set the way a human reviewer would read it — side-by-side
 original/modified panes with syntax highlighting, patch summaries,
 commit history, existing review comments — and, on request, runs a
@@ -15,7 +15,7 @@ review the change from one angle (correctness, security, tests, API
 compatibility, performance, maintainability) with their own model and
 settings, and a synthesizer merges their findings into a single
 ordered report with a verdict. taba talks to any OpenAI-compatible
-chat-completions endpoint, needs no GitHub authentication for public
+chat-completions endpoint, needs no provider authentication for public
 pull requests, and keeps its state — skills, cache, PR checkouts —
 under `$HOME`, never inside the reviewed repository.
 
@@ -59,6 +59,29 @@ Every configuration key, default, and `REVIEWER_*` environment
 override is documented in
 [`docs/reviewer.toml.example`](docs/reviewer.toml.example).
 
+### Using a self-hosted Forgejo instance
+
+PR reviews default to GitHub. Built-in `codeberg` and `fedoraforge`
+need no configuration. For any other Forgejo instance, name it in
+`reviewer.toml`:
+
+```toml
+[providers.selfhosted]
+type = "forgejo"                    # default
+url  = "https://git.example.com"    # required
+token_env = "MY_FORGEJO_TOKEN"      # optional; token stays in the environment
+```
+
+Then select it for a PR review:
+
+```sh
+export MY_FORGEJO_TOKEN=…           # omit for anonymous access
+taba --provider selfhosted --repo OWNER/REPO --pr NUM /path/to/clone
+```
+
+The same `--provider selfhosted` flag works with `--tui` and with
+`--label LABEL`.
+
 ## Reviewing local changes in the TUI
 
 Start the TUI on a repository with `taba --tui .`, adding `--review`
@@ -101,13 +124,15 @@ The TUI's full layout, key reference, and review flow — including
 mouse support, line-break modes, configuration profiles, and report
 import — are in [`docs/guides/tui.md`](docs/guides/tui.md).
 
-## Reviewing a GitHub pull request in the TUI
+## Reviewing a pull request in the TUI
 
 `taba --tui --repo OWNER/REPO --pr NUM /path/to/clone` loads a public
 pull request without authentication: commits, changed files with
 their patches and additions/deletions counts, labels, review-comment
 threads, and the base and head versions of each file, fetched
-straight from the GitHub REST API. The repository path is any local
+straight from the provider's REST API. PRs default to GitHub;
+`--provider NAME` picks `codeberg`, `fedoraforge`, or any
+`[providers.NAME]` from `reviewer.toml`. The repository path is any local
 clone with the same history — it is used to materialize the PR head
 for the review, described below. With `--label LABEL` instead of
 `--pr`, taba opens a selector of open pull requests whose labels
@@ -125,7 +150,7 @@ checkout of the PR head, materialized under
 `~/.cache/code-reviewer/checkouts/` as a clone of your repository
 (usually hardlinked, so cheap) with the PR ref fetched from upstream;
 the checkout is reused while the head SHA matches. When the pull
-request is updated on GitHub, press `R` to re-fetch it; the next
+request is updated on the provider, press `R` to re-fetch it; the next
 `Ctrl+R` reviews the new head, keeping the extra prompt, and finished
 PR reviews are cached keyed by the head SHA like local ones.
 
@@ -221,9 +246,9 @@ worked example — is in
 ## Documentation
 
 User guides live in [`docs/guides/`](docs/guides/) — the headless CLI
-reference, the TUI, GitHub pull-request review, and customizing
+reference, the TUI, pull-request review, and customizing
 agents. [`docs/reviewer.toml.example`](docs/reviewer.toml.example)
 documents every configuration key with its default. Design documents
 are in [`docs/design/`](docs/design/): the review pipeline, agent
-skills, the TUI, the GitHub PR integration, and the cache-and-reports
+skills, the TUI, the pull-request integration, and the cache-and-reports
 design.

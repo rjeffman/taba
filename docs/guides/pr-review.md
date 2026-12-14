@@ -1,14 +1,17 @@
-# GitHub pull-request review
+# Pull-request review (GitHub, Forgejo)
 
-`taba` can review a public GitHub pull request without
-authentication or external commands: commits, files, patches,
-labels, review comment threads, and base/head file contents are
-fetched straight from the GitHub REST API and raw.githubusercontent.com.
+`taba` can review a public pull request on GitHub, Codeberg, or a
+self-hosted Forgejo/GitHub instance without authentication or
+external commands: commits, files, patches, labels, review comment
+threads, and base/head file contents are fetched straight from the
+provider's REST API. Pick the provider with `--provider NAME`
+(`github` by default; also `codeberg`, `fedoraforge`, or any
+`[providers.NAME]` you declare in `reviewer.toml`).
 
 ```sh
-taba --repo OWNER/REPO --pr NUM <REPOSITORY_PATH>            # headless
-taba --tui --repo OWNER/REPO --pr NUM <REPOSITORY_PATH>       # TUI
-taba --tui --repo OWNER/REPO --label LABEL <REPOSITORY_PATH>  # pick by label
+taba --repo OWNER/REPO --pr NUM <REPOSITORY_PATH>                            # GitHub (default)
+taba --provider codeberg --repo OWNER/REPO --pr NUM <REPOSITORY_PATH>        # Codeberg
+taba --tui --repo OWNER/REPO --label LABEL <REPOSITORY_PATH>                  # TUI, pick by label
 ```
 
 `REPOSITORY_PATH` is a local clone of the repository (any clone
@@ -20,17 +23,24 @@ opens a TUI selector.
 ## What is loaded
 
 - The PR itself: title, author, creation date, labels (with their
-  GitHub colors), URL, base and head SHAs, base branch.
+  colors), URL, base and head SHAs, base branch.
 - Every commit (message and SHA), ordered oldest to newest.
 - Every changed file with its patch, additions/deletions counts,
   status, and previous name for renames.
 - Review comment threads (path, line, side, body, author, replies).
 - Base and head versions of each file for the side-by-side view.
 
-All requests are unauthenticated (public PRs only) with a 20 s
-timeout, paginated 100 items per page. Files without a textual
-patch (e.g. binary-only changes) cannot be reviewed: the run fails
-with `pull request has no textual patches to review`.
+Unless the provider names a token environment variable (built-ins:
+`GITHUB_TOKEN`, `CODEBERG_TOKEN`, `FEDORAFORGE_TOKEN`; custom:
+`[providers.NAME] token_env`), requests are unauthenticated (public
+PRs only). A set token is used for all requests (`Bearer` on
+GitHub, `token` on Forgejo) and for the `git fetch` that
+materializes the checkout. All requests carry a 20 s timeout, and
+are paginated 100 items per page. Token variables are read from the
+environment at run time; nothing is stored.
+
+Files without a textual patch (e.g. binary-only changes) cannot be
+reviewed: the run fails with `pull request has no textual patches to review`.
 
 ## The "AI Assisted Review" info pane
 
@@ -61,11 +71,11 @@ its AI code review). An empty match shows the plain local TUI.
 The review — including preflight scripts and context expansion —
 runs against a local checkout of the pull-request head,
 materialized under
-`~/.cache/code-reviewer/checkouts/pr-<number>-<short head SHA>/`:
+`~/.cache/code-reviewer/checkouts/<provider>-pr-<number>-<short head SHA>/`:
 
 - The checkout is a local clone of *your* repository (usually
   hardlinked, so cheap) with `refs/pull/<n>/head` fetched from the
-  upstream `https://github.com/<owner>/<repo>.git`.
+  upstream `<provider url>/<owner>/<repo>.git` (https).
 - The marker file `.taba-checkout-sha` inside it holds the head
   SHA; it is written last, so an interrupted build can never be
   mistaken for a complete checkout.
@@ -77,14 +87,15 @@ materialized under
 - When the PR head is already present locally (you have the PR
   checked out), a failed upstream fetch is not an error.
 
-The displayed file contents come from raw.githubusercontent.com,
+The displayed file contents come from the provider's raw-file URL,
 not the checkout; only the review pipeline uses the checkout.
 
 ## Review cache
 
 Finished PR reviews are cached under `~/.cache/code-reviewer/`
-keyed by the PR head SHA. Re-opening the same PR restores its
-results without re-running (the status line notes `(cached)`), and
+keyed by `<provider>-pr-<head SHA>`. Re-opening the same PR
+restores its results without re-running (the status line notes
+`(cached)`), and
 `Ctrl+R` offers a re-run with a before/after comparison. See
 `docs/guides/tui.md`.
 

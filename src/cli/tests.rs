@@ -282,3 +282,60 @@ fn patch_files_are_validated_like_the_old_cli() {
             .contains("not a unified diff")
     );
 }
+
+#[test]
+fn provider_parses_in_both_modes_and_defaults_to_github() {
+    for mode in [&[][..], &["--tui"][..]] {
+        let mut list = mode.to_vec();
+        list.extend([
+            "--provider",
+            "codeberg",
+            "--repo",
+            "owner/repo",
+            "--pr",
+            "3",
+            "/tmp/repo",
+        ]);
+        let parsed = args(&list);
+        assert_eq!(parsed.provider.as_deref(), Some("codeberg"));
+        assert_eq!(parsed.pr_number, Some(3));
+    }
+    let parsed = args(&[
+        "--provider=codeberg",
+        "--repo=owner/repo",
+        "--pr=3",
+        "/tmp/repo",
+    ]);
+    assert_eq!(parsed.provider.as_deref(), Some("codeberg"));
+    // Provider is a pull-request modifier only: accepted only with --repo.
+    assert!(err(&["--provider", "codeberg", "/tmp/repo"]).contains("--provider requires --repo"));
+    // The equals form is accepted too.
+    assert!(err(&["--provider=", "--repo=o/r", "--pr=1", "/tmp/repo"]).contains("provider name"));
+}
+
+#[test]
+fn provider_may_only_be_specified_once() {
+    assert_eq!(
+        err(&[
+            "--provider",
+            "codeberg",
+            "--provider",
+            "github",
+            "--repo",
+            "o/r",
+            "--pr",
+            "1",
+            "/tmp/repo"
+        ]),
+        "--provider may only be specified once"
+    );
+    assert!(err(&["--provider"]).contains("--provider requires a provider name"));
+}
+
+#[test]
+fn help_text_mentions_provider_and_builtin_list() {
+    let found = crate::cli::print_help_for_test();
+    for needle in ["--provider NAME", "github (default), codeberg, fedoraforge"] {
+        assert!(found.contains(needle), "help text missing {needle:?}");
+    }
+}

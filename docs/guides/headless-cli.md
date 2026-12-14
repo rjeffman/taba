@@ -40,7 +40,8 @@ Shared with the TUI (see `docs/guides/tui.md`):
 | `-p, --profile NAME` | select a `reviewer.toml` `[profiles.<name>]` entry |
 | `--patch DIFF_FILE` | review the diff in `DIFF_FILE` |
 | `--pr NUM` | review pull request `NUM` of `--repo OWNER/REPO` |
-| `--repo OWNER/REPO` | GitHub repository for pull-request review |
+| `--provider NAME` | pull-request provider (`github`, `codeberg`, `fedoraforge`, or any `[providers.NAME]`); default `github`; requires `--repo`/`--pr` |
+| `--repo OWNER/REPO` | provider repository for pull-request review (`--provider NAME`, default `github`) |
 | `--prompt TEXT` | extra instructions for the reviewing agents (the TUI's `Ctrl+P` window); appended to every specialist's prompt |
 | `--review` | (no effect headless: headless mode always reviews) |
 | `-h, --help` | usage summary |
@@ -139,7 +140,7 @@ Review a diff file:
 taba --patch changes.diff /path/to/repo
 ```
 
-Review a GitHub pull request:
+Review a pull request (`--provider` defaults to `github`; `codeberg`, `fedoraforge`, or any `[providers.NAME]`):
 
 ```sh
 taba --repo owner/repo --pr 123 /path/to/local/clone

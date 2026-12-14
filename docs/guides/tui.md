@@ -8,10 +8,16 @@ within it.
 taba --tui .                                     # browse local changes
 taba --tui --patch DIFF_FILE .                   # browse a diff file
 taba --tui --repo OWNER/REPO --pr NUM .          # browse a pull request
+taba --tui --provider codeberg --repo OWNER/REPO --pr NUM .   # Forgejo provider
 taba --tui --repo OWNER/REPO --label LABEL .     # pick a PR by label
 taba --tui --review .                            # start reviewing at once
 taba --tui --review --prompt "focus on error handling" .
 ```
+
+Pull requests default to GitHub; `--provider NAME` selects any
+`[providers.NAME]` from `reviewer.toml` (built-ins `github`,
+`codeberg`, `fedoraforge`). The same flag works with `--pr` and
+`--label`. See `docs/guides/pr-review.md`.
 
 `--review` starts the review immediately instead of waiting for
 `Ctrl+R`: the `--pr` pull request once its data is loaded, the
@@ -101,7 +107,7 @@ only when `R` re-fetches it.
   *Review flow* below.
 - `r`: reopen the findings modal after it was dismissed, or reopen
   failure diagnostics. See *Findings modal* below.
-- `R`: in PR mode, re-fetch the open pull request from GitHub — the
+- `R`: in PR mode, re-fetch the open pull request from the provider — the
   commit list, files, and PR header update, and the cached review for
   the new head (if any) restores. A modal reports whether the head
   moved; the next `Ctrl+R` then reviews the updated diff, keeping the
@@ -143,7 +149,7 @@ line, and `Ctrl+P` after a review re-opens the window pre-filled
 with that prompt so it can be edited and re-run.
 
 To re-run the same prompted review after the pull request is updated
-on GitHub, press `R` (PR mode only): the PR re-fetches, and the next
+on the provider, press `R` (PR mode only): the PR re-fetches, and the next
 `Ctrl+R` reviews the new head with the same prompt — the prompt is
 kept until it is edited in the `Ctrl+P` window.
 
@@ -170,7 +176,7 @@ same target is opened again, the previous review's findings and
 questions are restored without re-running, and their lines are
 marked with a robot (`🤖`) in the modified code pane — click (or
 double-click) a marked line, or press `Enter` on it, to open the
-review comment in a modal like the GitHub comment threads. Files
+review comment in a modal like the review comment threads. Files
 with review results carry the robot next to their name in the
 changed-file list, and patch-summary hunks containing reviewed lines
 show it too; the status line notes `(cached)`.

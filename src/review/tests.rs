@@ -1,5 +1,5 @@
 use super::*;
-use crate::{App, LaunchOptions, PrFile};
+use crate::{App, LaunchOptions, PrFile, provider};
 use crossterm::event::KeyCode;
 use reviewer::Confidence;
 use reviewer::llm::{LlmClient, LlmConfig, LlmError, Transport};
@@ -1096,7 +1096,8 @@ fn save_report_in_pr_mode_tags_pr_number_and_head() {
         review_comments: Default::default(),
         review_comment_counts: Default::default(),
         client: reqwest::blocking::Client::new(),
-        github_token: None,
+        provider: provider::test_spec_github(),
+        provider_token: None,
     };
     let mut app = App::new(&repo, Some(pr), &LaunchOptions::default()).unwrap();
     app.review.status = ReviewStatus::Finished;
@@ -1134,7 +1135,8 @@ fn pr_diff_headers_wrap_github_patches() {
         review_comments: Default::default(),
         review_comment_counts: Default::default(),
         client,
-        github_token: None,
+        provider: provider::test_spec_github(),
+        provider_token: None,
     };
     let diff = pr_unified_diff(&pr).unwrap();
     let files = reviewer::parse_unified_diff(&diff).unwrap();
@@ -1221,7 +1223,8 @@ fn materialize_checkout_fetches_pr_head_and_base() {
         number: 7,
         base_branch: Some("main".to_owned()),
         head_sha: head.clone(),
-        github_token: None,
+        provider: provider::test_spec_github(),
+        provider_token: None,
     };
     let path = materialize_checkout(&spec, &work_repo, &cache_home).unwrap();
 
@@ -1261,7 +1264,8 @@ fn materialize_checkout_reuses_and_resets_cached_tree() {
         number: 7,
         base_branch: None,
         head_sha: head.clone(),
-        github_token: None,
+        provider: provider::test_spec_github(),
+        provider_token: None,
     };
     let first = materialize_checkout(&spec, &work_repo, &cache_home).unwrap();
 
@@ -1288,34 +1292,49 @@ fn materialize_checkout_reuses_and_resets_cached_tree() {
 }
 
 #[test]
-fn checkout_spec_from_pr_builds_github_url() {
-    let client = reqwest::blocking::Client::new();
-    let pr = PrData {
-        owner: "o".to_owned(),
-        repository: "r".to_owned(),
-        number: 42,
-        head_sha: "abcdefabcdefabcdefabcdefabcdefabcdefabcd".to_owned(),
-        base_sha: "b".to_owned(),
-        base_branch: Some("main".to_owned()),
-        title: "T".to_owned(),
-        description: String::new(),
-        author: "a".to_owned(),
-        created_at: "2026-01-01".to_owned(),
-        url: "https://github.com/o/r/pull/42".to_owned(),
-        commits: Vec::new(),
-        files: Vec::new(),
-        labels: Vec::new(),
-        comments: Default::default(),
-        review_comments: Default::default(),
-        review_comment_counts: Default::default(),
-        client,
-        github_token: None,
-    };
+fn checkout_spec_from_pr_builds_provider_urls() {
+    fn pr_with(provider: crate::provider::ProviderSpec) -> PrData {
+        PrData {
+            owner: "o".to_owned(),
+            repository: "r".to_owned(),
+            number: 42,
+            head_sha: "abcdefabcdefabcdefabcdefabcdefabcdefabcd".to_owned(),
+            base_sha: "b".to_owned(),
+            base_branch: Some("main".to_owned()),
+            title: "T".to_owned(),
+            description: String::new(),
+            author: "a".to_owned(),
+            created_at: "2026-01-01".to_owned(),
+            url: format!("{}/o/r/pull/42", provider.url),
+            commits: Vec::new(),
+            files: Vec::new(),
+            labels: Vec::new(),
+            comments: Default::default(),
+            review_comments: Default::default(),
+            review_comment_counts: Default::default(),
+            client: reqwest::blocking::Client::new(),
+            provider,
+            provider_token: None,
+        }
+    }
+
+    let github = CheckoutSpec::from_pr(&pr_with(provider::test_spec_github()));
+    assert_eq!(github.fetch_url, "https://github.com/o/r.git");
+    assert_eq!(github.provider.git_username(), "x-access");
+    assert_eq!(github.number, 42);
+    assert_eq!(github.base_branch.as_deref(), Some("main"));
+    assert_eq!(github.head_sha, "abcdefabcdefabcdefabcdefabcdefabcdefabcd");
+
+    let forgejo = CheckoutSpec::from_pr(&pr_with(provider::test_spec_forgejo()));
+    assert_eq!(forgejo.fetch_url, "https://git.example.com/o/r.git");
+    assert_eq!(forgejo.provider.git_username(), "oauth2");
+
+    // Token plumbing: the token configured for the provider is replayed
+    // on checkout; anonymous when unset.
+    let mut pr = pr_with(provider::test_spec_forgejo());
+    pr.provider_token = Some("secret".to_owned());
     let spec = CheckoutSpec::from_pr(&pr);
-    assert_eq!(spec.fetch_url, "https://github.com/o/r.git");
-    assert_eq!(spec.number, 42);
-    assert_eq!(spec.base_branch.as_deref(), Some("main"));
-    assert_eq!(spec.head_sha, pr.head_sha);
+    assert_eq!(spec.provider_token.as_deref(), Some("secret"));
 }
 
 #[test]
@@ -1359,10 +1378,54 @@ fn auto_review_with_cached_pr_review_asks_confirmation() {
         review_comments: Default::default(),
         review_comment_counts: Default::default(),
         client: reqwest::blocking::Client::new(),
-        github_token: None,
+        provider: provider::test_spec_github(),
+        provider_token: None,
     };
     let key = review_cache_key(&repo, Some(&pr));
-    assert!(key.starts_with("pr-"), "PR reviews key by head sha: {key}");
+    assert!(
+        key.starts_with("github-pr-"),
+        "PR reviews key by provider and head sha: {key}"
+    );
+    // The same head SHA under a different provider name must produce
+    // a different key.
+    let mut forgejo_pr = PrData {
+        owner: pr.owner.clone(),
+        repository: pr.repository.clone(),
+        provider: provider::test_spec_forgejo(),
+        number: pr.number,
+        head_sha: pr.head_sha.clone(),
+        base_sha: pr.base_sha.clone(),
+        base_branch: pr.base_branch.clone(),
+        title: pr.title.clone(),
+        description: pr.description.clone(),
+        author: pr.author.clone(),
+        created_at: pr.created_at.clone(),
+        url: pr.url.clone(),
+        commits: Vec::new(),
+        files: Vec::new(),
+        labels: Vec::new(),
+        comments: Default::default(),
+        review_comments: Default::default(),
+        review_comment_counts: Default::default(),
+        client: reqwest::blocking::Client::new(),
+        provider_token: None,
+    };
+    let forgejo_key = review_cache_key(&repo, Some(&forgejo_pr));
+    assert!(
+        forgejo_key.starts_with("testforge-pr-"),
+        "forgejo cache key uses the sanitized provider name: {forgejo_key}"
+    );
+    assert_ne!(forgejo_key, key, "provider names separate cache keys");
+    // Built-in Codeberg must key distinctly from GitHub for the same SHA.
+    forgejo_pr.provider = provider::test_spec_forgejo_named("codeberg");
+    let codeberg_key = review_cache_key(&repo, Some(&forgejo_pr));
+    assert!(
+        codeberg_key.starts_with("codeberg-pr-"),
+        "codeberg cache key uses the provider name: {codeberg_key}"
+    );
+    assert_ne!(codeberg_key, key);
+    forgejo_pr.provider = provider::test_spec_github();
+    assert_eq!(review_cache_key(&repo, Some(&forgejo_pr)), key);
     let cached = reviewer::Report {
         verdict: reviewer::ReviewVerdict::ApproveMerge,
         summary: "cached".to_owned(),

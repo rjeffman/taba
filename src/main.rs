@@ -38,6 +38,7 @@ use similar::{ChangeTag, TextDiff};
 use syntect::{easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet};
 
 mod cli;
+mod provider;
 mod review;
 mod wrap;
 
@@ -320,8 +321,9 @@ impl InitialConfig {
 /// shared with headless mode, and the launch-time behaviors.
 #[derive(Default)]
 pub(crate) struct LaunchOptions {
-    /// `--repo OWNER/REPO` with `--pr NUM` or `--label LABEL`.
-    pub pr_spec: Option<(RepoSpec, Option<u64>, Option<String>)>,
+    /// `--repo OWNER/REPO` with `--pr NUM` or `--label LABEL`, resolved
+    /// with the provider to use.
+    pub pr_spec: Option<PrLaunch>,
     /// `--review`: start the review right away (PR, patch, or current
     /// changes) instead of waiting for `Ctrl+R`.
     pub auto_review: bool,
@@ -362,7 +364,7 @@ struct PrRefresh {
     new_head: String,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CommentSide {
     Left,
     Right,
@@ -386,11 +388,13 @@ struct PrReviewComment {
 struct PrData {
     owner: String,
     repository: String,
-    /// PR number on GitHub; used to tag saved report file names.
+    /// The provider this pull request was fetched from.
+    pub(crate) provider: provider::ProviderSpec,
+    /// PR number on the provider; used to tag saved report file names.
     pub(crate) number: u64,
     head_sha: String,
     base_sha: String,
-    /// The branch the PR targets (`base.ref`), when GitHub reports it.
+    /// The branch the PR targets (`base.ref`), when the provider reports it.
     base_branch: Option<String>,
     title: String,
     description: String,
@@ -404,9 +408,9 @@ struct PrData {
     review_comments: HashMap<String, Vec<PrReviewComment>>,
     review_comment_counts: HashMap<String, usize>,
     client: reqwest::blocking::Client,
-    /// GitHub API token used for this fetch, replayed by the
+    /// Provider API token used for this fetch, replayed by the
     /// checkout materialization's `git fetch`. Never rendered.
-    pub(crate) github_token: Option<String>,
+    pub(crate) provider_token: Option<String>,
 }
 
 struct PrCommit {
@@ -434,6 +438,8 @@ struct PrFile {
 }
 
 struct PrSpec {
+    /// The provider to fetch from.
+    pub(crate) provider: provider::ProviderSpec,
     owner: String,
     repository: String,
     number: u64,
@@ -443,6 +449,17 @@ struct PrSpec {
 struct RepoSpec {
     owner: String,
     repository: String,
+}
+
+/// A pull-request launch target: the provider to talk to plus the
+/// repo/number or label selector. `number` and `label` are mutually
+/// exclusive (`--pr` vs `--label`); exactly one is set.
+#[derive(Clone)]
+pub(crate) struct PrLaunch {
+    pub provider: provider::ProviderSpec,
+    pub spec: RepoSpec,
+    pub number: Option<u64>,
+    pub label: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -521,6 +538,105 @@ struct GithubUser {
     login: String,
 }
 
+#[derive(Deserialize)]
+struct FjBranch {
+    sha: String,
+    #[serde(rename = "ref")]
+    #[allow(dead_code)]
+    ref_: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FjLabel {
+    name: String,
+    color: String,
+}
+
+#[derive(Deserialize)]
+struct FjUser {
+    login: String,
+}
+
+#[derive(Deserialize)]
+struct FjPull {
+    head: FjBranch,
+    base: FjBranch,
+    #[serde(default)]
+    labels: Vec<FjLabel>,
+    title: String,
+    body: Option<String>,
+    user: Option<FjUser>,
+    created_at: Option<String>,
+    html_url: Option<String>,
+    #[allow(dead_code)]
+    draft: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct FjPullRequestMeta {
+    draft: Option<bool>,
+    #[allow(dead_code)]
+    html_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FjIssueSummary {
+    number: u64,
+    title: String,
+    state: String,
+    updated_at: String,
+    #[serde(default)]
+    labels: Vec<FjLabel>,
+    user: Option<FjUser>,
+    pull_request: Option<FjPullRequestMeta>,
+}
+
+#[derive(Deserialize)]
+struct FjFile {
+    filename: String,
+    previous_filename: Option<String>,
+    status: String,
+    additions: u32,
+    deletions: u32,
+    // Forgejo returns no patch text; it is synthesized from
+    // pulls/{n}.diff.
+}
+
+#[derive(Deserialize)]
+struct FjCommit {
+    sha: String,
+    commit: FjCommitData,
+}
+
+#[derive(Deserialize)]
+struct FjCommitData {
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct FjReview {
+    id: u64,
+    #[serde(default)]
+    comments_count: u64,
+    #[allow(dead_code)]
+    state: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FjReviewComment {
+    id: u64,
+    path: String,
+    #[serde(default)]
+    position: u64,
+    #[serde(default)]
+    original_position: u64,
+    body: String,
+    user: Option<FjUser>,
+    created_at: String,
+    commit_id: Option<String>,
+    original_commit_id: Option<String>,
+}
+
 struct App {
     entries: Vec<Entry>,
     selected: usize,
@@ -557,6 +673,9 @@ struct App {
     /// when stale (rows, tokens, mode, or width changed).
     code_layout: Option<wrap::CodeLayout>,
     review: review::ReviewState,
+    /// The provider pull requests are fetched from (from the launch,
+    /// or the built-in github default when none was requested).
+    provider: provider::ProviderSpec,
     /// Reviewer configuration profile choice (`-p/--profile`, or the
     /// TUI profile selector).
     profile: ProfileChoice,
@@ -625,6 +744,11 @@ const WORKTREE_POLL_INTERVAL: Duration = Duration::from_millis(200);
 impl App {
     fn new(repo: &Repository, pr: Option<PrData>, launch: &LaunchOptions) -> Result<Self> {
         let initial = InitialConfig::load(launch.profile.clone(), launch.config.as_deref());
+        let provider = launch
+            .pr_spec
+            .as_ref()
+            .map(|launch| launch.provider.clone())
+            .unwrap_or_else(provider::ProviderSpec::builtin_github);
         let (unstaged, staged) = load_worktree_changes(repo)?;
         let files = unstaged.clone();
         let mut entries = Vec::new();
@@ -740,6 +864,7 @@ impl App {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| repo.path().to_path_buf()),
             review: review::ReviewState::default(),
+            provider,
             displayed_versions: None,
             worktree_last_poll: Instant::now(),
             pr_header_rect: None,
@@ -863,11 +988,12 @@ impl App {
             .context("invalid pull-request selection")?;
         let pr = fetch_pr_data(
             &PrSpec {
+                provider: self.provider.clone(),
                 owner: selector.owner,
                 repository: selector.repository,
                 number: item.number,
             },
-            self.github_token().as_deref(),
+            self.provider.token().as_deref(),
         )?;
         self.pr = Some(pr);
         self.rebuild_entries(repo)?;
@@ -880,30 +1006,24 @@ impl App {
         Ok(())
     }
 
-    /// Refresh the open pull request from GitHub (`R`): re-fetch its
-    /// data, rebuild the commit list, and restore the cached review
-    /// for the (possibly new) head. The review prompt is untouched, so
-    /// the next `Ctrl+R` re-runs with the same extra prompt. Returns
-    /// the old and new head SHAs for status feedback.
+    /// Refresh the open pull request from the provider (`R`): re-fetch
+    /// its data, rebuild the commit list, and restore the cached
+    /// review for the (possibly new) head. The review prompt is
+    /// untouched, so the next `Ctrl+R` re-runs with the same extra
+    /// prompt. Returns the old and new head SHAs for status feedback.
     fn refresh_pr(&mut self, repo: &Repository) -> Result<PrRefresh> {
         let pr = self
             .pr
             .as_ref()
             .context("no pull request is open (PR mode only)")?;
         let spec = PrSpec {
+            provider: pr.provider.clone(),
             owner: pr.owner.clone(),
             repository: pr.repository.clone(),
             number: pr.number,
         };
-        let fresh = fetch_pr_data(&spec, self.github_token().as_deref())?;
+        let fresh = fetch_pr_data(&spec, pr.provider.token().as_deref())?;
         Ok(self.apply_pr_refresh(repo, fresh))
-    }
-
-    /// The GitHub API token for this session, resolved once from the
-    /// governing reviewer configuration ([github] token_env, or
-    /// GITHUB_TOKEN). Anonymous when unset.
-    fn github_token(&self) -> Option<String> {
-        github_token(self.config_path.as_deref(), self.profile.name())
     }
 
     /// Install a freshly fetched pull request: rebuild the commit
@@ -1083,7 +1203,7 @@ impl App {
     }
 
     /// Open the review finding/question modal for the 🤖 marker on a
-    /// diff row, mirroring the GitHub comment-thread modal.
+    /// diff row, mirroring the pull-request comment-thread modal.
     fn open_review_marker_modal_for_row(&mut self, row_index: usize) -> bool {
         let Some(path) = self
             .files
@@ -2323,30 +2443,58 @@ fn pr_file_change(file: &PrFile) -> Change {
 }
 
 fn fetch_pr_file(pr: &PrData, revision: &str, path: &str) -> Result<Option<Vec<u8>>> {
-    let mut url = reqwest::Url::parse("https://raw.githubusercontent.com/")?;
+    let provider = &pr.provider;
+    for segment in path.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            bail!("invalid path in pull request data");
+        }
+    }
+    // Raw file URLs per provider:
+    //   github.com:      https://raw.githubusercontent.com/{o}/{r}/{rev}/{path}
+    //   Enterprise:      {url}/{o}/{r}/raw/{rev}/{path}
+    //   forgejo:         {url}/{o}/{r}/raw/commit/{rev}/{path}
+    let is_github_com =
+        provider.kind == provider::ProviderKind::Github && provider.url == "https://github.com";
+    let mut url = if is_github_com {
+        reqwest::Url::parse("https://raw.githubusercontent.com/")?
+    } else {
+        reqwest::Url::parse(&format!("{}/", provider.url))?
+    };
     {
         let mut segments = url
             .path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("could not build GitHub file URL"))?;
-        segments.push(&pr.owner).push(&pr.repository).push(revision);
-        for segment in path.split('/') {
-            if segment.is_empty() || segment == "." || segment == ".." {
-                bail!("invalid path in public PR data");
+            .map_err(|_| anyhow::anyhow!("could not build the pull request file URL"))?;
+        segments.push(&pr.owner).push(&pr.repository);
+        match provider.kind {
+            provider::ProviderKind::Github => {
+                if !is_github_com {
+                    segments.push("raw");
+                }
             }
+            provider::ProviderKind::Forgejo => {
+                segments.push("raw").push("commit");
+            }
+        }
+        segments.push(revision);
+        for segment in path.split('/') {
             segments.push(segment);
         }
     }
-    let response = pr
-        .client
-        .get(url)
-        .send()
-        .context("could not download PR file contents from GitHub")?;
+    let response = pr.client.get(url).send().with_context(|| {
+        format!(
+            "could not download pull request file contents from {}",
+            provider.name
+        )
+    })?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
-    let response = response
-        .error_for_status()
-        .context("GitHub could not provide public PR file contents")?;
+    let response = response.error_for_status().with_context(|| {
+        format!(
+            "{} could not provide pull request file contents",
+            provider.name
+        )
+    })?;
     Ok(Some(response.bytes()?.to_vec()))
 }
 
@@ -2447,7 +2595,9 @@ fn parse_repo_spec(value: &str) -> Result<RepoSpec> {
                 .all(|character| character.is_ascii_alphanumeric() || "-_".contains(character))
     };
     if !valid_name(owner) || !valid_name(repository) {
-        bail!("repository must use OWNER/REPO format with valid GitHub names");
+        bail!(
+            "repository must use OWNER/REPO format: owner and repository may contain only letters, digits, '-' and '_'"
+        );
     }
     Ok(RepoSpec {
         owner: owner.to_owned(),
@@ -2455,7 +2605,12 @@ fn parse_repo_spec(value: &str) -> Result<RepoSpec> {
     })
 }
 
-fn parse_pr_spec(owner: &RepoSpec, value: &str) -> Result<PrSpec> {
+#[cfg(test)]
+fn parse_pr_spec(
+    provider: provider::ProviderSpec,
+    owner: &RepoSpec,
+    value: &str,
+) -> Result<PrSpec> {
     let number = value
         .parse::<u64>()
         .context("PR number must be a positive integer")?;
@@ -2463,34 +2618,30 @@ fn parse_pr_spec(owner: &RepoSpec, value: &str) -> Result<PrSpec> {
         bail!("PR number must be a positive integer");
     }
     Ok(PrSpec {
+        provider,
         owner: owner.owner.clone(),
         repository: owner.repository.clone(),
         number,
     })
 }
 
-/// Resolve the GitHub API token from the reviewer configuration that
-/// governs this run (`--config`/`--profile` honored): the environment
-/// variable named by `[github] token_env`, `REVIEWER_GITHUB_TOKEN_ENV`,
-/// or `GITHUB_TOKEN`. Anonymous when none is set. A broken
-/// configuration degrades to anonymous access: GitHub data still
-/// loads, and the review reports the configuration error later when
-/// the provider is resolved.
-fn github_token(config_path: Option<&Path>, profile: Option<&str>) -> Option<String> {
-    reviewer::Config::load(config_path, profile)
-        .ok()
-        .and_then(|config| config.github_token())
-}
-
-/// GitHub API client: `taba` user agent, 20 s timeout, and a bearer
-/// token when one is configured.
-fn github_client(token: Option<&str>) -> Result<reqwest::blocking::Client> {
+/// Provider API client: `taba` user agent, 20 s timeout, and the
+/// provider-appropriate authorization header when a token is configured.
+fn provider_client(
+    provider: &provider::ProviderSpec,
+    token: Option<&str>,
+) -> Result<reqwest::blocking::Client> {
     let mut headers = reqwest::header::HeaderMap::new();
     if let Some(token) = token {
         // A malformed token must fail loudly, not silently deauthenticate
         // the request into rate-limited anonymous access.
-        let value = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
-            .context("could not build the GitHub Authorization header (invalid token)")?;
+        let value = reqwest::header::HeaderValue::from_str(&provider.auth_header(token))
+            .with_context(|| {
+                format!(
+                    "could not build the {} Authorization header (invalid token)",
+                    provider.name
+                )
+            })?;
         headers.insert(reqwest::header::AUTHORIZATION, value);
     }
     reqwest::blocking::Client::builder()
@@ -2498,28 +2649,84 @@ fn github_client(token: Option<&str>) -> Result<reqwest::blocking::Client> {
         .default_headers(headers)
         .timeout(Duration::from_secs(20))
         .build()
-        .context("could not initialize the GitHub API client")
+        .with_context(|| format!("could not initialize the {} API client", provider.name))
+}
+
+/// Query parameter used for page sizes: GitHub `per_page`, Forgejo `limit`.
+fn pagination_param(kind: &provider::ProviderKind) -> &'static str {
+    match kind {
+        provider::ProviderKind::Github => "per_page",
+        provider::ProviderKind::Forgejo => "limit",
+    }
+}
+
+/// Accept header for the provider's JSON API.
+fn accept_header(kind: &provider::ProviderKind) -> &'static str {
+    match kind {
+        provider::ProviderKind::Github => "application/vnd.github+json",
+        provider::ProviderKind::Forgejo => "application/json",
+    }
+}
+
+/// Map a list of `(name, color)` label tuples into display-ready labels.
+/// A `#` is prefixed to the color when absent (Forgejo reports colors
+/// without one).
+fn pr_labels(labels: impl IntoIterator<Item = (String, String)>) -> Vec<PrLabel> {
+    labels
+        .into_iter()
+        .map(|(name, color)| {
+            let name = sanitize_terminal_text(&name);
+            let color = if color.starts_with('#') {
+                color
+            } else {
+                format!("#{color}")
+            };
+            let background = parse_github_color(&color);
+            PrLabel {
+                name,
+                background,
+                foreground: label_foreground(background),
+            }
+        })
+        .collect()
 }
 
 fn fetch_pull_requests_by_label(
+    provider: &provider::ProviderSpec,
     repo: &RepoSpec,
     label: &str,
     token: Option<&str>,
 ) -> Result<Vec<PrSummary>> {
-    let client = github_client(token)?;
+    match provider.kind {
+        provider::ProviderKind::Github => {
+            fetch_pull_requests_by_label_github(provider, repo, label, token)
+        }
+        provider::ProviderKind::Forgejo => {
+            fetch_pull_requests_by_label_forgejo(provider, repo, label, token)
+        }
+    }
+}
+
+fn fetch_pull_requests_by_label_github(
+    provider: &provider::ProviderSpec,
+    repo: &RepoSpec,
+    label: &str,
+    token: Option<&str>,
+) -> Result<Vec<PrSummary>> {
+    let client = provider_client(provider, token)?;
     let mut results = Vec::new();
     let mut page = 1_u32;
     loop {
         let mut url = reqwest::Url::parse(&format!(
-            "https://api.github.com/repos/{}/{}/issues",
-            repo.owner, repo.repository
+            "{}/repos/{}/{}/issues",
+            provider.api_base, repo.owner, repo.repository
         ))?;
         url.query_pairs_mut()
             .append_pair("state", "open")
             .append_pair("labels", label)
             .append_pair("per_page", "100")
             .append_pair("page", &page.to_string());
-        let issues: Vec<GithubPullRequestSummary> = github_json(&client, url.as_str())?;
+        let issues: Vec<GithubPullRequestSummary> = provider_json(provider, &client, url.as_str())?;
         let count = issues.len();
         for issue in issues {
             if issue.pull_request.is_none()
@@ -2530,18 +2737,7 @@ fn fetch_pull_requests_by_label(
             {
                 continue;
             }
-            let labels = issue
-                .labels
-                .into_iter()
-                .map(|item| {
-                    let background = parse_github_color(&item.color);
-                    PrLabel {
-                        name: sanitize_terminal_text(&item.name),
-                        background,
-                        foreground: label_foreground(background),
-                    }
-                })
-                .collect();
+            let labels = pr_labels(issue.labels.into_iter().map(|item| (item.name, item.color)));
             results.push(PrSummary {
                 number: issue.number,
                 title: sanitize_terminal_text(&issue.title),
@@ -2564,21 +2760,89 @@ fn fetch_pull_requests_by_label(
     Ok(results)
 }
 
+fn fetch_pull_requests_by_label_forgejo(
+    provider: &provider::ProviderSpec,
+    repo: &RepoSpec,
+    label: &str,
+    token: Option<&str>,
+) -> Result<Vec<PrSummary>> {
+    let client = provider_client(provider, token)?;
+    let mut results = Vec::new();
+    let mut page = 1_u32;
+    loop {
+        let mut url = reqwest::Url::parse(&format!(
+            "{}/repos/{}/{}/issues",
+            provider.api_base, repo.owner, repo.repository
+        ))?;
+        url.query_pairs_mut()
+            .append_pair("state", "open")
+            // Forgejo lists pull requests through the issues endpoint
+            // only when `type=pulls` is given.
+            .append_pair("type", "pulls")
+            .append_pair("labels", label)
+            .append_pair("limit", "100")
+            .append_pair("page", &page.to_string());
+        let issues: Vec<FjIssueSummary> = provider_json(provider, &client, url.as_str())?;
+        let count = issues.len();
+        for issue in issues {
+            if issue.pull_request.is_none()
+                || !issue
+                    .labels
+                    .iter()
+                    .any(|item| item.name.eq_ignore_ascii_case(label))
+            {
+                continue;
+            }
+            let labels = pr_labels(issue.labels.into_iter().map(|item| (item.name, item.color)));
+            results.push(PrSummary {
+                number: issue.number,
+                title: sanitize_terminal_text(&issue.title),
+                state: sanitize_terminal_text(&issue.state),
+                draft: issue
+                    .pull_request
+                    .and_then(|meta| meta.draft)
+                    .unwrap_or(false),
+                author: sanitize_terminal_text(
+                    &issue
+                        .user
+                        .map_or_else(|| "Unknown".to_owned(), |user| user.login),
+                ),
+                updated_at: sanitize_terminal_text(&issue.updated_at),
+                labels,
+            });
+        }
+        if count < 100 {
+            break;
+        }
+        page = page.saturating_add(1);
+    }
+    Ok(results)
+}
+
 fn fetch_pr_data(spec: &PrSpec, token: Option<&str>) -> Result<PrData> {
-    let client = github_client(token)?;
+    match spec.provider.kind {
+        provider::ProviderKind::Github => fetch_pr_data_github(spec, token),
+        provider::ProviderKind::Forgejo => fetch_pr_data_forgejo(spec, token),
+    }
+}
+
+fn fetch_pr_data_github(spec: &PrSpec, token: Option<&str>) -> Result<PrData> {
+    let provider = &spec.provider;
+    let client = provider_client(provider, token)?;
     let base_url = format!(
-        "https://api.github.com/repos/{}/{}/pulls/{}",
-        spec.owner, spec.repository, spec.number
+        "{}/repos/{}/{}/pulls/{}",
+        provider.api_base, spec.owner, spec.repository, spec.number
     );
-    let pull: GithubPullRequest = github_json(&client, &base_url).with_context(|| {
-        format!(
-            "could not download public PR data for {}/{}:{}",
-            spec.owner, spec.repository, spec.number
-        )
-    })?;
+    let pull: GithubPullRequest =
+        provider_json(provider, &client, &base_url).with_context(|| {
+            format!(
+                "could not download pull request data for {}/{}:{} (provider '{}')",
+                spec.owner, spec.repository, spec.number, provider.name
+            )
+        })?;
     let mut github_commits: Vec<GithubPullRequestCommit> =
-        github_json_pages(&client, &format!("{base_url}/commits"))
-            .context("could not download public PR commits")?;
+        provider_json_pages(provider, &client, &format!("{base_url}/commits"))
+            .context("could not download pull request commits")?;
     github_commits.reverse();
     let commits = github_commits
         .into_iter()
@@ -2588,8 +2852,8 @@ fn fetch_pr_data(spec: &PrSpec, token: Option<&str>) -> Result<PrData> {
         })
         .collect();
     let github_files: Vec<GithubPullRequestFile> =
-        github_json_pages(&client, &format!("{base_url}/files"))
-            .context("could not download public PR files and patches")?;
+        provider_json_pages(provider, &client, &format!("{base_url}/files"))
+            .context("could not download pull request files and patches")?;
     let files = github_files
         .into_iter()
         .map(|file| PrFile {
@@ -2602,20 +2866,11 @@ fn fetch_pr_data(spec: &PrSpec, token: Option<&str>) -> Result<PrData> {
         })
         .collect();
 
-    let labels = pull
-        .labels
-        .into_iter()
-        .map(|label| {
-            let name = sanitize_terminal_text(&label.name);
-            let background = parse_github_color(&label.color);
-            let foreground = label_foreground(background);
-            PrLabel {
-                name,
-                background,
-                foreground,
-            }
-        })
-        .collect();
+    let labels = pr_labels(
+        pull.labels
+            .into_iter()
+            .map(|label| (label.name, label.color)),
+    );
 
     let mut comments = HashMap::<String, Vec<PrCommentAnchor>>::new();
     let mut review_comments = HashMap::<String, Vec<PrReviewComment>>::new();
@@ -2623,11 +2878,11 @@ fn fetch_pr_data(spec: &PrSpec, token: Option<&str>) -> Result<PrData> {
     let mut page = 1_u32;
     loop {
         let url = format!("{base_url}/comments?per_page=100&page={page}");
-        let page_comments: Vec<GithubReviewComment> =
-            github_json(&client, &url).with_context(|| {
+        let page_comments: Vec<GithubReviewComment> = provider_json(provider, &client, &url)
+            .with_context(|| {
                 format!(
-                    "could not download public review comments for {}/{}:{}",
-                    spec.owner, spec.repository, spec.number
+                    "could not download review comments for {}/{}:{} (provider '{}')",
+                    spec.owner, spec.repository, spec.number, provider.name
                 )
             })?;
         let page_len = page_comments.len();
@@ -2673,6 +2928,7 @@ fn fetch_pr_data(spec: &PrSpec, token: Option<&str>) -> Result<PrData> {
     Ok(PrData {
         owner: spec.owner.clone(),
         repository: spec.repository.clone(),
+        provider: spec.provider.clone(),
         number: spec.number,
         head_sha: pull.head.sha,
         base_sha: pull.base.sha,
@@ -2692,8 +2948,8 @@ fn fetch_pr_data(spec: &PrSpec, token: Option<&str>) -> Result<PrData> {
             .to_owned(),
         url: pull.html_url.unwrap_or_else(|| {
             format!(
-                "https://github.com/{}/{}/pull/{}",
-                spec.owner, spec.repository, spec.number
+                "{}/{}/{}/pull/{}",
+                provider.url, spec.owner, spec.repository, spec.number
             )
         }),
         commits,
@@ -2703,8 +2959,291 @@ fn fetch_pr_data(spec: &PrSpec, token: Option<&str>) -> Result<PrData> {
         review_comments,
         review_comment_counts,
         client,
-        github_token: token.map(str::to_owned),
+        provider_token: token.map(str::to_owned),
     })
+}
+
+fn fetch_pr_data_forgejo(spec: &PrSpec, token: Option<&str>) -> Result<PrData> {
+    let provider = &spec.provider;
+    let client = provider_client(provider, token)?;
+    let base_url = format!(
+        "{}/repos/{}/{}/pulls/{}",
+        provider.api_base, spec.owner, spec.repository, spec.number
+    );
+    let pull: FjPull = provider_json(provider, &client, &base_url).with_context(|| {
+        format!(
+            "could not download pull request data for {}/{}:{} (provider '{}')",
+            spec.owner, spec.repository, spec.number, provider.name
+        )
+    })?;
+    let mut fj_commits: Vec<FjCommit> =
+        provider_json_pages(provider, &client, &format!("{base_url}/commits"))
+            .context("could not download pull request commits")?;
+    // Forgejo lists commits newest-first, like GitHub: reverse to
+    // oldest-first.
+    fj_commits.reverse();
+    let commits = fj_commits
+        .into_iter()
+        .map(|commit| PrCommit {
+            sha: commit.sha,
+            message: sanitize_terminal_text(&commit.commit.message),
+        })
+        .collect();
+    let fj_files: Vec<FjFile> =
+        provider_json_pages(provider, &client, &format!("{base_url}/files"))
+            .context("could not download pull request files")?;
+    // Forgejo's `/files` payload carries no patch text; fetch the
+    // pull-request diff once and split it per file. On failure the
+    // whole fetch fails: no half-loaded state.
+    let diff_url = format!(
+        "{}/{}/{}/pulls/{}.diff",
+        provider.url, spec.owner, spec.repository, spec.number
+    );
+    let diff_text = fetch_text(&client, &diff_url).with_context(|| {
+        format!(
+            "could not download the pull request diff from {}",
+            provider.url
+        )
+    })?;
+    let patches: std::collections::HashMap<String, Option<String>> =
+        crate::provider::split_diff_patches(&diff_text)
+            .into_iter()
+            .collect();
+    let files = forgejo_files(fj_files, &patches);
+
+    let parts = ForgejoPullParts {
+        head_sha: pull.head.sha,
+        base_sha: pull.base.sha,
+        base_branch: pull.base.ref_,
+        title: pull.title,
+        body: pull.body,
+        user_login: pull.user.map(|user| user.login),
+        created_at: pull.created_at,
+        html_url: pull.html_url,
+    };
+    let labels = pr_labels(
+        pull.labels
+            .into_iter()
+            .map(|label| (label.name, label.color)),
+    );
+
+    // Review comments: Forgejo has no flat pull-request comments
+    // endpoint; comments live on individual reviews. List the reviews,
+    // then fetch the comments of every review that carries any.
+    let comment_maps = fetch_forgejo_review_comments(provider, &client, &base_url, spec)?;
+
+    Ok(forgejo_pr_data(
+        ForgejoFetched {
+            parts,
+            commits,
+            files,
+            labels,
+            comment_maps,
+        },
+        client,
+        spec,
+        token,
+    ))
+}
+
+/// Review-comment maps assembled during a PR fetch: anchors per
+/// path, full threads per path, and per-commit comment counts.
+struct CommentMaps {
+    anchors: HashMap<String, Vec<PrCommentAnchor>>,
+    review_comments: HashMap<String, Vec<PrReviewComment>>,
+    review_comment_counts: HashMap<String, usize>,
+}
+
+fn fetch_forgejo_review_comments(
+    provider: &provider::ProviderSpec,
+    client: &reqwest::blocking::Client,
+    base_url: &str,
+    spec: &PrSpec,
+) -> Result<CommentMaps> {
+    let mut comments = HashMap::<String, Vec<PrCommentAnchor>>::new();
+    let mut review_comments = HashMap::<String, Vec<PrReviewComment>>::new();
+    let mut review_comment_counts = HashMap::<String, usize>::new();
+    let reviews: Vec<FjReview> =
+        provider_json_pages(provider, client, &format!("{base_url}/reviews"))
+            .context("could not download pull request reviews")?;
+    for review in reviews {
+        if review.comments_count == 0 {
+            continue;
+        }
+        let url = format!("{base_url}/reviews/{}/comments", review.id);
+        let review_comment_list: Vec<FjReviewComment> = provider_json(provider, client, &url)
+            .with_context(|| {
+                format!(
+                    "could not download comments for review {} of {}/{}:{} (provider '{}')",
+                    review.id, spec.owner, spec.repository, spec.number, provider.name
+                )
+            })?;
+        absorb_forgejo_review_comments(
+            review_comment_list,
+            &mut comment_sinks(
+                &mut comments,
+                &mut review_comments,
+                &mut review_comment_counts,
+            ),
+        );
+    }
+    Ok(CommentMaps {
+        anchors: comments,
+        review_comments,
+        review_comment_counts,
+    })
+}
+
+/// Everything the fetch layer assembled for one Forgejo PR.
+struct ForgejoFetched {
+    parts: ForgejoPullParts,
+    commits: Vec<PrCommit>,
+    files: Vec<PrFile>,
+    labels: Vec<PrLabel>,
+    comment_maps: CommentMaps,
+}
+
+/// Assemble the Forgejo [`PrData`]; the only provider-specific part
+/// left here is the fallback URL (`/pulls/{n}` vs GitHub's `/pull/{n}`).
+struct ForgejoPullParts {
+    head_sha: String,
+    base_sha: String,
+    base_branch: Option<String>,
+    title: String,
+    body: Option<String>,
+    user_login: Option<String>,
+    created_at: Option<String>,
+    html_url: Option<String>,
+}
+
+fn forgejo_pr_data(
+    fetched: ForgejoFetched,
+    client: reqwest::blocking::Client,
+    spec: &PrSpec,
+    token: Option<&str>,
+) -> PrData {
+    let ForgejoFetched {
+        parts: pull,
+        commits,
+        files,
+        labels,
+        comment_maps,
+    } = fetched;
+    let provider = &spec.provider;
+    PrData {
+        owner: spec.owner.clone(),
+        repository: spec.repository.clone(),
+        provider: spec.provider.clone(),
+        number: spec.number,
+        head_sha: pull.head_sha,
+        base_sha: pull.base_sha,
+        base_branch: pull.base_branch,
+        title: sanitize_terminal_text(&pull.title),
+        description: sanitize_terminal_text(&pull.body.unwrap_or_default()),
+        author: sanitize_terminal_text(&pull.user_login.unwrap_or_else(|| "unknown".to_owned())),
+        created_at: pull
+            .created_at
+            .as_deref()
+            .and_then(|date| date.get(..10))
+            .unwrap_or("unknown")
+            .to_owned(),
+        url: pull.html_url.unwrap_or_else(|| {
+            format!(
+                "{}/{}/{}/pulls/{}",
+                provider.url, spec.owner, spec.repository, spec.number
+            )
+        }),
+        commits,
+        files,
+        labels,
+        comments: comment_maps.anchors,
+        review_comments: comment_maps.review_comments,
+        review_comment_counts: comment_maps.review_comment_counts,
+        client,
+        provider_token: token.map(str::to_owned),
+    }
+}
+
+struct CommentSinks<'a> {
+    comments: &'a mut HashMap<String, Vec<PrCommentAnchor>>,
+    review_comments: &'a mut HashMap<String, Vec<PrReviewComment>>,
+    review_comment_counts: &'a mut HashMap<String, usize>,
+}
+
+fn comment_sinks<'a>(
+    comments: &'a mut HashMap<String, Vec<PrCommentAnchor>>,
+    review_comments: &'a mut HashMap<String, Vec<PrReviewComment>>,
+    review_comment_counts: &'a mut HashMap<String, usize>,
+) -> CommentSinks<'a> {
+    CommentSinks {
+        comments,
+        review_comments,
+        review_comment_counts,
+    }
+}
+
+fn absorb_forgejo_review_comments(list: Vec<FjReviewComment>, sinks: &mut CommentSinks<'_>) {
+    for comment in list {
+        if let Some(commit_id) = comment
+            .commit_id
+            .as_ref()
+            .or(comment.original_commit_id.as_ref())
+        {
+            *sinks
+                .review_comment_counts
+                .entry(commit_id.clone())
+                .or_default() += 1;
+        }
+        let path = sanitize_terminal_text(&comment.path);
+        let (line, side) =
+            crate::provider::forgejo_comment_position(comment.position, comment.original_position);
+        if let Some(line) = line {
+            sinks
+                .comments
+                .entry(path.clone())
+                .or_default()
+                .push(PrCommentAnchor { line, side });
+        }
+        sinks
+            .review_comments
+            .entry(path)
+            .or_default()
+            .push(PrReviewComment {
+                id: comment.id,
+                // Forgejo does not expose in_reply_to; every comment
+                // is a thread root.
+                in_reply_to_id: None,
+                line,
+                side,
+                body: sanitize_terminal_text(&comment.body),
+                author: sanitize_terminal_text(
+                    &comment
+                        .user
+                        .map_or_else(|| "Unknown reviewer".to_owned(), |user| user.login),
+                ),
+                created_at: sanitize_terminal_text(&comment.created_at),
+            });
+    }
+}
+
+fn forgejo_files(
+    files: Vec<FjFile>,
+    patches: &std::collections::HashMap<String, Option<String>>,
+) -> Vec<PrFile> {
+    files
+        .into_iter()
+        .map(|file| {
+            let patch = patches.get(&file.filename).cloned().flatten();
+            PrFile {
+                filename: file.filename,
+                previous_filename: file.previous_filename,
+                status: crate::provider::forgejo_status(&file.status),
+                additions: file.additions,
+                deletions: file.deletions,
+                patch,
+            }
+        })
+        .collect()
 }
 
 /// Map fetched PR data to the reviewer's [`reviewer::PrSnapshot`].
@@ -2765,15 +3304,17 @@ pub(crate) fn pr_snapshot(pr: &PrData) -> reviewer::PrSnapshot {
     }
 }
 
-fn github_json_pages<T: serde::de::DeserializeOwned>(
+fn provider_json_pages<T: serde::de::DeserializeOwned>(
+    provider: &provider::ProviderSpec,
     client: &reqwest::blocking::Client,
     endpoint: &str,
 ) -> Result<Vec<T>> {
     let mut results = Vec::new();
     let mut page = 1_u32;
+    let param = pagination_param(&provider.kind);
     loop {
-        let url = format!("{endpoint}?per_page=100&page={page}");
-        let mut batch: Vec<T> = github_json(client, &url)?;
+        let url = format!("{endpoint}?{param}=100&page={page}");
+        let mut batch: Vec<T> = provider_json(provider, client, &url)?;
         let batch_len = batch.len();
         results.append(&mut batch);
         if batch_len < 100 {
@@ -2784,20 +3325,34 @@ fn github_json_pages<T: serde::de::DeserializeOwned>(
     Ok(results)
 }
 
-fn github_json<T: serde::de::DeserializeOwned>(
+fn provider_json<T: serde::de::DeserializeOwned>(
+    provider: &provider::ProviderSpec,
     client: &reqwest::blocking::Client,
     url: &str,
 ) -> Result<T> {
     let response = client
         .get(url)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .header(reqwest::header::ACCEPT, accept_header(&provider.kind))
         .send()
         .with_context(|| format!("request failed for {url}"))?
         .error_for_status()
-        .with_context(|| format!("GitHub API returned an error for {url}"))?;
+        .with_context(|| format!("{} API returned an error for {url}", provider.name))?;
     response
         .json()
-        .with_context(|| format!("could not parse GitHub API response from {url}"))
+        .with_context(|| format!("could not parse {} API response from {url}", provider.name))
+}
+
+/// Fetch a plain text document (used for the Forgejo pull-request diff).
+fn fetch_text(client: &reqwest::blocking::Client, url: &str) -> Result<String> {
+    let response = client
+        .get(url)
+        .send()
+        .with_context(|| format!("request failed for {url}"))?
+        .error_for_status()
+        .with_context(|| format!("could not download {url}"))?;
+    response
+        .text()
+        .with_context(|| format!("could not read response from {url}"))
 }
 
 fn parse_comment_side(side: Option<&str>, fallback: CommentSide) -> CommentSide {
@@ -4537,17 +5092,36 @@ fn run(repo: &Repository, launch: &LaunchOptions) -> Result<()> {
         app.import_report(path)?;
     }
     match launch.pr_spec.clone() {
-        Some((repo_spec, Some(number), None)) => {
-            let spec = parse_pr_spec(&repo_spec, &number.to_string())?;
-            app.pr = Some(fetch_pr_data(&spec, app.github_token().as_deref())?);
+        Some(PrLaunch {
+            provider,
+            spec,
+            number: Some(number),
+            ..
+        }) => {
+            let pr_spec = PrSpec {
+                provider: provider.clone(),
+                owner: spec.owner,
+                repository: spec.repository,
+                number,
+            };
+            app.pr = Some(fetch_pr_data(&pr_spec, provider.token().as_deref())?);
             app.rebuild_entries(repo)?;
             app.restore_cached_review(repo);
         }
-        Some((repo_spec, None, Some(label))) => {
-            let items =
-                fetch_pull_requests_by_label(&repo_spec, &label, app.github_token().as_deref())?;
+        Some(PrLaunch {
+            provider,
+            spec,
+            label: Some(label),
+            ..
+        }) => {
+            let items = fetch_pull_requests_by_label(
+                &provider,
+                &spec,
+                &label,
+                provider.token().as_deref(),
+            )?;
             if !items.is_empty() {
-                app.open_selector(repo_spec, label, items);
+                app.open_selector(spec, label, items);
             }
         }
         _ => {}
@@ -4558,7 +5132,7 @@ fn run(repo: &Repository, launch: &LaunchOptions) -> Result<()> {
     if launch.auto_review
         && !matches!(
             launch.pr_spec.as_ref(),
-            Some((_, None, Some(_))) // --label: waits for the selector
+            Some(PrLaunch { label: Some(_), .. }) // --label: waits for the selector
         )
     {
         app.start_review(repo);
