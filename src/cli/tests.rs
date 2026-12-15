@@ -136,6 +136,7 @@ fn shared_options_work_in_both_modes() {
             "--patch",
             "changes.diff",
             "--review",
+            "--stats",
             "--prompt",
             "focus on error handling",
             "/tmp/repo",
@@ -151,6 +152,7 @@ fn shared_options_work_in_both_modes() {
         assert_eq!(parsed.patch, Some(PathBuf::from("changes.diff")));
         assert_eq!(parsed.prompt.as_deref(), Some("focus on error handling"));
         assert!(parsed.auto_review);
+        assert!(parsed.stats);
     }
 }
 

@@ -1849,6 +1849,91 @@ fn config_max_findings_caps_specialist_output() {
     assert_eq!(stats.findings_accepted, 1);
 }
 
+#[test]
+fn stats_funnel_counts_end_to_end() {
+    // One reply, three considerations: one with evidence present in the
+    // diff (confirmed), one citing absent evidence (demoted), one raw
+    // question (low confidence -> dropped by the default high gate).
+    let body = r#"{"agent":"correctness","findings":[{"title":"Subtraction replaces addition","severity":"high","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","rationale":"r","problem":"p","impact":"i","evidence":"return left - right;","recommendation":"Restore the addition operator."},{"title":"Invented evidence finding","severity":"medium","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","rationale":"r","problem":"p","impact":"i","evidence":"this string does not appear in the diff at all","recommendation":"n/a"},{"title":"Did you mean subtraction?","severity":"low","confidence":"low","file":"src/example.c","line":2,"category":"question","rationale":"r","problem":"p","impact":"i","evidence":"e","recommendation":"n/a"}]}"#;
+    let (clients, _logs) = clients_for(&[("correctness", vec![ok(body)])], vec![synth_ok()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let outcome = run_review_with_clients(&request(), clients, Some(&tx)).expect("review runs");
+
+    let stats = &outcome.stats;
+    assert_eq!(stats.considerations_emitted, 3);
+    assert_eq!(stats.considerations_accepted, 1);
+    assert_eq!(stats.considerations_refuted, 1);
+    assert_eq!(stats.considerations_capped, 0);
+    assert_eq!(stats.questions_raw, 1);
+    assert_eq!(stats.questions_dropped_gate, 1);
+    assert_eq!(stats.pre_merge_input, 1);
+    assert_eq!(stats.pre_merge_output, 1);
+    assert_eq!(stats.synthesis_input, 1);
+    assert_eq!(stats.synthesis_accepted, 1);
+    assert_eq!(stats.synthesis_refuted, 0);
+    assert_eq!(stats.dedup_input, 1);
+    assert_eq!(stats.dedup_output, 1);
+    assert_eq!(stats.dedup_removed(), 0);
+    assert_eq!(stats.findings_final, 1);
+    assert_eq!(stats.questions_final, 1);
+
+    let row = stats
+        .agents
+        .iter()
+        .find(|agent| agent.id == "correctness")
+        .expect("correctness row present");
+    assert_eq!(row.findings_raw, 3);
+    assert_eq!(row.findings_refuted, 1);
+    assert_eq!(row.questions_raw, 1);
+    assert_eq!(
+        stats.total_tools(),
+        stats.agents.iter().map(|a| a.tool_calls).sum::<u32>()
+    );
+
+    drop(tx);
+    let events: Vec<ReviewEvent> = rx.iter().collect();
+    let terminal = events.last().expect("terminal event present");
+    assert!(
+        matches!(terminal, ReviewEvent::Finished { stats, .. } if stats.findings_final == 1),
+        "terminal event must carry the stats: {terminal:?}"
+    );
+}
+
+#[test]
+fn stats_funnel_capped() {
+    // Same two confirmed findings as the cap test: the per-agent
+    // `max_findings` drops the second, recorded as `capped`.
+    let body = r#"{"agent":"correctness","findings":[{"title":"Subtraction replaces addition","severity":"high","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","rationale":"r","problem":"p","impact":"i","evidence":"return left - right;","recommendation":"Restore the addition operator."},{"title":"Doubled helper result","severity":"medium","confidence":"high","file":"src/helper.c","line":2,"category":"caused-by-patch","rationale":"r","problem":"p","impact":"i","evidence":"return x + x;","recommendation":"Restore the single addition."}]}"#;
+    let second_file = "diff --git a/src/helper.c b/src/helper.c\nindex 1111111..2222222 100644\n--- a/src/helper.c\n+++ b/src/helper.c\n@@ -1,3 +1,3 @@\n int twice(int x) {\n-    return x;\n+    return x + x;\n }\n";
+    let mut review = request();
+    review.diff_text = format!(
+        "{}\n{}",
+        review.diff_text.trim_end_matches('\n'),
+        second_file
+    );
+    review
+        .config
+        .agents
+        .entry("correctness".to_owned())
+        .or_default()
+        .max_findings = Some(1);
+
+    let (clients, _logs) = clients_for(&[("correctness", vec![ok(body)])], vec![synth_empty()]);
+    let outcome = run_review_with_clients(&review, clients, None).expect("review runs");
+
+    assert_eq!(outcome.stats.considerations_emitted, 2);
+    assert_eq!(outcome.stats.considerations_capped, 1);
+    assert_eq!(outcome.stats.considerations_accepted, 1);
+    let row = outcome
+        .stats
+        .agents
+        .iter()
+        .find(|agent| agent.id == "correctness")
+        .expect("correctness row present");
+    assert_eq!(row.findings_capped, 1);
+    assert_eq!(row.findings_raw, 2);
+}
+
 // ---------------------------------------------------------------------------
 // PR claims and PR data in the review context.
 // ---------------------------------------------------------------------------

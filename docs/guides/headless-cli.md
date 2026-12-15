@@ -44,6 +44,7 @@ Shared with the TUI (see `docs/guides/tui.md`):
 | `--repo OWNER/REPO` | provider repository for pull-request review (`--provider NAME`, default `github`) |
 | `--prompt TEXT` | extra instructions for the reviewing agents (the TUI's `Ctrl+P` window); appended to every specialist's prompt |
 | `--review` | (no effect headless: headless mode always reviews) |
+| `--stats` | print review statistics to stderr after the review (shared with the TUI) |
 | `-h, --help` | usage summary |
 
 Headless-only (rejected with `--tui`, exit 2):
@@ -58,7 +59,43 @@ Headless-only (rejected with `--tui`, exit 2):
 
 `--opt=value` forms work for every long option
 (`--agents=correctness`, `--format=json`, …). TUI-only options
-(`--label`, `--report`) are rejected without `--tui` (exit 2).
+(`--label`, `--report`) are rejected without `--tui` (exit 2). Note
+`--stats` is a pure flag; it has no `--stats=` form.
+
+## Review statistics (--stats)
+
+`--stats` prints a human-readable block to **stderr** after the
+review completes (stdout, the report, and the exit codes are
+unchanged):
+
+```
+taba: review statistics
+  scope: 1 file(s) · 1 hunk(s) · 2 changed line(s)
+  considerations emitted (specialists): 2
+  considerations confirmed (post-validation): 1
+  considerations refuted (demoted to question): 1
+  considerations capped (dropped by max_findings): 0
+  pre-merge: 1 in · 1 out · 0 merged
+  synthesizer: 1 in · 1 accepted · 0 refuted
+  deduplication: 1 in · 1 out · 0 removed
+  questions: 1 raw · 0 dropped by confidence gate · 1 final
+  final report: 1 finding(s) · 1 question(s)
+  tools executed: 0 total
+  total tokens: 1200 in · 300 out
+per agent:
+  correctness: model=test-model · emitted=2 accepted=1 refuted=1 capped=0 questions=1 · rounds=1 attempts=1 · tools=0 files-requested=0 · tokens=1200/300 · latency=1.0s
+```
+
+"Considerations" are the raw candidate findings specialist agents
+emit; "refuted" means a validation gate demoted one to a question.
+The block summarizes the funnel from specialists through
+validation, pre-merge, the synthesizer, and deduplication, plus
+per-agent rounds, tool calls, requested files, tokens, and latency.
+If pricing is configured, an `  estimated cost: $…` line is appended.
+
+In the TUI (`--tui --stats`), the same block prints to stderr after
+the UI exits; it summarizes the last review completed in that
+session. Printing never affects the report or the exit code.
 
 ## Exit codes
 

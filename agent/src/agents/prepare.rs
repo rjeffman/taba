@@ -75,22 +75,9 @@ pub(crate) fn read_files_tool() -> ToolDef {
 
 /// Execute one read_files tool call. The result is framed as data.
 pub(crate) fn run_read_files(repository: &Path, arguments: &str) -> String {
-    let paths = serde_json::from_str::<serde_json::Value>(arguments)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("paths")
-                .and_then(|paths| paths.as_str())
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| arguments.to_owned());
     let mut out = String::new();
-    'files: for raw in paths.lines() {
-        let requested = raw.trim();
-        if requested.is_empty() {
-            continue;
-        }
-        let path = Path::new(requested);
+    'files: for requested in crate::base_tree::read_files_arguments_paths(arguments) {
+        let path = Path::new(&requested);
         if path.is_absolute()
             || path
                 .components()
@@ -216,6 +203,7 @@ pub(crate) fn run_planner(
         ChatMessage::user(user_message),
     ];
     let mut executed = 0u32;
+    let mut requested: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut stats = crate::agents::AgentStats {
         id: PLANNER_ID.to_owned(),
         model: client
@@ -262,6 +250,11 @@ pub(crate) fn run_planner(
         ));
         for (index, call) in output.tool_calls.iter().enumerate() {
             let index = index as u32;
+            if call.function.name == "read_files" {
+                for path in crate::base_tree::read_files_arguments_paths(&call.function.arguments) {
+                    requested.insert(path);
+                }
+            }
             if let Some(tx) = events {
                 let _ = tx.send(ReviewEvent::AgentToolCall {
                     agent: PLANNER_ID.to_owned(),
@@ -318,6 +311,7 @@ pub(crate) fn run_planner(
     );
     stats.attempts = output.attempts;
     stats.tool_calls = executed;
+    stats.files_requested = requested.len();
     stats.tool_calls_exhausted = exhausted;
     stats.latency_ms = Some(output.latency.as_millis() as u64);
     stats.prompt_tokens = output.usage.as_ref().and_then(|u| u.prompt_tokens);

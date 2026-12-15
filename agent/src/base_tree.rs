@@ -29,6 +29,28 @@ const BLOB_SIZE_CAP: u64 = 4 * 1024 * 1024;
 /// re-verification cost at synthesis time.
 pub(crate) const MAX_SERVED_FILES: usize = 16;
 
+/// Parse a `read_files` tool call's JSON arguments into the requested
+/// paths: try `{"paths": "..."}` JSON, fall back to treating the whole
+/// argument string as the newline-separated path list. Lines are
+/// trimmed and empty lines are dropped.
+pub(crate) fn read_files_arguments_paths(arguments: &str) -> Vec<String> {
+    let paths = serde_json::from_str::<serde_json::Value>(arguments)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("paths")
+                .and_then(|p| p.as_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| arguments.to_owned());
+    paths
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 /// A git tree pinned to the review's base revision, opened once per
 /// review. All reads go through libgit2 objects; the filesystem is
 /// never touched.
@@ -119,22 +141,11 @@ impl BaseTree {
     /// (the truncated text, mirroring the expansion channel) for the
     /// evidence-validation plumbing.
     pub(crate) fn run_read_files(&self, arguments: &str) -> (String, Vec<FileContext>) {
-        let paths = serde_json::from_str::<serde_json::Value>(arguments)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("paths")
-                    .and_then(|p| p.as_str())
-                    .map(str::to_owned)
-            })
-            .unwrap_or_else(|| arguments.to_owned());
+        let paths = read_files_arguments_paths(arguments);
         let mut out = String::new();
         let mut served: Vec<FileContext> = Vec::new();
-        for raw in paths.lines() {
-            let requested = raw.trim();
-            if requested.is_empty() {
-                continue;
-            }
+        for raw in paths {
+            let requested = raw.as_str();
             if out.len() > TOOL_RESULT_CAP {
                 out.push_str(&format!(
                     "\n[{requested}]: omitted: tool result cap reached\n"

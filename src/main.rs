@@ -327,6 +327,8 @@ pub(crate) struct LaunchOptions {
     /// `--review`: start the review right away (PR, patch, or current
     /// changes) instead of waiting for `Ctrl+R`.
     pub auto_review: bool,
+    /// `--stats`: print review statistics to stderr after the TUI exits.
+    pub stats: bool,
     /// `-p` / `--profile NAME`: reviewer.toml profile.
     pub profile: Option<String>,
     /// `-c` / `--config FILE`: explicit reviewer configuration file.
@@ -5230,6 +5232,12 @@ fn run(repo: &Repository, launch: &LaunchOptions) -> Result<()> {
                 _ => {}
             }
         }
+    }
+    drop(_session);
+    if launch.stats
+        && let Some(stats) = app.review.stats.take()
+    {
+        eprintln!("{}", stats.render());
     }
     Ok(())
 }

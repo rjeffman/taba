@@ -2120,3 +2120,49 @@ fn launch_config_errors_are_reported() {
     assert!(matches!(&app.review.status, ReviewStatus::Failed(error)
             if error.contains("could not load reviewer configuration")));
 }
+
+#[test]
+fn poll_stores_stats_on_finished() {
+    let (_temp, repo) = test_repo();
+    let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.review.begin(
+        "WORKING TREE".to_owned(),
+        vec!["correctness".to_owned()],
+        None,
+        receiver,
+    );
+    let report = reviewer::Report::empty_with_scope(1, 1, 2, std::path::Path::new("."));
+    let stats = reviewer::ReviewStats {
+        scope_files: 1,
+        scope_hunks: 1,
+        scope_changed_lines: 2,
+        considerations_emitted: 2,
+        considerations_accepted: 1,
+        considerations_refuted: 1,
+        considerations_capped: 0,
+        questions_raw: 0,
+        pre_merge_input: 1,
+        pre_merge_output: 1,
+        synthesis_input: 1,
+        synthesis_accepted: 1,
+        synthesis_refuted: 0,
+        dedup_input: 1,
+        dedup_output: 1,
+        questions_dropped_gate: 0,
+        findings_final: 1,
+        questions_final: 0,
+        agents: Vec::new(),
+        usage: Vec::new(),
+    };
+    sender
+        .send(ReviewEvent::Finished {
+            report: report.clone(),
+            stats,
+        })
+        .unwrap();
+    app.poll_review();
+    let stats = app.review.stats.as_ref().expect("stats stored on Finished");
+    assert_eq!(stats.findings_final, 1);
+    assert_eq!(stats.considerations_emitted, 2);
+}

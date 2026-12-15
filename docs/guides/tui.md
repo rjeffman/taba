@@ -25,6 +25,11 @@ Pull requests default to GitHub; `--provider NAME` selects any
 or the current changes. `--prompt TEXT` seeds the extra prompt the
 review runs with (the same text the `Ctrl+P` window edits).
 
+- `--stats` prints review statistics (the same block `--stats`
+  prints headless; see `docs/guides/headless-cli.md`) to stderr
+  after the TUI exits; it summarizes the last review completed in
+  the session.
+
 ## Layout
 
 - The top pane always starts with `UNSTAGED` and `STAGED`, followed

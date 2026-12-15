@@ -19,6 +19,7 @@ pub mod llm;
 pub mod manifest;
 pub mod report;
 pub mod skills;
+pub mod stats;
 pub mod synthesis;
 
 pub use agents::{AgentDefinition, AgentRunOutcome, AgentStats, registry};
@@ -33,6 +34,7 @@ pub use report::{
     Confidence, Finding, FindingCategory, MACHINE_REPORT_MARKER, ModelUsage, Question, Report,
     ReviewMetadata, ReviewVerdict, Severity, assemble_shareable, extract_report,
 };
+pub use stats::ReviewStats;
 pub use synthesis::{SynthesisOutcome, pre_merge, run_synthesis};
 
 use serde::Serialize;
@@ -362,7 +364,9 @@ impl ReviewMode {
 }
 
 /// Progress events emitted during a review. The TUI drains these from a
-/// worker thread; the CLI logs them when verbose.
+/// worker thread; the CLI logs them when verbose. `Finished` is a
+/// terminal, send-once payload; its size is not worth boxing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum ReviewEvent {
     /// The pipeline accepted the input; `files`/`hunks` describe the scope.
@@ -463,7 +467,7 @@ pub enum ReviewEvent {
         attempts: u32,
     },
     /// The final report is ready.
-    Finished { report: Report },
+    Finished { report: Report, stats: ReviewStats },
     /// The review failed; the error text is included.
     Failed { error: String },
 }
@@ -473,6 +477,7 @@ pub enum ReviewEvent {
 pub struct ReviewOutcome {
     pub report: Report,
     pub manifest: Manifest,
+    pub stats: ReviewStats,
 }
 
 /// Default keyring account (user) name when none is configured.
@@ -1077,12 +1082,22 @@ fn run_review_with_clients_inner(
     let mut agent_stats: Vec<AgentStats> = Vec::new();
     let mut tool_budget_exhausted: Vec<String> = Vec::new();
     let mut all_served: Vec<crate::context::FileContext> = Vec::new();
+    let mut considerations_emitted: usize = 0;
+    let mut considerations_accepted: usize = 0;
+    let mut considerations_refuted: usize = 0;
+    let mut considerations_capped: usize = 0;
+    let mut questions_raw: usize = 0;
     for def in &defs {
         match results.remove(def.id).expect("result for every agent") {
             Ok(outcome) => {
                 if outcome.stats.tool_calls_exhausted {
                     tool_budget_exhausted.push(def.id.to_owned());
                 }
+                considerations_emitted += outcome.stats.findings_raw;
+                considerations_accepted += outcome.findings.len();
+                considerations_refuted += outcome.stats.findings_refuted;
+                considerations_capped += outcome.stats.findings_capped;
+                questions_raw += outcome.stats.questions_raw;
                 findings.extend(outcome.findings);
                 questions.extend(outcome.questions);
                 agent_stats.push(outcome.stats);
@@ -1101,7 +1116,11 @@ fn run_review_with_clients_inner(
     // synthesizer's prompt and not counted as expanded context.
     let mut synth_context = context.clone();
     synth_context.expansion.extend(all_served);
+    let pre_merge_input = findings.len();
     let mut merged = synthesis::pre_merge(findings);
+    let pre_merge_output = merged.len();
+    let synthesis_input = pre_merge_output;
+    let synth_questions_before = questions.len();
     let synthesis_outcome = synthesis::run_synthesis(
         synth_client,
         &merged,
@@ -1112,11 +1131,14 @@ fn run_review_with_clients_inner(
         events,
     )?;
     merged.clear();
+    let synthesis_refuted = questions.len() - synth_questions_before;
     let synthesis::SynthesisOutcome {
         summary,
         findings: synthesized_findings,
         stats: synthesis_stats,
     } = synthesis_outcome;
+    let synthesis_accepted = synthesized_findings.len();
+    let dedup_input = synthesized_findings.len();
     if let Some(stats) = planner_stats.take() {
         agent_stats.push(stats);
     }
@@ -1145,21 +1167,25 @@ fn run_review_with_clients_inner(
         events,
     );
     let mut dedup_note: Option<String> = None;
-    let (findings, mut questions) = match dedup_result {
+    let (findings, mut questions, dedup_output) = match dedup_result {
         Ok(outcome) => {
             agent_stats.push(outcome.stats);
-            (outcome.findings, outcome.questions)
+            let output = outcome.findings.len();
+            (outcome.findings, outcome.questions, output)
         }
         Err(err) => {
             dedup_note = Some(format!(
                 "Deduplication pass did not complete ({err:#}); the report shows the synthesizer output unchanged (duplicates may remain)."
             ));
-            (fallback_findings, fallback_questions)
+            let output = fallback_findings.len();
+            (fallback_findings, fallback_questions, output)
         }
     };
 
     let min_confidence = request.config.limits.min_question_confidence;
+    let gate_before = questions.len();
     questions.retain(|question| question.confidence.rank() >= min_confidence.rank());
+    let questions_dropped_gate = gate_before - questions.len();
 
     let mut report = Report::empty_with_scope(files.len(), hunks, changed, &request.repository);
     report.findings = findings;
@@ -1233,6 +1259,28 @@ fn run_review_with_clients_inner(
         truncated_files: context.truncated.len() + usize::from(context.budget_exceeded),
         budget_tokens: model_aware.then_some(expansion_budget_tokens),
     });
+    let review_stats = ReviewStats {
+        scope_files: files.len(),
+        scope_hunks: hunks,
+        scope_changed_lines: changed,
+        considerations_emitted,
+        considerations_accepted,
+        considerations_refuted,
+        considerations_capped,
+        questions_raw,
+        pre_merge_input,
+        pre_merge_output,
+        synthesis_input,
+        synthesis_accepted,
+        synthesis_refuted,
+        dedup_input,
+        dedup_output,
+        questions_dropped_gate,
+        findings_final: report.findings.len(),
+        questions_final: report.questions.len(),
+        agents: agent_stats.clone(),
+        usage: report.usage.clone(),
+    };
     for stats in agent_stats {
         manifest.record(stats);
     }
@@ -1240,9 +1288,14 @@ fn run_review_with_clients_inner(
     if let Some(tx) = events {
         tx.send(ReviewEvent::Finished {
             report: report.clone(),
+            stats: review_stats.clone(),
         })?;
     }
-    Ok(ReviewOutcome { report, manifest })
+    Ok(ReviewOutcome {
+        report,
+        manifest,
+        stats: review_stats,
+    })
 }
 
 /// Aggregate per-agent stats into per-model usage rows, sorted by model

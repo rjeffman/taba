@@ -58,6 +58,9 @@ pub struct ReviewState {
     pub verdict: Option<reviewer::ReviewVerdict>,
     /// LLM usage per model, from the final report.
     pub usage: Vec<reviewer::ModelUsage>,
+    /// Aggregated statistics for the last finished review, when `--stats`
+    /// was passed; printed to stderr after the TUI exits.
+    pub stats: Option<reviewer::ReviewStats>,
     pub report_markdown: String,
     /// Machine-readable JSON of the finished report (`render_json`).
     pub report_json: String,
@@ -408,7 +411,8 @@ impl ReviewState {
                                 attempts: *attempts,
                             };
                         }
-                        ReviewEvent::Finished { report } => {
+                        ReviewEvent::Finished { report, stats } => {
+                            self.stats = Some(stats.clone());
                             let report = report.clone();
                             self.restore_finished(report.clone(), report.render_markdown());
                             // When this run replaces a cached review,

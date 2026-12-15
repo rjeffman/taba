@@ -45,6 +45,8 @@ pub struct ReviewRun {
     pub manifest: Option<PathBuf>,
     /// Print a result summary to stderr (`--summary`).
     pub summary: bool,
+    /// Print review statistics to stderr (`--stats`).
+    pub stats: bool,
     /// Review mode: local working tree, or a pull request whose
     /// base/head SHAs the diff spans. Defaults to local.
     pub mode: ReviewMode,
@@ -147,6 +149,9 @@ fn run_inner(run: &ReviewRun) -> Result<i32, CliError> {
             .map_err(|e| CliError::Runtime(format!("Unable to write manifest file: {e}")))?;
     }
 
+    if run.stats {
+        eprintln!("{}", outcome.stats.render());
+    }
     if run.summary {
         eprintln!(
             "taba: Result: {} ({}) — {} finding(s), {} question(s)",

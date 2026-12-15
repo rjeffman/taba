@@ -134,6 +134,18 @@ pub struct AgentStats {
     pub completion_tokens: Option<u64>,
     pub findings_accepted: usize,
     pub findings_demoted: usize,
+    /// Raw considerations in this agent's final reply (post-repair).
+    pub findings_raw: usize,
+    /// Confirmed raw findings demoted to questions by the evidence/line
+    /// checks.
+    pub findings_refuted: usize,
+    /// Confirmed raw findings dropped by the `max_findings` cap.
+    pub findings_capped: usize,
+    /// Raw findings with category `question`.
+    pub questions_raw: usize,
+    /// Distinct paths requested via the `read_files` tool (specialists and
+    /// planner), across all rounds of this run. 0 for agents without tools.
+    pub files_requested: usize,
     pub repaired: bool,
     /// Number of skill scripts executed via model tool calls.
     pub tool_calls: u32,
@@ -333,6 +345,8 @@ pub(crate) fn run_specialist(
     // Served base-tree files accumulate across both rounds (initial +
     // repair) and feed the evidence-validation channel.
     let mut served: Vec<crate::context::FileContext> = Vec::new();
+    // Distinct paths requested via the `read_files` tool across both rounds.
+    let mut requested: std::collections::HashSet<String> = std::collections::HashSet::new();
     let repository = context.repository.as_path();
     if let Some(tx) = events {
         tx.send(ReviewEvent::AgentStarted {
@@ -392,7 +406,7 @@ pub(crate) fn run_specialist(
 
     let wall_started_ms = epoch_ms();
     let (parsed, first_out, tool_calls, mut exhausted) =
-        attempt_round(def, client, &user, run, &mut served)?;
+        attempt_round(def, client, &user, run, &mut served, &mut requested)?;
     let mut total_attempts = first_out.attempts;
     let mut rounds = 1u32;
     let mut latency_ms = first_out.latency.as_millis() as u64;
@@ -410,6 +424,7 @@ pub(crate) fn run_specialist(
             &repair_message(&user, &errors),
             run,
             &mut served,
+            &mut requested,
         )?;
         exhausted = exhausted || repair_exhausted;
         stats.repaired = true;
@@ -440,6 +455,8 @@ pub(crate) fn run_specialist(
             def.id
         ),
     };
+    stats.findings_raw = result.findings.len();
+    stats.files_requested = requested.len();
     stats.attempts = total_attempts;
     stats.rounds = rounds;
     stats.latency_ms = Some(latency_ms);
@@ -489,14 +506,18 @@ pub(crate) fn run_specialist(
                             sources: vec![raw_agent.clone()],
                             patch: None,
                         });
+                    } else {
+                        stats.findings_capped += 1;
                     }
                 } else {
+                    stats.findings_refuted += 1;
                     output
                         .questions
                         .push(demote(raw, confidence, &evidence_ok, &in_diff));
                 }
             }
             Validated::Question { confidence, .. } => {
+                stats.questions_raw += 1;
                 output.questions.push(Question {
                     title: raw.title.trim().to_owned(),
                     file: Some(raw.file.trim().to_owned()),
@@ -588,6 +609,7 @@ fn attempt_round(
     user_message: &str,
     run: &SpecialistRun<'_>,
     served: &mut Vec<crate::context::FileContext>,
+    requested: &mut std::collections::HashSet<String>,
 ) -> anyhow::Result<(
     Result<validate::RawSubAgentResult, String>,
     LlmOutput,
@@ -699,6 +721,11 @@ fn attempt_round(
                     tool: call.function.name.clone(),
                     args: args.clone(),
                 });
+            }
+            if call.function.name == "read_files" {
+                for path in crate::base_tree::read_files_arguments_paths(&call.function.arguments) {
+                    requested.insert(path);
+                }
             }
             let result = if index < allowed {
                 executed = executed.saturating_add(1);

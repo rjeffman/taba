@@ -57,6 +57,8 @@ pub(crate) struct TabaArgs {
     provider: Option<String>,
     /// `--pr NUM`: pull-request number.
     pr_number: Option<u64>,
+    /// `--stats`: print review statistics to stderr.
+    stats: bool,
     /// `--review`: start the review right away (headless mode always
     /// reviews, so this is a no-op there).
     auto_review: bool,
@@ -177,6 +179,10 @@ impl TabaArgs {
 
     fn set_auto_review(&mut self) {
         self.auto_review = true;
+    }
+
+    fn set_stats(&mut self) {
+        self.stats = true;
     }
 
     fn set_label(&mut self, value: String) -> Result<(), String> {
@@ -344,6 +350,7 @@ pub(crate) fn parse_args(argv: &[OsString]) -> Result<ParseOutcome, String> {
                 args.set_pr_number(value)?;
             }
             "--review" => args.set_auto_review(),
+            "--stats" => args.set_stats(),
             "--prompt" => {
                 let value = next_value(&mut it, "--prompt requires a prompt text")?;
                 let value = value
@@ -556,6 +563,7 @@ fn run_tui(repo: &Repository, args: &TabaArgs) -> Result<()> {
             label: args.label.clone(),
         }),
         auto_review: args.auto_review,
+        stats: args.stats,
         profile: args.profile.clone(),
         config: args.config.clone(),
         base_url: args.base_url.clone(),
@@ -658,6 +666,7 @@ fn run_headless(repo: &Repository, args: &TabaArgs) -> i32 {
         format: args.format.clone().unwrap_or_else(|| "md".to_owned()),
         manifest: args.manifest.clone(),
         summary: args.summary,
+        stats: args.stats,
         mode,
         extra_prompt: args.prompt.clone().unwrap_or_default(),
         pr,
@@ -804,6 +813,8 @@ Options:
                          request, the --patch diff, the pull request
                          picked via --label, or the current changes;
                          headless mode always reviews
+      --stats            print review statistics to stderr after the
+                         review
       --summary          print a result summary to stderr (headless
                          only)
       --tui              start the terminal UI

@@ -58,6 +58,7 @@ assert_exit 2 --pr 1 .
 assert_exit 2 --repo owner/repo .
 assert_exit 2 --label bug .
 assert_exit 2 --tui --summary .
+assert_exit 2 --stats
 assert_exit 2 --bogus
 
 # Provider checks run with explicit configurations so a local
