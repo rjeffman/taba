@@ -264,12 +264,14 @@ fn malformed_toml_is_rejected() {
 
 #[test]
 fn explicit_missing_file_is_an_error() {
+    let _guard = isolate_global_config();
     let err = Config::load(Some(Path::new("/nonexistent/reviewer.toml")), None).unwrap_err();
     assert!(err.to_string().contains("not a readable file"));
 }
 
 #[test]
 fn profiles_merge_over_base_configuration() {
+    let _guard = isolate_global_config();
     let text = r#"
 [provider]
 base_url = "https://api.openai.com/v1"
