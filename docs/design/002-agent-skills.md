@@ -43,6 +43,16 @@ The tool definition (`ScriptDef::tool_def`) is an OpenAI
 `function` tool whose single string parameter `args` is arbitrary
 text; `tool_choice` is `auto` — the model decides when to call.
 
+Every specialist also gets the base-tree `read_files` tool
+(`crate::base_tree::BaseTree`) whenever the review's base revision
+resolves — independent of any bound skill; skill authors bind scripts
+as usual, and the base-tree tool is offered alongside them (see
+design 001). Skill-bound agents receive no `read_files` guidance
+automatically: their system prompt replaces the built-in one, so the
+skill author must tell the model about the tool themselves (or not —
+the tool is offered either way, but undescribed tools are misused or
+ignored).
+
 The tool-call loop (`agents::attempt_round`) pushes the assistant's
 tool calls and each script's result back as `role: "tool"` messages
 (`tool_call_id` matched). Script execution (`ScriptDef::run`):

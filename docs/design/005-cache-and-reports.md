@@ -103,8 +103,11 @@ the verdict is derived.
   `approve-merge`.
 - `checks_not_performed` always includes the diff-only disclaimer
   ("Repository contents were not inspected (diff-only review).") plus
-  `RepoContext` truncation/skip notes and one line per registry agent
-  that did not run in the review.
+  `RepoContext` truncation/skip notes, one line per registry agent
+  that did not run in the review, and — when the base revision cannot
+  be resolved for specialist file access — one line of the form
+  "Base repository tree unavailable (<reason>); the `read_files` tool
+  was not offered to specialist agents."
 - `metadata.model` is the comma-joined sorted set of model names
   used; `metadata.config_source` the config file path when one was
   loaded.

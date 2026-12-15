@@ -34,12 +34,15 @@ on `run_review_with_clients_inner`.
    environment.
 4. **Specialist fan-out** — one thread per agent bounded by a
    counting `Semaphore(limits.max_concurrency)`; results aggregate
-   through an mpsc channel in registry order. Each specialist
-   (`agents::run_specialist`): runs its preflight scripts to
+   through an mpsc channel in registry order. Each
+   specialist (`agents::run_specialist`): runs its preflight scripts to
    completion (output injected as ground truth; failure is not
-   fatal), then LLM rounds. With skill scripts bound, the round
-   runs as a tool-call loop (see design 002); without scripts it is
-   a single streaming request with JSON mode. Replies are parsed
+   fatal), then LLM rounds. When the review's base tree resolves
+   (see below), every specialist is also offered a base-tree
+   `read_files` tool, so the round runs as a tool-call loop even
+   without bound skill scripts (see design 002); with no scripts
+   bound and no base tree, it is a single streaming request with
+   JSON mode. Replies are parsed
    and schema-validated (`agents::validate`); an invalid reply gets
    exactly one repair round carrying the validation errors, and a
    still-invalid reply fails the agent. Schema-valid findings then
@@ -119,12 +122,34 @@ key sets the context-preparation agent's model the same way.
 
 ## JSON mode and tools
 
-Without skill scripts, specialist and synthesizer requests stream
-and request `response_format: {"type": "json_object"}` when
-`provider.json_mode` is true (default). With scripts bound, the
-tool-call loop runs non-streaming without `response_format` — many
-providers reject the combination — and providers without tool
-support simply answer plain content (the loop ends immediately).
-The pipeline tolerates non-JSON replies everywhere: extraction,
-schema validation, and one repair round, so guided-decoding
-gateways can run with `json_mode = false`.
+Base tree and `read_files`. Before the fan-out, the pipeline
+resolves a base tree for specialist file access (`base_tree::BaseTree`):
+`Repository::discover(request.repository)` must yield a repository
+whose canonicalized working tree equals the canonicalized
+`request.repository` (subdirectories and bare repositories are
+unsupported), and the base revision is `HEAD` for local reviews or
+the pull request's `base` SHA for PR reviews (never the head).
+Any failure — unborn HEAD, a base SHA absent from the object store,
+a non-git repository — disables the tool and records one *Checks Not
+Performed* entry; the pipeline falls back to the pre-change request
+shape. When the base tree resolves, every specialist is offered a
+`read_files` tool alongside any bound skill scripts (non-streaming,
+no `response_format`). Served files are pinned to the base git tree:
+paths are repository-root-relative and `..`, absolute, and `.git`
+components are rejected; only blobs are served; new files this patch
+adds are absent by construction. Served file contents join the
+evidence-validation channel (a cloned `RepoContext`) for the
+specialist-side evidence check and the synthesizer-side
+re-verification only — they are never rendered into any prompt and
+never shared between agents.
+
+Without the base tree and without skill scripts, specialist and
+synthesizer requests stream and request
+`response_format: {"type": "json_object"}` when
+`provider.json_mode` is true (default). With scripts bound or the
+base tree available, the tool-call loop runs non-streaming without
+`response_format` — many providers reject the combination — and
+providers without tool support simply answer plain content (the
+loop ends immediately). The pipeline tolerates non-JSON replies
+everywhere: extraction, schema validation, and one repair round, so
+guided-decoding gateways can run with `json_mode = false`.

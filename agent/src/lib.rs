@@ -7,6 +7,7 @@
 //! is mechanically validated.
 
 pub mod agents;
+pub(crate) mod base_tree;
 pub mod cli;
 pub mod config;
 pub mod context;
@@ -866,6 +867,16 @@ fn run_review_with_clients_inner(
             .to_owned();
     }
 
+    // Base tree for the specialists' `read_files` tool. Resolution is
+    // fail-closed: an error is recorded as a *Checks Not Performed*
+    // entry and no tool is offered. `git2::Repository` is `Send` but
+    // not `Sync`, so the fan-out threads re-resolve instead of
+    // sharing one instance; resolution is deterministic, so the
+    // per-thread outcome matches this check.
+    let base_unavailable_reason =
+        crate::base_tree::BaseTree::resolve(&request.repository, &request.mode).err();
+    let base_enabled = base_unavailable_reason.is_none();
+
     // The specialist fan-out selection: registry order, the user's
     // `-a/--agents` subset, and the planner when enabled. Captured
     // here because the manifest wants the model-aware budget record.
@@ -1001,6 +1012,14 @@ fn run_review_with_clients_inner(
             let script_env = std::sync::Arc::clone(&script_env);
             scope.spawn(move || {
                 semaphore.acquire();
+                // Per-thread resolution (the shared repository handle is
+                // not `Sync`); deterministic with the availability check
+                // above.
+                let base = base_enabled
+                    .then(|| {
+                        crate::base_tree::BaseTree::resolve(&request.repository, &request.mode)
+                    })
+                    .and_then(|result| result.ok());
                 let outcome = agents::run_specialist(
                     def,
                     client,
@@ -1012,6 +1031,7 @@ fn run_review_with_clients_inner(
                         extra_prompt: &request.extra_prompt,
                         pr: &request.pr,
                         events,
+                        base: base.as_ref(),
                     },
                 );
                 semaphore.release();
@@ -1025,23 +1045,30 @@ fn run_review_with_clients_inner(
     let mut findings: Vec<Finding> = Vec::new();
     let mut questions: Vec<Question> = Vec::new();
     let mut agent_stats: Vec<AgentStats> = Vec::new();
+    let mut all_served: Vec<crate::context::FileContext> = Vec::new();
     for def in &defs {
         match results.remove(def.id).expect("result for every agent") {
             Ok(outcome) => {
                 findings.extend(outcome.findings);
                 questions.extend(outcome.questions);
                 agent_stats.push(outcome.stats);
+                all_served.extend(outcome.served_files);
             }
             Err(err) => return Err(anyhow::anyhow!("agent {} failed: {err}", def.id)),
         }
     }
 
+    // Served base-tree files join the evidence-validation channel for
+    // synthesis re-verification only; they are not rendered into the
+    // synthesizer's prompt and not counted as expanded context.
+    let mut synth_context = context.clone();
+    synth_context.expansion.extend(all_served);
     let mut merged = synthesis::pre_merge(findings);
     let synthesis_outcome = synthesis::run_synthesis(
         synth_client,
         &merged,
         &files,
-        &context,
+        &synth_context,
         &request.pr,
         &mut questions,
         events,
@@ -1078,6 +1105,11 @@ fn run_review_with_clients_inner(
     }
     if !preparation_note.is_empty() {
         report.checks_not_performed.push(preparation_note);
+    }
+    if let Some(reason) = &base_unavailable_reason {
+        report.checks_not_performed.push(format!(
+            "Base repository tree unavailable ({reason}); the `read_files` tool was not offered to specialist agents."
+        ));
     }
     for def in registry() {
         if !defs.iter().any(|d| d.id == def.id) {

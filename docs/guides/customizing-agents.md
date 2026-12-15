@@ -4,7 +4,13 @@ How to tune, filter, and replace taba's review agents. The review
 engine ships six built-in specialist agents; configuration selects,
 tunes, and can entirely replace each one. All configuration lives in
 `reviewer.toml` (see `docs/reviewer.toml.example` for a commented
-reference).
+reference). Every specialist that runs can also read files as they
+exist at the review's base revision through a built-in `read_files`
+tool whenever the base revision resolves — `-a/--agents` and `skill`
+bindings do not disable it; only a base revision that cannot be
+resolved (non-git path, subdirectory, bare repository, unresolvable
+HEAD or PR base SHA) turns it off and records a *Checks Not Performed*
+entry.
 
 ## Built-in agents
 

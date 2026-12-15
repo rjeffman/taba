@@ -2558,3 +2558,161 @@ fn global_uncapped_output_cap_falls_back_to_legacy_budget() {
     );
     assert_eq!(outcome.manifest.context.as_ref().unwrap().expanded_files, 1);
 }
+
+/// Build a git repository in `dir` with one commit containing `files`
+/// and the given final working-tree state. Returns the repo path.
+fn git_repo_with(dir: &std::path::Path, files: &[(&str, &str)]) -> std::path::PathBuf {
+    let repo = git2::Repository::init(dir).expect("init");
+    let sig = git2::Signature::now("t", "t@example.com").expect("signature");
+    let mut index = repo.index().expect("index");
+    for (name, contents) in files {
+        let full = dir.join(name);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("mkdirs");
+        }
+        std::fs::write(&full, contents).expect("write");
+        index
+            .add_path(std::path::Path::new(name))
+            .expect("add_path");
+    }
+    let tree_oid = index.write_tree().expect("write_tree");
+    repo.commit(
+        Some("HEAD"),
+        &sig,
+        &sig,
+        "base commit",
+        &repo.find_tree(tree_oid).expect("tree"),
+        &[],
+    )
+    .expect("commit");
+    dir.to_path_buf()
+}
+
+#[test]
+fn specialist_read_files_tool_serves_base_revision_and_confirms_finding() {
+    let root = tempfile::tempdir().unwrap();
+    // Base commit: the caller file exists with base content.
+    let repo_path = git_repo_with(
+        root.path(),
+        &[(
+            "src/caller.c",
+            "int caller(int x) {\n    return add(x, 1) + add(x, 2);\n}\n",
+        )],
+    );
+    // Modify the working tree AFTER the base commit: the tool must
+    // serve the base content, not this.
+    std::fs::write(
+        repo_path.join("src/caller.c"),
+        "int caller(int x) {\n    return CHANGED_AFTER_BASE;\n}\n",
+    )
+    .unwrap();
+
+    let mut request = request();
+    request.repository = repo_path.clone();
+    // Restrict to correctness so the scripted transports line up.
+    request.agents = Some(vec!["correctness".to_owned()]);
+
+    // Specialist: round 1 requests the caller via read_files; round 2
+    // returns a finding whose evidence quotes the served base content
+    // (a line that does NOT appear in the diff). The synthesizer
+    // echoes the same finding (evidence re-verified against the base
+    // tree) so it must survive synthesis.
+    let synth_evidence = r#"[{"title":"Caller relies on addition","severity":"high","confidence":"high","file":"src/example.c","line":2,"category":"exposed-by-patch","rationale":"The caller sums two add() calls; with subtraction this returns x+1-(x+2).","problem":"The patch changes add() to subtraction, breaking every caller computing sums.","impact":"Caller results are wrong.","evidence":"return add(x, 1) + add(x, 2);","recommendation":"Restore the addition operator."}]"#;
+    let synth_step = ok(&synth_body(
+        synth_evidence,
+        "One confirmed defect; caller relies on addition.",
+    ));
+    let (mut clients, _logs) = clients_for(&[], vec![synth_step]);
+    let evidence = "return add(x, 1) + add(x, 2);";
+    let finding = format!(
+        r#"{{"agent":"correctness","findings":[{{"title":"Caller relies on addition","severity":"high","confidence":"high","file":"src/example.c","line":2,"category":"exposed-by-patch","rationale":"The caller sums two add() calls; with subtraction this returns x+1-(x+2).","problem":"The patch changes add() to subtraction, breaking every caller computing sums.","impact":"Caller results are wrong.","evidence":"{evidence}","recommendation":"Restore the addition operator."}}]}}"#
+    );
+    let (transport, log) = ScriptedTransport::new(vec![
+        Step::Ok(tool_call_body(
+            "c1",
+            "read_files",
+            r#"{"paths":"src/caller.c"}"#,
+        )),
+        ok(&finding),
+    ]);
+    clients.insert(
+        "correctness".to_owned(),
+        LlmClient::with_transport(llm_config(), Box::new(transport)),
+    );
+
+    let outcome = run_review_with_clients(&request, clients, None).expect("review runs");
+
+    // Round 2's messages carry the role:"tool" result with the BASE
+    // content, never the working-tree modification.
+    let second = log.request(1);
+    let messages = second["messages"].as_array().unwrap();
+    let tool_message = messages
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .expect("tool result message");
+    let content = tool_message["content"].as_str().unwrap();
+    assert!(
+        content.contains("return add(x, 1) + add(x, 2);"),
+        "got: {content}"
+    );
+    assert!(!content.contains("CHANGED_AFTER_BASE"), "got: {content}");
+
+    // The finding is confirmed (not demoted): evidence from the base
+    // tree must count for the specialist-side check.
+    assert_eq!(
+        outcome.report.findings.len(),
+        1,
+        "finding must survive synthesis: {:?}",
+        outcome.report
+    );
+    assert_eq!(
+        outcome.report.findings[0].title,
+        "Caller relies on addition"
+    );
+    assert!(outcome.report.questions.is_empty());
+
+    // tool_calls counted for the correctness agent.
+    let stats = outcome
+        .manifest
+        .agents
+        .iter()
+        .find(|s| s.id == "correctness")
+        .expect("correctness stats");
+    assert!(stats.tool_calls >= 1, "tool call counted: {stats:?}");
+}
+
+#[test]
+fn base_unavailable_keeps_legacy_request_shape_and_records_note() {
+    // A repository path outside any git repo: the base tree cannot
+    // resolve, so no `read_files` tool is offered and the request
+    // keeps the legacy streaming/json_object shape.
+    let outside = tempfile::tempdir().unwrap();
+    let mut request = request();
+    request.repository = outside.path().to_path_buf();
+    request.agents = Some(vec!["correctness".to_owned()]);
+
+    let (mut clients, _logs) = clients_for(&[], vec![synth_empty()]);
+    let (transport, log) = ScriptedTransport::new(vec![ok(&empty_json())]);
+    clients.insert(
+        "correctness".to_owned(),
+        LlmClient::with_transport(llm_config(), Box::new(transport)),
+    );
+
+    let outcome = run_review_with_clients(&request, clients, None).expect("review runs");
+
+    let first = log.request(0);
+    assert!(first.get("tools").is_none(), "no tools offered: {first}");
+    assert_eq!(
+        first["response_format"]["type"], "json_object",
+        "legacy shape kept: {first}"
+    );
+    assert!(
+        outcome
+            .report
+            .checks_not_performed
+            .iter()
+            .any(|check| check.contains("Base repository tree unavailable")),
+        "base-unavailable note recorded: {:?}",
+        outcome.report.checks_not_performed
+    );
+}

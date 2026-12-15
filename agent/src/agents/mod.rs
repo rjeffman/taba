@@ -211,6 +211,10 @@ pub struct AgentRunOutcome {
     pub findings: Vec<Finding>,
     pub questions: Vec<Question>,
     pub stats: AgentStats,
+    /// Files served to this specialist from the base revision via the
+    /// `read_files` tool; they join the evidence-validation channel
+    /// (never the rendered prompt) at synthesis re-verification time.
+    pub served_files: Vec<crate::context::FileContext>,
 }
 
 /// Build the user message: shared repo-facts header, expanded context,
@@ -293,6 +297,9 @@ pub(crate) struct SpecialistRun<'a> {
     pub extra_prompt: &'a str,
     pub pr: &'a Option<PrSnapshot>,
     pub events: Option<&'a Sender<ReviewEvent>>,
+    /// Base-tree file service; `Some` when the review's base revision
+    /// resolved. Specialists are then offered the `read_files` tool.
+    pub base: Option<&'a crate::base_tree::BaseTree>,
 }
 
 /// Run one specialist: LLM call, JSON extraction, schema validation with
@@ -311,7 +318,11 @@ pub(crate) fn run_specialist(
         extra_prompt,
         pr,
         events,
+        ..
     } = *run;
+    // Served base-tree files accumulate across both rounds (initial +
+    // repair) and feed the evidence-validation channel.
+    let mut served: Vec<crate::context::FileContext> = Vec::new();
     let repository = context.repository.as_path();
     if let Some(tx) = events {
         tx.send(ReviewEvent::AgentStarted {
@@ -370,8 +381,7 @@ pub(crate) fn run_specialist(
     user = append_user_instructions(user, extra_prompt);
 
     let wall_started_ms = epoch_ms();
-    let (parsed, first_out, tool_calls) =
-        attempt_round(def, client, &user, repository, script_env, events)?;
+    let (parsed, first_out, tool_calls) = attempt_round(def, client, &user, run, &mut served)?;
     let mut total_attempts = first_out.attempts;
     let mut rounds = 1u32;
     let mut latency_ms = first_out.latency.as_millis() as u64;
@@ -387,9 +397,8 @@ pub(crate) fn run_specialist(
             def,
             client,
             &repair_message(&user, &errors),
-            repository,
-            script_env,
-            events,
+            run,
+            &mut served,
         )?;
         stats.repaired = true;
         total_attempts += repair_out.attempts;
@@ -427,6 +436,10 @@ pub(crate) fn run_specialist(
     stats.prompt_tokens = prompt_tokens;
     stats.completion_tokens = completion_tokens;
 
+    // Served base-tree files join the evidence-validation channel only
+    // (a cloned context); they are not rendered into any prompt.
+    let mut evidence_context = context.clone();
+    evidence_context.expansion.extend(served.iter().cloned());
     let raw_agent = result.agent.clone().unwrap_or_else(|| def.id.to_owned());
     for raw in &result.findings {
         match validate::validate_finding(raw) {
@@ -438,7 +451,7 @@ pub(crate) fn run_specialist(
                 let line = raw.line.as_u64().unwrap_or_default() as u32;
                 let in_diff = validate::line_in_diff(line, files, &raw.file);
                 let evidence_ok =
-                    validate::evidence_found(&raw.evidence, files, context, &raw.file);
+                    validate::evidence_found(&raw.evidence, files, &evidence_context, &raw.file);
                 if evidence_ok && in_diff.unwrap_or(true) {
                     if output.findings.len() < def.max_findings {
                         output.findings.push(Finding {
@@ -489,6 +502,7 @@ pub(crate) fn run_specialist(
     stats.findings_accepted = output.findings.len();
     stats.findings_demoted = output.questions.len();
     output.stats = stats;
+    output.served_files = served;
 
     if let Some(tx) = events {
         tx.send(ReviewEvent::AgentFinished {
@@ -547,18 +561,25 @@ pub(crate) fn emit_usage(
     }
 }
 
-/// One LLM round: when the agent has skill scripts, first run the
-/// tool-call loop (scripts execute only if the model requests them;
-/// a provider without tool support answers plain content and the loop
-/// ends immediately), then parse the final content reply.
+/// One LLM round: when the agent has skill scripts or the base-tree
+/// `read_files` tool is available, first run the tool-call loop
+/// (scripts execute only if the model requests them; a provider
+/// without tool support answers plain content and the loop ends
+/// immediately), then parse the final content reply.
 fn attempt_round(
     def: &AgentDefinition,
     client: &LlmClient,
     user_message: &str,
-    repository: &std::path::Path,
-    script_env: &BTreeMap<String, String>,
-    events: Option<&Sender<ReviewEvent>>,
+    run: &SpecialistRun<'_>,
+    served: &mut Vec<crate::context::FileContext>,
 ) -> anyhow::Result<(Result<validate::RawSubAgentResult, String>, LlmOutput, u32)> {
+    let SpecialistRun {
+        script_env,
+        events,
+        base,
+        ..
+    } = *run;
+    let repository = run.context.repository.as_path();
     let retry_hook = |attempt: u32, error: &LlmError| {
         if let Some(tx) = events {
             let _ = tx.send(ReviewEvent::AgentRetrying {
@@ -586,9 +607,10 @@ fn attempt_round(
         });
     };
 
-    // No scripts: the exact pre-skills request shape (streaming, JSON
-    // mode) — the default path is unchanged.
-    if def.scripts.is_empty() {
+    // No tools at all: the exact pre-skills request shape (streaming,
+    // JSON mode) — the default path is unchanged. Skill scripts and
+    // the base-tree `read_files` tool both activate the tools path.
+    if def.scripts.is_empty() && base.is_none() {
         let messages = [
             ChatMessage::system(&def.system_prompt),
             ChatMessage::user(user_message),
@@ -604,9 +626,13 @@ fn attempt_round(
     }
 
     // Tools active: run non-streaming without response_format (many
-    // providers reject the combination), executing requested scripts.
-    let tool_defs: Vec<crate::llm::openai::ToolDef> =
+    // providers reject the combination). Skill scripts execute if the
+    // model requests them; `read_files` serves base-revision files.
+    let mut tool_defs: Vec<crate::llm::openai::ToolDef> =
         def.scripts.iter().map(|s| s.tool_def()).collect();
+    if let Some(base) = base {
+        tool_defs.push(base.tool_def());
+    }
     let tooled = client.with_tools(tool_defs);
     let mut messages = vec![
         ChatMessage::system(&def.system_prompt),
@@ -647,13 +673,21 @@ fn attempt_round(
                     args: args.clone(),
                 });
             }
-            let result = match def
-                .scripts
-                .iter()
-                .find(|s| s.tool_name == call.function.name)
+            let result = if call.function.name == "read_files"
+                && let Some(base) = base
             {
-                Some(script) => script.run(&args, repository, script_env),
-                None => r#"{"error": "unknown tool"}"#.to_owned(),
+                let (output, files) = base.run_read_files(&call.function.arguments);
+                served.extend(files);
+                output
+            } else {
+                match def
+                    .scripts
+                    .iter()
+                    .find(|s| s.tool_name == call.function.name)
+                {
+                    Some(script) => script.run(&args, repository, script_env),
+                    None => r#"{"error": "unknown tool"}"#.to_owned(),
+                }
             };
             messages.push(ChatMessage::tool(
                 result,
