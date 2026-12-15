@@ -224,6 +224,51 @@ specialist = { model = "specialist-model" }
     // Roles without their own model inherit the default.
     assert_eq!(config.synthesizer_model.as_deref(), Some("gateway-model"));
     assert_eq!(config.planner_model.as_deref(), Some("gateway-model"));
+    assert_eq!(config.deduplicator_model.as_deref(), Some("gateway-model"));
+}
+
+#[test]
+fn roles_deduplicator_overrides_synthesizer() {
+    let text = r#"
+[provider]
+base_url = "https://api.example.test/v1"
+default_model = "gateway-model"
+
+[roles]
+synthesizer = { model = "synth-model" }
+deduplicator = { model = "dedup-model" }
+"#;
+    let file: ConfigFile = toml::from_str(text).unwrap();
+    let config = Config::from_file(file);
+    assert_eq!(config.synthesizer_model.as_deref(), Some("synth-model"));
+    assert_eq!(config.deduplicator_model.as_deref(), Some("dedup-model"));
+}
+
+#[test]
+fn roles_deduplicator_falls_back_to_synthesizer_model() {
+    let text = r#"
+[provider]
+base_url = "https://api.example.test/v1"
+default_model = "gateway-model"
+
+[roles]
+synthesizer = { model = "synth-model" }
+"#;
+    let file: ConfigFile = toml::from_str(text).unwrap();
+    let config = Config::from_file(file);
+    assert_eq!(config.deduplicator_model.as_deref(), Some("synth-model"));
+}
+
+#[test]
+fn roles_deduplicator_falls_back_to_default_model() {
+    let text = r#"
+[provider]
+base_url = "https://api.example.test/v1"
+default_model = "gateway-model"
+"#;
+    let file: ConfigFile = toml::from_str(text).unwrap();
+    let config = Config::from_file(file);
+    assert_eq!(config.deduplicator_model.as_deref(), Some("gateway-model"));
 }
 
 #[test]

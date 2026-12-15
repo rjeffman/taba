@@ -102,7 +102,7 @@ Headless-only (rejected with `--tui`, exit 2):
 |---|---|
 | `REVIEWER_PROFILE` | default profile when `--profile` is absent |
 | `REVIEWER_BASE_URL` | default provider API base URL |
-| `REVIEWER_MODEL` | default model for every agent |
+| `REVIEWER_MODEL` | default model for every agent (specialists, synthesizer, deduplicator) |
 | `REVIEWER_API_KEY_ENV` | name of the env var holding the provider API key |
 | `REVIEWER_API_KEY_KEYRING` | keyring service name for the API key |
 | `REVIEWER_API_KEY_ACCOUNT` | keyring account name for the API key |

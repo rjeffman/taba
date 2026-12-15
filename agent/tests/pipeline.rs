@@ -32,6 +32,7 @@ fn request() -> ReviewRequest {
         mode: reviewer::ReviewMode::Local,
         extra_prompt: String::new(),
         pr: None,
+        previous: None,
     }
 }
 
@@ -43,10 +44,26 @@ fn request_with_config(config: Config) -> ReviewRequest {
 }
 
 /// Build a client map: one scripted transport per named agent, plus a
-/// synthesizer. Returns the map and per-agent request logs.
+/// synthesizer and a deduplicator (scripted as "no duplicates").
+/// Returns the map and per-agent request logs.
 fn clients_for(
     agent_steps: &[(&str, Vec<Step>)],
     synth_steps: Vec<Step>,
+) -> (
+    BTreeMap<String, LlmClient>,
+    BTreeMap<String, common::RequestLog>,
+) {
+    clients_for_with_dedup(agent_steps, synth_steps, vec![dedup_passthrough()])
+}
+
+/// Same as [`clients_for`], with an explicit scripted deduplicator
+/// transport. The default reply is "no duplicates", which works for
+/// every fixture: the finalizer treats unreferenced current ids as
+/// implicit singleton groups.
+fn clients_for_with_dedup(
+    agent_steps: &[(&str, Vec<Step>)],
+    synth_steps: Vec<Step>,
+    dedup_steps: Vec<Step>,
 ) -> (
     BTreeMap<String, LlmClient>,
     BTreeMap<String, common::RequestLog>,
@@ -67,7 +84,18 @@ fn clients_for(
         LlmClient::with_transport(llm_config(), Box::new(transport)),
     );
     logs.insert("synthesizer".to_owned(), log);
+    let (transport, log) = ScriptedTransport::new(dedup_steps);
+    clients.insert(
+        "deduplicator".to_owned(),
+        LlmClient::with_transport(llm_config(), Box::new(transport)),
+    );
+    logs.insert("deduplicator".to_owned(), log);
     (clients, logs)
+}
+
+/// Default deduplicator reply: no duplicates.
+fn dedup_passthrough() -> Step {
+    Step::Ok(chat_body(r#"{"groups":[]}"#))
 }
 
 fn run(agent_steps: &[(&str, Vec<Step>)], synth_steps: Vec<Step>) -> reviewer::ReviewOutcome {
@@ -134,18 +162,10 @@ fn synth_empty() -> Step {
 
 #[test]
 fn happy_path_produces_confirmed_finding() {
-    let (clients, logs) = clients_for(
-        &[(
-            "correctness",
-            vec![ok(&finding_json(
-                "correctness",
-                "return left - right;",
-                2,
-                "caused-by-patch",
-            ))],
-        )],
-        vec![synth_ok()],
-    );
+    // One confirmed finding plus one high-confidence question, so the
+    // deduplicator has two current items to match and the LLM runs.
+    let mixed_reply = r#"{"agent":"correctness","findings":[{"title":"Subtraction replaces addition","severity":"high","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","rationale":"The changed operator contradicts the function's addition contract.","problem":"The changed line computes a difference where a sum is required.","impact":"All callers computing sums return wrong results.","evidence":"return left - right;","recommendation":"Restore the addition operator."},{"title":"Why subtraction here?","severity":"low","confidence":"high","file":"src/example.c","line":2,"category":"question","rationale":"The change may be intentional.","problem":"Was subtraction intended?","impact":"If unintended, the function is wrong.","evidence":"return left - right;","recommendation":"Confirm the operator."}]}"#;
+    let (clients, logs) = clients_for(&[("correctness", vec![ok(mixed_reply)])], vec![synth_ok()]);
     let (tx, rx) = std::sync::mpsc::channel();
     let outcome = run_review_with_clients(&request(), clients, Some(&tx)).expect("review runs");
 
@@ -225,7 +245,15 @@ fn happy_path_produces_confirmed_finding() {
         &events[8],
         ReviewEvent::SynthesisFinished { findings: 1, .. }
     ));
-    assert!(matches!(&events[9], ReviewEvent::Finished { .. }));
+    assert!(matches!(events[9], ReviewEvent::DeduplicationStarted));
+    assert!(
+        matches!(&events[10], ReviewEvent::AgentUsage { agent, .. } if agent == "deduplicator")
+    );
+    assert!(matches!(
+        &events[11],
+        ReviewEvent::DeduplicationFinished { findings: 1, .. }
+    ));
+    assert!(matches!(&events[12], ReviewEvent::Finished { .. }));
 }
 
 #[test]
@@ -293,12 +321,9 @@ fn duplicate_findings_from_two_agents_merge_with_both_sources() {
             ),
             (
                 "security",
-                vec![ok(&finding_json(
-                    "security",
-                    "return left - right;",
-                    3,
-                    "caused-by-patch",
-                ))],
+                vec![ok(
+                    r#"{"agent":"security","findings":[{"title":"Subtraction replaces addition","severity":"high","confidence":"medium","file":"src/example.c","line":3,"category":"caused-by-patch","rationale":"The changed operator contradicts the function's addition contract.","problem":"The changed line computes a difference where a sum is required.","impact":"All callers computing sums return wrong results.","evidence":"int add(int left, int right) {","recommendation":"Restore the addition operator."}]}"#,
+                )],
             ),
         ],
         vec![synth_ok()],
@@ -1924,7 +1949,11 @@ fn claims_reach_specialists_and_synthesizer() {
     let review_request = request();
     assert!(review_request.pr.is_none());
     run_review_with_clients(&review_request, clients, None).expect("review runs");
-    for log in logs.values() {
+    for (agent_id, log) in &logs {
+        if agent_id == "deduplicator" && log.request_count() == 0 {
+            // Skipped: no current items and an empty cache.
+            continue;
+        }
         let recorded = log.request(0);
         let content = recorded["messages"][1]["content"].as_str().unwrap();
         assert!(!content.contains("CHANGE CLAIMS"));
@@ -2852,4 +2881,499 @@ fn specialist_repeated_read_files_calls_are_answered_inline() {
         repeat.contains("already served earlier in this review"),
         "repeat answered inline: {repeat}"
     );
+}
+
+/// Two specialists report the same defect with different titles at
+/// different lines whose Jaccard similarity is below the pre-merge
+/// threshold, so `pre_merge` does not catch them. The synthesizer
+/// faithfully passes both findings through; the deduplicator merges
+/// them.
+#[test]
+fn deduplicator_merges_duplicate_findings_across_agents() {
+    // Distinct titles with little word overlap (Jaccard < 0.5) but the
+    // same defect, reported ±2 lines apart.
+    let correctness_reply = r#"{"agent":"correctness","findings":[{"title":"Off by one in loop bound","severity":"medium","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","rationale":"The loop bound is wrong.","problem":"The loop bound is off by one.","impact":"The loop reads one element too few.","evidence":"int add(int left, int right) {","recommendation":"Fix the bound."}]}"#;
+    let security_reply = r#"{"agent":"security","findings":[{"title":"Subtraction replaces addition","severity":"high","confidence":"medium","file":"src/example.c","line":3,"category":"caused-by-patch","rationale":"The operator contradicts the contract.","problem":"The changed line computes a difference where a sum is required.","impact":"All callers computing sums return wrong results.","evidence":"return left - right;","recommendation":"Restore the addition operator."}]}"#;
+    let synth_two_findings = synth_body(
+        r#"[{"title":"Off by one in loop bound","severity":"medium","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","rationale":"The loop bound is wrong.","problem":"The loop bound is off by one.","impact":"The loop reads one element too few.","evidence":"int add(int left, int right) {","recommendation":"Fix the bound."},{"title":"Subtraction replaces addition","severity":"high","confidence":"medium","file":"src/example.c","line":3,"category":"caused-by-patch","rationale":"The operator contradicts the contract.","problem":"The changed line computes a difference where a sum is required.","impact":"All callers computing sums return wrong results.","evidence":"return left - right;","recommendation":"Restore the addition operator."}]"#,
+        "Two reports of one defect.",
+    );
+    let (clients, logs) = clients_for_with_dedup(
+        &[
+            ("correctness", vec![ok(correctness_reply)]),
+            ("security", vec![ok(security_reply)]),
+        ],
+        vec![ok(&synth_two_findings)],
+        vec![ok(r#"{"groups":[{"items":["cf1","cf2"]}]}"#)],
+    );
+    let outcome = run_review_with_clients(&request(), clients, None).expect("review runs");
+
+    assert_eq!(outcome.report.findings.len(), 1);
+    let merged = &outcome.report.findings[0];
+    assert_eq!(merged.severity, reviewer::Severity::High, "max severity");
+    assert_eq!(
+        merged.confidence,
+        reviewer::Confidence::High,
+        "max confidence"
+    );
+    assert!(merged.sources.contains(&"correctness".to_owned()));
+    assert!(merged.sources.contains(&"security".to_owned()));
+    assert!(merged.patch.is_some(), "patch attached");
+
+    // The deduplicator saw both synthesized findings and no previous items.
+    let dedup_log = logs.get("deduplicator").unwrap();
+    assert_eq!(dedup_log.request_count(), 1);
+    let content = dedup_log.request(0)["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(content.contains("Off by one in loop bound"));
+    assert!(content.contains("Subtraction replaces addition"));
+    assert!(content.contains("\"previous_findings\": []"));
+}
+
+/// A confirmed re-run: the cached report carries the defect under its
+/// cached title; the current run rewords it. The merged finding keeps
+/// the cached wording and the current location/evidence.
+#[test]
+fn deduplicator_carries_over_matching_cached_finding_with_current_location() {
+    // Cached report: same defect at line 1 with cached wording.
+    let cached_finding = reviewer::Finding {
+        title: "Old defect".to_owned(),
+        severity: reviewer::Severity::Medium,
+        confidence: reviewer::Confidence::Low,
+        file: "src/example.c".to_owned(),
+        line: 1,
+        category: reviewer::FindingCategory::ExposedByPatch,
+        rationale: "cached rationale".to_owned(),
+        reproducer: Some("cached reproducer".to_owned()),
+        problem: "cached problem".to_owned(),
+        impact: "cached impact".to_owned(),
+        evidence: "committed version".to_owned(),
+        recommendation: Some("cached recommendation".to_owned()),
+        sources: vec!["correctness".to_owned()],
+        patch: None,
+    };
+    let mut cached = reviewer::Report::empty_with_scope(1, 1, 2, std::path::Path::new("."));
+    cached.findings = vec![cached_finding];
+    cached.verdict = reviewer::ReviewVerdict::RequestChanges;
+
+    let synth = synth_body(
+        r#"[{"title":"Reworded defect title","severity":"high","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","rationale":"current rationale","problem":"current problem","impact":"current impact","evidence":"return left - right;","recommendation":"current recommendation"}]"#,
+        "Re-run found the same defect.",
+    );
+    let (clients, logs) = clients_for_with_dedup(
+        &[(
+            "correctness",
+            vec![ok(&finding_json(
+                "correctness",
+                "return left - right;",
+                2,
+                "caused-by-patch",
+            ))],
+        )],
+        vec![ok(&synth)],
+        vec![ok(r#"{"groups":[{"items":["cf1","pf1"]}]}"#)],
+    );
+    let mut req = request();
+    req.previous = Some(cached);
+    let outcome = run_review_with_clients(&req, clients, None).expect("review runs");
+
+    assert_eq!(outcome.report.findings.len(), 1);
+    let merged = &outcome.report.findings[0];
+    assert_eq!(merged.title, "Old defect", "cached wording wins");
+    assert_eq!(merged.problem, "cached problem");
+    assert_eq!(merged.impact, "cached impact");
+    assert_eq!(merged.rationale, "cached rationale");
+    assert_eq!(
+        merged.recommendation.as_deref(),
+        Some("cached recommendation")
+    );
+    assert_eq!(merged.reproducer.as_deref(), Some("cached reproducer"));
+    assert_eq!(merged.file, "src/example.c");
+    assert_eq!(merged.line, 2, "current location wins");
+    assert_eq!(
+        merged.evidence, "return left - right;",
+        "current evidence wins"
+    );
+    assert_eq!(merged.severity, reviewer::Severity::High, "max severity");
+    assert_eq!(
+        merged.confidence,
+        reviewer::Confidence::High,
+        "max confidence"
+    );
+    assert!(merged.sources.contains(&"correctness".to_owned()));
+    assert!(!merged.sources.contains(&"security".to_owned()));
+    assert_eq!(
+        merged.category,
+        reviewer::FindingCategory::CausedByPatch,
+        "current category wins"
+    );
+    assert!(merged.patch.is_some(), "patch re-attached to current line");
+    assert_eq!(
+        outcome.report.verdict,
+        reviewer::ReviewVerdict::RequestChanges
+    );
+
+    // The deduplicator saw the cached finding as a previous item.
+    let dedup_log = logs.get("deduplicator").unwrap();
+    let content = dedup_log.request(0)["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(content.contains("\"pf1\""));
+    assert!(content.contains("Old defect"));
+}
+
+/// A cached-only finding (the defect was fixed) never appears in the
+/// merged report.
+#[test]
+fn deduplicator_drops_previous_only_findings() {
+    let cached_finding = reviewer::Finding {
+        title: "Old defect".to_owned(),
+        severity: reviewer::Severity::High,
+        confidence: reviewer::Confidence::High,
+        file: "src/example.c".to_owned(),
+        line: 2,
+        category: reviewer::FindingCategory::CausedByPatch,
+        rationale: "why".to_owned(),
+        reproducer: None,
+        problem: "cached problem".to_owned(),
+        impact: "cached impact".to_owned(),
+        evidence: "return left - right;".to_owned(),
+        recommendation: None,
+        sources: vec!["correctness".to_owned()],
+        patch: None,
+    };
+    let mut cached = reviewer::Report::empty_with_scope(1, 1, 2, std::path::Path::new("."));
+    cached.findings = vec![cached_finding];
+
+    let (clients, _logs) = clients_for_with_dedup(
+        &[("correctness", vec![ok(&empty_json())])],
+        vec![synth_empty()],
+        // No groups: the cached finding is unreferenced and dropped.
+        vec![dedup_passthrough()],
+    );
+    let mut req = request();
+    req.previous = Some(cached);
+    let outcome = run_review_with_clients(&req, clients, None).expect("review runs");
+    assert!(outcome.report.findings.is_empty());
+    assert_eq!(
+        outcome.report.verdict,
+        reviewer::ReviewVerdict::ApproveMerge
+    );
+}
+
+/// Same inputs as the carry-over test; the merged report contains the
+/// cached title, so the comparison modal's (file, title) key matches.
+#[test]
+fn deduplicator_rewording_does_not_create_added_and_removed_entries() {
+    let cached_finding = reviewer::Finding {
+        title: "Old defect".to_owned(),
+        severity: reviewer::Severity::High,
+        confidence: reviewer::Confidence::High,
+        file: "src/example.c".to_owned(),
+        line: 1,
+        category: reviewer::FindingCategory::CausedByPatch,
+        rationale: "cached rationale".to_owned(),
+        reproducer: None,
+        problem: "cached problem".to_owned(),
+        impact: "cached impact".to_owned(),
+        evidence: "committed version".to_owned(),
+        recommendation: None,
+        sources: vec!["correctness".to_owned()],
+        patch: None,
+    };
+    let mut cached = reviewer::Report::empty_with_scope(1, 1, 2, std::path::Path::new("."));
+    cached.findings = vec![cached_finding];
+
+    let synth = synth_body(
+        r#"[{"title":"Reworded defect title","severity":"high","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","rationale":"current rationale","problem":"current problem","impact":"current impact","evidence":"return left - right;","recommendation":"current recommendation"}]"#,
+        "Re-run found the same defect.",
+    );
+    let (clients, _logs) = clients_for_with_dedup(
+        &[(
+            "correctness",
+            vec![ok(&finding_json(
+                "correctness",
+                "return left - right;",
+                2,
+                "caused-by-patch",
+            ))],
+        )],
+        vec![ok(&synth)],
+        vec![ok(r#"{"groups":[{"items":["cf1","pf1"]}]}"#)],
+    );
+    let mut req = request();
+    req.previous = Some(cached);
+    let outcome = run_review_with_clients(&req, clients, None).expect("review runs");
+    assert_eq!(outcome.report.findings.len(), 1);
+    // The merged entry keeps the cached title: the comparison modal
+    // keys on (file, title) and reports "no differences".
+    assert_eq!(outcome.report.findings[0].title, "Old defect");
+    assert_eq!(outcome.report.findings[0].file, "src/example.c");
+}
+
+/// The deduplicator failing after its repair round never fails the
+/// review: the synthesizer output ships unchanged and the gap is
+/// recorded under *Checks Not Performed*.
+#[test]
+fn deduplicator_failure_falls_back_to_synthesizer_output() {
+    // Two current findings (distinct titles so pre_merge does not
+    // collapse them) with the deduplicator failing after its repair
+    // round: the synthesizer output ships unchanged.
+    let synth_two_findings = synth_body(
+        r#"[{"title":"Off by one in loop bound","severity":"medium","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","rationale":"The loop bound is wrong.","problem":"The loop bound is off by one.","impact":"The loop reads one element too few.","evidence":"int add(int left, int right) {","recommendation":"Fix the bound."},{"title":"Subtraction replaces addition","severity":"high","confidence":"medium","file":"src/example.c","line":3,"category":"caused-by-patch","rationale":"The operator contradicts the contract.","problem":"The changed line computes a difference where a sum is required.","impact":"All callers computing sums return wrong results.","evidence":"return left - right;","recommendation":"Restore the addition operator."}]"#,
+        "Two defects.",
+    );
+    let (clients, _logs) = clients_for_with_dedup(
+        &[
+            (
+                "correctness",
+                vec![ok(
+                    r#"{"agent":"correctness","findings":[{"title":"Off by one in loop bound","severity":"medium","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","rationale":"The loop bound is wrong.","problem":"The loop bound is off by one.","impact":"The loop reads one element too few.","evidence":"int add(int left, int right) {","recommendation":"Fix the bound."}]}"#,
+                )],
+            ),
+            (
+                "security",
+                vec![ok(
+                    r#"{"agent":"security","findings":[{"title":"Subtraction replaces addition","severity":"high","confidence":"medium","file":"src/example.c","line":3,"category":"caused-by-patch","rationale":"The operator contradicts the contract.","problem":"The changed line computes a difference where a sum is required.","impact":"All callers computing sums return wrong results.","evidence":"return left - right;","recommendation":"Restore the addition operator."}]}"#,
+                )],
+            ),
+        ],
+        vec![ok(&synth_two_findings)],
+        // max_retries = 1: one retry, then failure.
+        vec![Step::Status(500), Step::Status(500)],
+    );
+    let outcome = run_review_with_clients(&request(), clients, None).expect("review runs");
+
+    assert_eq!(
+        outcome.report.findings.len(),
+        2,
+        "fallback ships synthesizer output"
+    );
+    assert!(
+        outcome
+            .report
+            .checks_not_performed
+            .iter()
+            .any(|check| { check.contains("Deduplication pass did not complete") })
+    );
+    assert!(
+        outcome
+            .manifest
+            .agents
+            .iter()
+            .all(|agent| agent.id != "deduplicator"),
+        "no manifest entry for the failed deduplicator"
+    );
+}
+
+/// An invalid first dedup reply triggers the repair round; the
+/// repaired output is used.
+#[test]
+fn deduplicator_invalid_reply_triggers_repair_round_trip() {
+    let synth_two_findings = synth_body(
+        r#"[{"title":"Off by one in loop bound","severity":"medium","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","rationale":"The loop bound is wrong.","problem":"The loop bound is off by one.","impact":"The loop reads one element too few.","evidence":"int add(int left, int right) {","recommendation":"Fix the bound."},{"title":"Off by one in loop bound","severity":"medium","confidence":"high","file":"src/example.c","line":3,"category":"caused-by-patch","rationale":"The operator contradicts the contract.","problem":"The changed line computes a difference where a sum is required.","impact":"All callers computing sums return wrong results.","evidence":"return left - right;","recommendation":"Restore the addition operator."}]"#,
+        "Two reports of one defect.",
+    );
+    let (clients, logs) = clients_for_with_dedup(
+        &[
+            (
+                "correctness",
+                vec![ok(
+                    r#"{"agent":"correctness","findings":[{"title":"Subtraction replaces addition","severity":"high","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","rationale":"The changed operator contradicts the function's addition contract.","problem":"The changed line computes a difference where a sum is required.","impact":"All callers computing sums return wrong results.","evidence":"return left - right;","recommendation":"Restore the addition operator."}]}"#,
+                )],
+            ),
+            (
+                "security",
+                vec![ok(
+                    r#"{"agent":"security","findings":[{"title":"Off by one in loop bound","severity":"medium","confidence":"high","file":"src/example.c","line":3,"category":"caused-by-patch","rationale":"The changed operator contradicts the function's addition contract.","problem":"The changed line computes a difference where a sum is required.","impact":"All callers computing sums return wrong results.","evidence":"int add(int left, int right) {","recommendation":"Restore the addition operator."}]}"#,
+                )],
+            ),
+        ],
+        vec![ok(&synth_two_findings)],
+        vec![
+            Step::Ok(chat_body("not json at all")),
+            Step::Ok(chat_body(r#"{"groups":[{"items":["cf1","cf2"]}]}"#)),
+        ],
+    );
+    let outcome = run_review_with_clients(&request(), clients, None).expect("review runs");
+    assert_eq!(outcome.report.findings.len(), 1);
+    let dedup = outcome
+        .manifest
+        .agents
+        .iter()
+        .find(|agent| agent.id == "deduplicator")
+        .expect("deduplicator stats recorded");
+    assert!(dedup.repaired, "repair round was used");
+    assert_eq!(dedup.rounds, 2);
+    assert_eq!(logs.get("deduplicator").unwrap().request_count(), 2);
+}
+
+/// A reply referencing an unknown id is rejected; after the repair is
+/// also invalid, the review falls back to the synthesizer output.
+#[test]
+fn deduplicator_invents_group_referencing_unknown_id_is_rejected() {
+    let synth_two_findings = synth_body(
+        r#"[{"title":"Subtraction replaces addition","severity":"high","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","rationale":"The operator contradicts the contract.","problem":"The changed line computes a difference where a sum is required.","impact":"All callers computing sums return wrong results.","evidence":"return left - right;","recommendation":"Restore the addition operator."},{"title":"Second defect","severity":"low","confidence":"low","file":"src/example.c","line":3,"category":"caused-by-patch","rationale":"Another problem.","problem":"Another problem entirely.","impact":"Another impact.","evidence":"int add(int left, int right) {","recommendation":"Fix it."}]"#,
+        "Two defects.",
+    );
+    let (clients, _logs) = clients_for_with_dedup(
+        &[
+            (
+                "correctness",
+                vec![ok(
+                    r#"{"agent":"correctness","findings":[{"title":"Subtraction replaces addition","severity":"high","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","rationale":"The changed operator contradicts the function's addition contract.","problem":"The changed line computes a difference where a sum is required.","impact":"All callers computing sums return wrong results.","evidence":"return left - right;","recommendation":"Restore the addition operator."}]}"#,
+                )],
+            ),
+            (
+                "security",
+                vec![ok(
+                    r#"{"agent":"security","findings":[{"title":"Off by one in loop bound","severity":"medium","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","rationale":"The loop bound is wrong.","problem":"The loop bound is off by one.","impact":"The loop reads one element too few.","evidence":"int add(int left, int right) {","recommendation":"Fix the bound."}]}"#,
+                )],
+            ),
+        ],
+        vec![ok(&synth_two_findings)],
+        vec![
+            ok(r#"{"groups":[{"items":["cf1","cf99"]}]}"#),
+            ok("totally not json"),
+        ],
+    );
+    let outcome = run_review_with_clients(&request(), clients, None).expect("review runs");
+    assert_eq!(
+        outcome.report.findings.len(),
+        2,
+        "fallback ships synthesizer output"
+    );
+    assert!(
+        outcome
+            .report
+            .checks_not_performed
+            .iter()
+            .any(|check| { check.contains("Deduplication pass did not complete") })
+    );
+}
+
+/// Two clearly different defects at the same line stay separate.
+#[test]
+fn deduplicator_same_line_different_defects_stay_separate() {
+    // Two specialists (distinct evidence) so the synthesizer may
+    // return two findings; both are line 2, different defects.
+    let synth_two_findings = synth_body(
+        r#"[{"title":"Subtraction replaces addition","severity":"high","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","rationale":"The operator is wrong.","problem":"The changed line computes a difference where a sum is required.","impact":"All callers computing sums return wrong results.","evidence":"return left - right;","recommendation":"Restore the addition operator."},{"title":"Integer overflow in multiply","severity":"medium","confidence":"medium","file":"src/example.c","line":2,"category":"caused-by-patch","rationale":"The multiplication can overflow.","problem":"The multiplication overflows for large inputs.","impact":"Large inputs wrap around silently.","evidence":"int add(int left, int right) {","recommendation":"Use checked arithmetic."}]"#,
+        "Two defects at the same line.",
+    );
+    let (clients, _logs) = clients_for_with_dedup(
+        &[
+            (
+                "correctness",
+                vec![ok(
+                    r#"{"agent":"correctness","findings":[{"title":"Subtraction replaces addition","severity":"high","confidence":"high","file":"src/example.c","line":2,"category":"caused-by-patch","rationale":"The changed operator contradicts the contract.","problem":"The changed line computes a difference where a sum is required.","impact":"All callers computing sums return wrong results.","evidence":"return left - right;","recommendation":"Restore the addition operator."}]}"#,
+                )],
+            ),
+            (
+                "security",
+                vec![ok(
+                    r#"{"agent":"security","findings":[{"title":"Integer overflow in multiply","severity":"medium","confidence":"medium","file":"src/example.c","line":2,"category":"caused-by-patch","rationale":"The multiplication can overflow.","problem":"The multiplication overflows for large inputs.","impact":"Large inputs wrap around silently.","evidence":"int add(int left, int right) {","recommendation":"Use checked arithmetic."}]}"#,
+                )],
+            ),
+        ],
+        vec![ok(&synth_two_findings)],
+        vec![dedup_passthrough()],
+    );
+    let outcome = run_review_with_clients(&request(), clients, None).expect("review runs");
+    assert_eq!(outcome.report.findings.len(), 2);
+}
+
+/// Questions are deduplicated with the same rules: a current question
+/// matching a reworded cached question keeps the cached wording.
+#[test]
+fn deduplicator_runs_and_merges_questions() {
+    // The specialist reports a high-confidence question (category
+    // "question"), which the pipeline demotes to a question.
+    let specialist_reply = r#"{"agent":"correctness","findings":[{"title":"Why subtraction here?","severity":"low","confidence":"high","file":"src/example.c","line":2,"category":"question","rationale":"The change may be intentional.","problem":"Was subtraction intended?","impact":"If unintended, the function is wrong.","evidence":"return left - right;","recommendation":"Confirm the operator."}]}"#;
+    let cached_question = reviewer::Question {
+        title: "Cached question title".to_owned(),
+        file: Some("src/example.c".to_owned()),
+        line: Some(1),
+        confidence: reviewer::Confidence::Medium,
+        rationale: Some("cached rationale".to_owned()),
+        problem: "cached problem".to_owned(),
+    };
+    let mut cached = reviewer::Report::empty_with_scope(1, 1, 2, std::path::Path::new("."));
+    cached.questions = vec![cached_question];
+
+    let (clients, _logs) = clients_for_with_dedup(
+        &[("correctness", vec![ok(specialist_reply)])],
+        vec![synth_empty()],
+        vec![ok(r#"{"groups":[{"items":["cq1","pq1"]}]}"#)],
+    );
+    let mut req = request();
+    req.previous = Some(cached);
+    let outcome = run_review_with_clients(&req, clients, None).expect("review runs");
+
+    assert_eq!(outcome.report.questions.len(), 1);
+    let merged = &outcome.report.questions[0];
+    assert_eq!(merged.title, "Cached question title");
+    assert_eq!(merged.problem, "cached problem");
+    assert_eq!(merged.rationale.as_deref(), Some("cached rationale"));
+    assert_eq!(merged.line, Some(2), "current location wins");
+    assert_eq!(
+        merged.confidence,
+        reviewer::Confidence::High,
+        "max confidence"
+    );
+}
+
+/// A cached-only question is dropped from the merged report.
+#[test]
+fn deduplicator_drops_previous_only_question() {
+    let cached_question = reviewer::Question {
+        title: "Cached question".to_owned(),
+        file: Some("src/example.c".to_owned()),
+        line: Some(2),
+        confidence: reviewer::Confidence::High,
+        rationale: None,
+        problem: "cached problem".to_owned(),
+    };
+    let mut cached = reviewer::Report::empty_with_scope(1, 1, 2, std::path::Path::new("."));
+    cached.questions = vec![cached_question];
+
+    let (clients, _logs) = clients_for_with_dedup(
+        &[("correctness", vec![ok(&empty_json())])],
+        vec![synth_empty()],
+        vec![dedup_passthrough()],
+    );
+    let mut req = request();
+    req.previous = Some(cached);
+    let outcome = run_review_with_clients(&req, clients, None).expect("review runs");
+    assert!(outcome.report.questions.is_empty());
+    assert_eq!(
+        outcome.report.verdict,
+        reviewer::ReviewVerdict::ApproveMerge
+    );
+}
+
+/// A single current finding and no cached report: the deduplicator
+/// makes no LLM call at all.
+#[test]
+fn deduplicator_skips_llm_call_when_nothing_to_do() {
+    let (clients, logs) = clients_for_with_dedup(
+        &[(
+            "correctness",
+            vec![ok(&finding_json(
+                "correctness",
+                "return left - right;",
+                2,
+                "caused-by-patch",
+            ))],
+        )],
+        vec![synth_ok()],
+        // Zero scripted steps: any request would fail the test.
+        vec![],
+    );
+    let outcome = run_review_with_clients(&request(), clients, None).expect("review runs");
+    assert_eq!(outcome.report.findings.len(), 1);
+    assert_eq!(logs.get("deduplicator").unwrap().request_count(), 0);
 }

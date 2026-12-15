@@ -156,8 +156,8 @@ fn build_user_message(findings: &[Finding], pr: &Option<crate::PrSnapshot>) -> S
     };
     format!(
         "Validated findings from the specialist agents are below (JSON). \
-         Merge duplicates, order by severity, and write the summary per the \
-         system prompt.{claims_block}\n\n--- BEGIN FINDINGS ---\n{}\n--- END FINDINGS ---",
+         Order by severity and write the summary per the system prompt.\
+         {claims_block}\n\n--- BEGIN FINDINGS ---\n{}\n--- END FINDINGS ---",
         serde_json::to_string_pretty(&input).expect("findings serialize")
     )
 }

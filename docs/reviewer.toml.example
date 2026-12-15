@@ -24,8 +24,8 @@
 # Environment variables:
 #   REVIEWER_PROFILE         default profile when `--profile` is absent
 #   REVIEWER_BASE_URL        provider API base URL
-#   REVIEWER_MODEL           model for every agent (specialist and
-#                            synthesizer)
+#   REVIEWER_MODEL           model for every agent (specialist,
+#                            synthesizer, and deduplicator)
 #   REVIEWER_API_KEY_ENV     name of the env var holding the API key
 #   REVIEWER_API_KEY_KEYRING keyring service name for the API key
 #   REVIEWER_API_KEY_ACCOUNT keyring account name for the API key
@@ -82,9 +82,10 @@ default_model = "local-model"
 # `planner` is the context-preparation agent that runs before the
 # specialists.
 # [roles]
-# specialist  = { model = "specialist-model" }
-# synthesizer = { model = "synthesizer-model" }
-# planner     = { model = "planner-model" }
+# specialist    = { model = "specialist-model" }
+# synthesizer   = { model = "synthesizer-model" }
+# planner       = { model = "planner-model" }
+# deduplicator  = { model = "deduplicator-model" } # falls back to the synthesizer model, then the default model
 
 # Named git providers for pull-request review (`taba --provider NAME`).
 # Built-in: github (https://github.com, token env GITHUB_TOKEN),

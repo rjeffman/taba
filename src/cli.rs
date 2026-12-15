@@ -818,7 +818,8 @@ Arguments:
 Environment:
   REVIEWER_PROFILE       default profile when --profile is not given
   REVIEWER_BASE_URL      default provider API base URL
-  REVIEWER_MODEL         default model for every agent
+  REVIEWER_MODEL         default model for every agent (specialists,
+                         synthesizer, deduplicator)
   REVIEWER_API_KEY_ENV   name of the environment variable holding the
                          provider API key
   REVIEWER_API_KEY_KEYRING, REVIEWER_API_KEY_ACCOUNT

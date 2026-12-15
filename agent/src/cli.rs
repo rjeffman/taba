@@ -127,6 +127,7 @@ fn run_inner(run: &ReviewRun) -> Result<i32, CliError> {
         mode: run.mode.clone(),
         extra_prompt: run.extra_prompt.trim().to_owned(),
         pr: run.pr.clone(),
+        previous: None,
     };
     let outcome =
         run_review(&request, None).map_err(|e| CliError::Runtime(format!("Review failed: {e}")))?;

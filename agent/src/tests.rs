@@ -14,6 +14,7 @@ fn request() -> ReviewRequest {
         mode: ReviewMode::Local,
         extra_prompt: String::new(),
         pr: None,
+        previous: None,
     }
 }
 

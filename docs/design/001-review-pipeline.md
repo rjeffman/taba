@@ -58,15 +58,37 @@ on `run_review_with_clients_inner`.
    ≥ 0.5 merge into one finding with the union of sources, the
    highest severity, and the strongest confidence.
 6. **Synthesizer** — `synthesis::run_synthesis`: one LLM call (plus
-   one repair round on invalid output) that merges duplicates and
-   writes the summary. It may not invent, promote, or upgrade:
-   post-synthesis validation (`finalize_synthesis`) requires every
-   output finding to map to an input finding (same file, line
+   one repair round on invalid output) that orders findings and
+   writes the summary. It may not invent, promote, upgrade, or
+   drop: post-synthesis validation (`finalize_synthesis`) requires
+   every output finding to map to an input finding (same file, line
    within ±3), never exceed the input severity, and re-verify its
    evidence against the diff — failures demote to questions with a
    `demoted after synthesis` marker. An invented finding fails the
-   synthesis.
-6b. **Question confidence gate** — before the verdict is derived,
+   synthesis. Duplicate findings are *not* merged here; the
+   deduplication pass owns that.
+6b. **Deduplication** — `dedup::run_dedup`: one LLM call (plus one
+   repair round on invalid output) that groups items referring to
+   the same underlying defect instead of rewriting text — it never
+   rewrites finding text, invents findings, or changes severities.
+   The reply is `{"groups":[{"items":[...]}]}`; item ids are
+   `cf*`/`cq*` for the current run's findings/questions and
+   `pf*`/`pq*` for the cached report's items from a confirmed
+   re-review. Unreferenced current items pass through unchanged;
+   unreferenced previous items are dropped (a cached defect the
+   current run did not re-find is fixed). A group may hold at most
+   one previous item; finding and question ids are never mixed.
+   On a re-review, a matched group keeps the *cached* wording
+   (title/problem/impact/rationale/recommendation/reproducer) but
+   the *current* `file`/`line`/`evidence` (and therefore the patch
+   snippet); severity and confidence are the max of the two runs and
+   `sources` are the union. Carried-over entries therefore stay
+   byte-comparable across runs. With no re-review cache and at most
+   one current item the LLM call is skipped entirely. The pass is
+   best-effort: if it fails after its repair round, the report
+   ships the synthesizer output unchanged and one *Checks Not
+   Performed* entry records the gap.
+6c. **Question confidence gate** — before the verdict is derived,
    `run_review_with_clients_inner` drops every question whose
    confidence is below `limits.min_question_confidence` (default
    `high`): low-confidence questions are the ones human reviewers
@@ -118,7 +140,10 @@ enabled` (default true) intersected with the request's agent
 subset (`-a/--agents`); an empty selection fails before any client
 is built. The `[roles] specialist`/`synthesizer` models and
 `provider.default_model` set per-client models. The `planner` role
-key sets the context-preparation agent's model the same way.
+key sets the context-preparation agent's model the same way; the
+`deduplicator` role key sets the deduplication pass's model the
+same way (falling back to `[roles] synthesizer.model`, then
+`provider.default_model`).
 
 ## JSON mode and tools
 

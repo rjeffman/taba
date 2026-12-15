@@ -125,11 +125,24 @@ fn scripted_clients() -> std::collections::BTreeMap<String, LlmClient> {
     clients.insert(
         "synthesizer".to_owned(),
         LlmClient::with_transport(
-            config,
+            config.clone(),
             Box::new(TwoStepTransport {
                 step: std::sync::atomic::AtomicUsize::new(0),
                 specialist: specialist.to_owned(),
                 synthesizer: synthesizer.to_owned(),
+            }),
+        ),
+    );
+    // Deduplicator: always "no duplicates", so the engine pass is a
+    // pass-through over the synthesizer output.
+    clients.insert(
+        "deduplicator".to_owned(),
+        LlmClient::with_transport(
+            config,
+            Box::new(TwoStepTransport {
+                step: std::sync::atomic::AtomicUsize::new(0),
+                specialist: r#"{"groups":[]}"#.to_owned(),
+                synthesizer: r#"{"groups":[]}"#.to_owned(),
             }),
         ),
     );
@@ -376,6 +389,7 @@ fn ctrl_r_on_worktree_matches_standalone_review() {
         mode: reviewer::ReviewMode::Local,
         extra_prompt: String::new(),
         pr: None,
+        previous: None,
     };
     let tui_outcome =
         reviewer::run_review_with_clients(&request(diff.clone()), scripted_clients(), None)
@@ -1920,6 +1934,103 @@ fn rerun_with_cache_asks_confirmation_and_compares_results() {
     std::env::set_current_dir(original_dir).unwrap();
     CACHE_HOME_OVERRIDE.lock().unwrap().take();
     let _ = std::fs::remove_dir_all(&cache_home);
+    drop(temp);
+}
+
+#[test]
+fn comparison_matches_carried_over_findings_on_file_and_title() {
+    let _global = GLOBAL_STATE.lock().unwrap();
+    let (temp, repo) = test_repo();
+    let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
+
+    // Cached report: the defect at line 1, cached wording.
+    let cached = reviewer::Report {
+        verdict: reviewer::ReviewVerdict::RequestChanges,
+        summary: "cached".to_owned(),
+        findings: vec![Finding {
+            title: "Old defect".to_owned(),
+            severity: Severity::High,
+            confidence: reviewer::Confidence::High,
+            file: "tracked.txt".to_owned(),
+            line: 1,
+            category: reviewer::FindingCategory::CausedByPatch,
+            rationale: "r".to_owned(),
+            reproducer: None,
+            problem: "p".to_owned(),
+            impact: "i".to_owned(),
+            evidence: "committed version".to_owned(),
+            recommendation: None,
+            sources: vec!["correctness".to_owned()],
+            patch: None,
+        }],
+        questions: vec![Question {
+            title: "Old question".to_owned(),
+            file: Some("tracked.txt".to_owned()),
+            line: Some(1),
+            confidence: Confidence::High,
+            rationale: None,
+            problem: "q".to_owned(),
+        }],
+        checks_not_performed: Vec::new(),
+        metadata: reviewer::ReviewMetadata {
+            agent: "reviewer".to_owned(),
+            model: "test-model".to_owned(),
+            config_source: None,
+        },
+        usage: Vec::new(),
+    };
+
+    // The engine's merged report carries the same defect with the
+    // cached title but the current line and a different severity.
+    let merged = reviewer::Report {
+        verdict: reviewer::ReviewVerdict::RequestChanges,
+        summary: "merged".to_owned(),
+        findings: vec![Finding {
+            title: "Old defect".to_owned(),
+            severity: Severity::Low,
+            confidence: reviewer::Confidence::Low,
+            file: "tracked.txt".to_owned(),
+            line: 9,
+            category: reviewer::FindingCategory::ExposedByPatch,
+            rationale: "r".to_owned(),
+            reproducer: None,
+            problem: "p".to_owned(),
+            impact: "i".to_owned(),
+            evidence: "committed version".to_owned(),
+            recommendation: None,
+            sources: vec!["correctness".to_owned()],
+            patch: None,
+        }],
+        questions: vec![Question {
+            title: "Old question".to_owned(),
+            file: Some("tracked.txt".to_owned()),
+            line: Some(9),
+            confidence: Confidence::Low,
+            rationale: None,
+            problem: "q".to_owned(),
+        }],
+        checks_not_performed: Vec::new(),
+        metadata: reviewer::ReviewMetadata {
+            agent: "reviewer".to_owned(),
+            model: "test-model".to_owned(),
+            config_source: None,
+        },
+        usage: Vec::new(),
+    };
+
+    app.review
+        .restore_finished(merged.clone(), merged.render_markdown());
+    app.review.previous_report = Some(cached);
+    app.open_review_comparison_modal();
+    let comparison = app.modal.as_ref().unwrap().message.clone();
+    assert!(
+        comparison.contains("Findings: 1 before → 1 now (+0 new, -0 gone)"),
+        "carried-over finding must match on (file, title):\n{comparison}"
+    );
+    assert!(
+        comparison.contains("Questions: 1 before → 1 now (+0 new, -0 gone)"),
+        "carried-over question must match on (file, title):\n{comparison}"
+    );
     drop(temp);
 }
 

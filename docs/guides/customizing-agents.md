@@ -28,12 +28,19 @@ agents in that order, and agents run concurrently up to
 | `performance` | algorithmic complexity regressions, hot-path allocation/copying, N+1 I/O or query patterns, unbounded growth | 10 | `agent/prompts/performance.md` |
 | `maintainability` | dead code added by the patch, introduced duplication, misleading names, swallowed errors | 10 | `agent/prompts/maintainability.md` |
 
-A seventh model call, the synthesizer, merges and orders the
-specialists' findings; it has no `[agents.<id>]` entry and is
-configured via `[roles]`/`provider` only.
+A seventh model call, the synthesizer, orders and summarizes the
+specialists' findings (it does not merge duplicates); it has no
+`[agents.<id>]` entry and is configured via `[roles]`/`provider`
+only.
+
+A ninth model call, the deduplicator, groups same-defect findings
+(across agents and, on re-run, against the cached report) and
+discards the duplicates; it is configured via `[roles] deduplicator`
+(falls back to `[roles] synthesizer.model`, then
+`provider.default_model`) and never rewrites finding text.
 
 An eighth model call, the `planner`, runs before the six review
-angles. It researches the repository — with a `read_files` tool, and
+angles (and before both synthesizer and deduplicator). It researches the repository — with a `read_files` tool, and
 seeded by the `reporizer` file-dependency graph when that binary is
 installed — from PyPI: `pip install reporizer` or `uv tool install
 reporizer` — and returns distilled notes plus a list of consulted

@@ -29,6 +29,8 @@ const REPORT_FILE_NAME: &str = "code-review-report.md";
 const DIAGNOSTICS_FILE_NAME: &str = "code-review-diagnostics.md";
 /// Key under which the synthesizer reports live token usage.
 const SYNTHESIZER_KEY: &str = "synthesizer";
+/// Key under which the deduplicator reports live token usage.
+const DEDUPLICATOR_KEY: &str = "deduplicator";
 /// Cached review results live under this directory in `$HOME`.
 const CACHE_DIR: &str = ".cache/code-reviewer";
 
@@ -129,6 +131,12 @@ pub struct ReviewState {
     synthesis_started_at: Option<Instant>,
     /// Synthesizer results once it finishes.
     synthesis_progress: AgentProgress,
+    /// Whether the deduplicator is running.
+    dedup_running: bool,
+    /// When the deduplicator started, for elapsed-time display.
+    dedup_started_at: Option<Instant>,
+    /// Deduplicator results once it finishes.
+    dedup_progress: AgentProgress,
 }
 
 /// Per-agent progress: findings/questions plus token usage and timing.
@@ -188,6 +196,9 @@ impl ReviewState {
         self.synthesis_running = false;
         self.synthesis_started_at = None;
         self.synthesis_progress = AgentProgress::default();
+        self.dedup_running = false;
+        self.dedup_started_at = None;
+        self.dedup_progress = AgentProgress::default();
     }
 
     fn fail(&mut self, error: String) {
@@ -361,6 +372,34 @@ impl ReviewState {
                             self.agent_streaming.remove(SYNTHESIZER_KEY);
                             self.agent_stream_started.remove(SYNTHESIZER_KEY);
                             self.synthesis_progress = AgentProgress {
+                                findings: *findings,
+                                questions: *questions,
+                                prompt_tokens: *prompt_tokens,
+                                completion_tokens: *completion_tokens,
+                                latency_ms: *latency_ms,
+                                attempts: *attempts,
+                            };
+                        }
+                        ReviewEvent::DeduplicationStarted => {
+                            self.dedup_running = true;
+                            self.dedup_started_at = Some(Instant::now());
+                        }
+                        ReviewEvent::DeduplicationFinished {
+                            findings,
+                            questions,
+                            prompt_tokens,
+                            completion_tokens,
+                            latency_ms,
+                            attempts,
+                        } => {
+                            self.dedup_running = false;
+                            self.dedup_started_at = None;
+                            self.agent_live_tokens.remove(DEDUPLICATOR_KEY);
+                            self.agent_retries.remove(DEDUPLICATOR_KEY);
+                            self.agent_round_done.remove(DEDUPLICATOR_KEY);
+                            self.agent_streaming.remove(DEDUPLICATOR_KEY);
+                            self.agent_stream_started.remove(DEDUPLICATOR_KEY);
+                            self.dedup_progress = AgentProgress {
                                 findings: *findings,
                                 questions: *questions,
                                 prompt_tokens: *prompt_tokens,
@@ -608,6 +647,45 @@ impl ReviewState {
             total_completion += completion;
             any_tokens = true;
         }
+        let deduplicator_line: String = if self.dedup_running {
+            let running = self
+                .dedup_started_at
+                .map_or(0, |started| started.elapsed().as_secs());
+            let mut line = format!("● deduplicator    running… {running}s");
+            let label = if self.agent_round_done.contains_key(DEDUPLICATOR_KEY) {
+                "  · checking output…".to_owned()
+            } else if let Some(stream) = self.streaming_label(DEDUPLICATOR_KEY) {
+                stream
+            } else {
+                "  · waiting for model".to_owned()
+            };
+            line.push_str(&label);
+            if let Some((attempt, error)) = self.agent_retries.get(DEDUPLICATOR_KEY) {
+                line.push_str(&format!("  · retrying after attempt {attempt}: {error}"));
+            }
+            if let Some((prompt, completion)) = self.agent_live_tokens.get(DEDUPLICATOR_KEY) {
+                line.push_str(&format!("  · {prompt}+{completion} tok"));
+            }
+            line.push('\n');
+            line
+        } else if self.status == ReviewStatus::Running {
+            "○ deduplicator    queued\n".to_owned()
+        } else {
+            format!(
+                "✓ deduplicator    done{}{}\n",
+                format_tokens(&self.dedup_progress),
+                format_latency(&self.dedup_progress)
+            )
+        };
+        out.push_str(&deduplicator_line);
+        if let (Some(prompt), Some(completion)) = (
+            self.dedup_progress.prompt_tokens,
+            self.dedup_progress.completion_tokens,
+        ) {
+            total_prompt += prompt;
+            total_completion += completion;
+            any_tokens = true;
+        }
         // Live usage of agents (and the synthesizer) that are still
         // running counts toward the running total.
         for (prompt, completion) in self.agent_live_tokens.values() {
@@ -670,22 +748,20 @@ impl ReviewState {
     }
 
     /// Differences between the previous (cached) report and the current
-    /// results, for the post-rerun comparison modal. Findings and
-    /// questions are matched by (file, line, title, severity); anything
+    /// results, for the post-rerun comparison modal. Findings are
+    /// matched by (file, title), questions by (file?, title); anything
     /// unmatched in the new report is new, anything unmatched in the old
-    /// one is gone.
+    /// one is gone. Carried-over findings keep the cached wording
+    /// (title), so identical defects match despite line/severity drift;
+    /// the dedup pass guarantees the merged report lists the same
+    /// defect under the cached title. Two distinct findings with the
+    /// same title in the same file match each other — acceptable for
+    /// the comparison display.
     pub fn comparison_message(&self) -> Option<String> {
         let previous = self.previous_report.as_ref()?;
-        let finding_key =
-            |f: &Finding| format!("{}:{}:{}:{}", f.file, f.line, f.title, f.severity.as_str());
-        let question_key = |q: &Question| {
-            format!(
-                "{}:{}:{}:question",
-                q.file.as_deref().unwrap_or(""),
-                q.line.unwrap_or(0),
-                q.title
-            )
-        };
+        let finding_key = |f: &Finding| format!("{}:{}", f.file, f.title);
+        let question_key =
+            |q: &Question| format!("{}:{}", q.file.as_deref().unwrap_or(""), q.title);
 
         let old_findings: Vec<String> = previous.findings.iter().map(finding_key).collect();
         let new_findings: Vec<String> = self.findings.iter().map(finding_key).collect();
@@ -1747,6 +1823,14 @@ impl App {
                 reviewer::ReviewMode::Local,
             )
         };
+        // Load the cached report before the review starts: the
+        // `Finished` handler overwrites the cache, and the engine
+        // needs the previous report to merge the re-run against.
+        // (Patch reviews are uncached, so `cache_key` is `None`.)
+        let previous_report = cache_key
+            .as_ref()
+            .and_then(|key| load_review_cache(key))
+            .map(|(report, _)| report);
         let request = ReviewRequest {
             diff_text,
             repository,
@@ -1755,11 +1839,13 @@ impl App {
             mode,
             extra_prompt: self.review.extra_prompt.clone(),
             pr: self.pr.as_ref().map(crate::pr_snapshot),
+            previous: previous_report.clone(),
         };
 
         let (sender, receiver) = std::sync::mpsc::channel();
         self.review
             .begin(scope.clone(), enabled_agents, cache_key, receiver);
+        self.review.previous_report = previous_report;
         self.review.diagnostic_context = Some(self.diagnostic_context(
             repo,
             Some(&scope),
@@ -1927,6 +2013,19 @@ impl App {
                     "queued/not reached".to_owned()
                 }
             ));
+            report.push_str(&format!(
+                "Deduplicator: {}\n",
+                if self.review.dedup_progress.attempts > 0 {
+                    format!(
+                        "finished ({} attempt(s))",
+                        self.review.dedup_progress.attempts
+                    )
+                } else if self.review.dedup_running {
+                    "running when failure surfaced".to_owned()
+                } else {
+                    "queued/not reached".to_owned()
+                }
+            ));
             for (agent, (attempt, retry_error)) in &self.review.agent_retries {
                 report.push_str(&format!(
                     "Last retry for {agent}: attempt {attempt} ({})\n",
@@ -1998,7 +2097,7 @@ impl App {
                 out.push_str("Provider endpoint: <not configured>\n");
             }
             out.push_str(&format!(
-                "Default model: {}\nSpecialist model: {}\nSynthesizer model: {}\n",
+                "Default model: {}\nSpecialist model: {}\nSynthesizer model: {}\nDeduplicator model: {}\n",
                 config
                     .default_model
                     .as_deref()
@@ -2011,6 +2110,13 @@ impl App {
                     config
                         .default_model
                         .as_deref()
+                        .unwrap_or("<provider default>")
+                }),
+                config.deduplicator_model.as_deref().unwrap_or_else(|| {
+                    config
+                        .synthesizer_model
+                        .as_deref()
+                        .or(config.default_model.as_deref())
                         .unwrap_or("<provider default>")
                 })
             ));

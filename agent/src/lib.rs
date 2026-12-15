@@ -3,14 +3,17 @@
 //! Library surface shared by the `taba` binary: the headless review
 //! CLI (`cli` module, `taba`'s default mode) and the TUI (`Ctrl+R`
 //! integration). Phase 3: bounded-parallel specialist fan-out over all
-//! angles, deterministic pre-merge, and a synthesizer pass whose output
-//! is mechanically validated.
+//! angles, deterministic pre-merge, a synthesizer pass whose output
+//! is mechanically validated, and a deduplication pass that
+//! collapses duplicate findings (including against a previous run on
+//! re-review).
 
 pub mod agents;
 pub(crate) mod base_tree;
 pub mod cli;
 pub mod config;
 pub mod context;
+mod dedup;
 pub mod diff;
 pub mod llm;
 pub mod manifest;
@@ -249,6 +252,11 @@ pub struct ReviewRequest {
     /// The pull request under review; `None` for local and `--patch`
     /// reviews.
     pub pr: Option<PrSnapshot>,
+    /// The cached report a confirmed re-run replaces; `None` for fresh
+    /// reviews, headless mode, and `--patch`. The engine merges the
+    /// re-run report with this cached report (carried-over wording,
+    /// current location) before anyone sees the output.
+    pub previous: Option<Report>,
 }
 
 /// The review's diff written to a temp file for script inspection;
@@ -435,6 +443,18 @@ pub enum ReviewEvent {
     /// The synthesizer finished; counts are post-validation, and token
     /// usage is the cumulative total across all of its rounds.
     SynthesisFinished {
+        findings: usize,
+        questions: usize,
+        prompt_tokens: Option<u64>,
+        completion_tokens: Option<u64>,
+        latency_ms: Option<u64>,
+        attempts: u32,
+    },
+    /// The deduplication pass started.
+    DeduplicationStarted,
+    /// The deduplication pass finished; counts are post-merge, and
+    /// token usage is the cumulative total across all of its rounds.
+    DeduplicationFinished {
         findings: usize,
         questions: usize,
         prompt_tokens: Option<u64>,
@@ -735,6 +755,16 @@ fn run_review_default(
     clients.insert(
         synthesis::SYNTHESIZER_ID.to_owned(),
         LlmClient::new(synth_config, api_key.clone())?,
+    );
+    let mut dedup_config = llm_config.clone();
+    dedup_config.model = request
+        .config
+        .deduplicator_model
+        .clone()
+        .or(llm_config.model.clone());
+    clients.insert(
+        dedup::DEDUPLICATOR_ID.to_owned(),
+        LlmClient::new(dedup_config, api_key.clone())?,
     );
 
     // The context-preparation (planner) agent runs before the
@@ -1082,19 +1112,60 @@ fn run_review_with_clients_inner(
         events,
     )?;
     merged.clear();
+    let synthesis::SynthesisOutcome {
+        summary,
+        findings: synthesized_findings,
+        stats: synthesis_stats,
+    } = synthesis_outcome;
     if let Some(stats) = planner_stats.take() {
         agent_stats.push(stats);
     }
-    agent_stats.push(synthesis_outcome.stats.clone());
+    agent_stats.push(synthesis_stats.clone());
+
+    // Deduplication: a best-effort pass that collapses duplicate
+    // findings and questions (within this run and, on re-review,
+    // against the cached report). Failure never fails the review;
+    // the synthesizer output ships unchanged and the gap is recorded
+    // under *Checks Not Performed*.
+    let dedup_client = clients
+        .get(dedup::DEDUPLICATOR_ID)
+        .or_else(|| clients.get(synthesis::SYNTHESIZER_ID))
+        .expect("synthesizer client checked above");
+    // `run_dedup` consumes the synthesizer output; keep a copy so a
+    // failed pass can fall back to it unchanged. Findings and
+    // questions are few (post-validation), so the clone is cheap.
+    let fallback_findings = synthesized_findings.clone();
+    let fallback_questions = questions.clone();
+    let dedup_result = dedup::run_dedup(
+        dedup_client,
+        synthesized_findings,
+        questions,
+        request.previous.as_ref(),
+        files.as_ref(),
+        events,
+    );
+    let mut dedup_note: Option<String> = None;
+    let (findings, mut questions) = match dedup_result {
+        Ok(outcome) => {
+            agent_stats.push(outcome.stats);
+            (outcome.findings, outcome.questions)
+        }
+        Err(err) => {
+            dedup_note = Some(format!(
+                "Deduplication pass did not complete ({err:#}); the report shows the synthesizer output unchanged (duplicates may remain)."
+            ));
+            (fallback_findings, fallback_questions)
+        }
+    };
 
     let min_confidence = request.config.limits.min_question_confidence;
     questions.retain(|question| question.confidence.rank() >= min_confidence.rank());
 
     let mut report = Report::empty_with_scope(files.len(), hunks, changed, &request.repository);
-    report.findings = synthesis_outcome.findings;
+    report.findings = findings;
     report.questions = questions;
     report.verdict = ReviewVerdict::from_report(report.findings.len(), report.questions.len());
-    report.summary = if synthesis_outcome.summary.trim().is_empty() {
+    report.summary = if summary.trim().is_empty() {
         format!(
             "Reviewed {} file(s) and {hunks} hunk(s); {} finding(s), {} question(s).",
             files.len(),
@@ -1102,7 +1173,7 @@ fn run_review_with_clients_inner(
             report.questions.len()
         )
     } else {
-        synthesis_outcome.summary
+        summary
     };
     report.checks_not_performed.clear();
     report
@@ -1113,6 +1184,9 @@ fn run_review_with_clients_inner(
     }
     if !preparation_note.is_empty() {
         report.checks_not_performed.push(preparation_note);
+    }
+    if let Some(note) = dedup_note {
+        report.checks_not_performed.push(note);
     }
     if let Some(reason) = &base_unavailable_reason {
         report.checks_not_performed.push(format!(

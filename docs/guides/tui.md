@@ -157,6 +157,8 @@ While a review runs, a progress modal shows:
 
 - per-agent stats (queued / running with elapsed time / finished
   with findings, questions, token usage, latency, and retry count)
+- the synthesizer and deduplicator lines (queued / running / finished,
+  with the same token and latency display)
 - preflight gate lines: running with elapsed time, or finished with
   seconds and result
 - the repository-context build phase (expanded/truncated files)
@@ -186,7 +188,11 @@ with cached results first opens a dialog offering to re-run the
 review or keep the cached results. After a re-run finishes, a
 comparison modal shows what changed between the previous and the new
 results (findings added/gone, questions added/gone); `r` opens the
-full findings modal from there.
+full findings modal from there. The re-run merges the new results
+with the cached report before the comparison is computed (carried-over
+defects keep the cached wording), and findings are matched by file
+and title, so a defect reworded by the model is still shown as
+unchanged.
 
 ### Findings modal
 

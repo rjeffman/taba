@@ -36,11 +36,20 @@ engine never reads or writes it.
 Starting a review (`Ctrl+R` or `--review`) for a target with a cache
 entry opens a confirmation modal (`Cached review · re-run review?`)
 with the cached finding/question counts and buttons `Re-run review` /
-`Keep cached results`. When a re-run finishes, the previous report
-(captured before the cache is overwritten) drives a comparison modal:
-findings matched by `(file, line, title, severity)`, questions by
-`(file?, line?, title)`, shown as `Findings: X before → Y now (+N
-new, -M gone)` plus `+`/`-` lines per added/removed item.
+`Keep cached results`. When a re-run finishes, the previous report —
+loaded from the cache when the review *started* (`begin_review`),
+before the `Finished` handler overwrites it, and threaded into the
+engine as `ReviewRequest::previous` — drives a comparison modal:
+findings matched by `(file, title)`, questions by `(file?, title)`,
+shown as `Findings: X before → Y now (+N new, -M gone)` plus `+`/`-`
+lines per added/removed item. The key dropped line/severity/title-with-
+severity because carried-over entries keep the cached *wording* (title)
+while the current run's line/severity drift is expected; matching on
+`(file, title)` keeps the same defect from appearing as both added and
+removed. The engine deduplication pass is what guarantees a carried-over
+defect is listed under its cached title. Note: the engine merges the
+re-run report with the cache before the TUI sees it; the cache itself is
+still written and read as before.
 
 ## Shareable reports
 

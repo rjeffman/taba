@@ -129,6 +129,7 @@ pub struct RolesConfig {
     pub specialist: Option<RoleConfig>,
     pub synthesizer: Option<RoleConfig>,
     pub planner: Option<RoleConfig>,
+    pub deduplicator: Option<RoleConfig>,
 }
 
 impl RoleConfig {
@@ -166,6 +167,13 @@ impl RolesConfig {
                     None => r,
                 })
                 .or_else(|| base.planner.clone()),
+            deduplicator: self
+                .deduplicator
+                .map(|r| match &base.deduplicator {
+                    Some(base) => r.merged_over(base),
+                    None => r,
+                })
+                .or_else(|| base.deduplicator.clone()),
         }
     }
 }
@@ -518,6 +526,7 @@ pub struct Config {
     pub specialist_model: Option<String>,
     pub synthesizer_model: Option<String>,
     pub planner_model: Option<String>,
+    pub deduplicator_model: Option<String>,
     /// Profile in use for this run: the name selected via `--profile`,
     /// `REVIEWER_PROFILE`, or the config file's `profile` key; `None`
     /// when the base configuration is used.
@@ -557,6 +566,7 @@ impl Default for Config {
             specialist_model: None,
             synthesizer_model: None,
             planner_model: None,
+            deduplicator_model: None,
             reasoning_effort: None,
             limits: LimitsConfig::default(),
             agents: std::collections::BTreeMap::new(),
@@ -661,6 +671,14 @@ impl Config {
         let provider = file.provider.unwrap_or_default();
         let roles = file.roles.unwrap_or_default();
         let default_model = provider.default_model.clone();
+        let synthesizer_model = roles
+            .synthesizer
+            .and_then(|r| r.model)
+            .or(default_model.clone());
+        let deduplicator_model = roles
+            .deduplicator
+            .and_then(|r| r.model)
+            .or(synthesizer_model.clone());
         Self {
             base_url: provider.base_url,
             default_model: provider.default_model,
@@ -672,11 +690,9 @@ impl Config {
                 .specialist
                 .and_then(|r| r.model)
                 .or(default_model.clone()),
-            synthesizer_model: roles
-                .synthesizer
-                .and_then(|r| r.model)
-                .or(default_model.clone()),
+            synthesizer_model,
             planner_model: roles.planner.and_then(|r| r.model).or(default_model),
+            deduplicator_model,
             reasoning_effort: provider.reasoning_effort,
             provider_context_window: provider.context_window,
             active_profile: None,
@@ -710,7 +726,8 @@ impl Config {
             && !v.is_empty()
         {
             self.specialist_model = Some(v.clone());
-            self.synthesizer_model = Some(v);
+            self.synthesizer_model = Some(v.clone());
+            self.deduplicator_model = Some(v);
         }
     }
 }
