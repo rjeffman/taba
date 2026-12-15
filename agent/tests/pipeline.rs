@@ -2716,3 +2716,140 @@ fn base_unavailable_keeps_legacy_request_shape_and_records_note() {
         outcome.report.checks_not_performed
     );
 }
+
+#[test]
+fn specialist_tool_budget_exhaustion_degrades_to_a_final_answer() {
+    let root = tempfile::tempdir().unwrap();
+    let repo_path = git_repo_with(
+        root.path(),
+        &[(
+            "src/caller.c",
+            "int caller(int x) {\n    return add(x, 1) + add(x, 2);\n}\n",
+        )],
+    );
+
+    let mut request = request();
+    request.repository = repo_path.clone();
+    request.agents = Some(vec!["correctness".to_owned()]);
+
+    // A budget-refusal must produce: tool-calls that do not fit get a
+    // marker instead of executing, one forced final completion answers,
+    // and the review still completes.
+    let finding = finding_json("correctness", "return left - right;", 2, "caused-by-patch");
+    let mut steps: Vec<Step> = Vec::new();
+    for index in 0..24 {
+        steps.push(Step::Ok(tool_call_body(
+            &format!("c{index}"),
+            "read_files",
+            r#"{"paths":"src/caller.c"}"#,
+        )));
+    }
+    // 25th request: the model still asks for a tool call, but the budget
+    // is exhausted, so it is refused; the forced final completion answers.
+    steps.push(Step::Ok(tool_call_body(
+        "c25",
+        "read_files",
+        r#"{"paths":"src/caller.c"}"#,
+    )));
+    steps.push(ok(&finding));
+
+    let (mut clients, _logs) = clients_for(&[], vec![synth_ok()]);
+    let (transport, log) = ScriptedTransport::new(steps);
+    clients.insert(
+        "correctness".to_owned(),
+        LlmClient::with_transport(llm_config(), Box::new(transport)),
+    );
+
+    let outcome = run_review_with_clients(&request, clients, None).expect("review runs");
+
+    // The review completed: findings were merged and the synthesizer ran.
+    assert_eq!(outcome.report.findings.len(), 1);
+    let stats = outcome
+        .manifest
+        .agents
+        .iter()
+        .find(|s| s.id == "correctness")
+        .unwrap();
+    assert_eq!(stats.tool_calls, 24, "only the budgeted calls executed");
+    assert!(stats.tool_calls_exhausted, "exhaustion recorded: {stats:?}");
+    assert!(
+        outcome
+            .report
+            .checks_not_performed
+            .iter()
+            .any(|check| check.contains("exhausted its tool-call budget")),
+        "exhaustion note recorded: {:?}",
+        outcome.report.checks_not_performed
+    );
+
+    // The forced final request carried a no-tools shape: the tools array
+    // is absent and a nudge message asks for the answer.
+    let final_request = log.request(25);
+    assert!(
+        final_request.get("tools").is_none(),
+        "forced round must not offer tools: {final_request}"
+    );
+    let messages = final_request["messages"].as_array().unwrap();
+    let nudge = messages
+        .iter()
+        .rfind(|m| m["role"] == "user")
+        .and_then(|m| m["content"].as_str())
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        nudge.contains("tool budget for this run is exhausted"),
+        "nudge present: {nudge}"
+    );
+}
+
+#[test]
+fn specialist_repeated_read_files_calls_are_answered_inline() {
+    let root = tempfile::tempdir().unwrap();
+    let repo_path = git_repo_with(
+        root.path(),
+        &[(
+            "src/caller.c",
+            "int caller(int x) {\n    return add(x, 1) + add(x, 2);\n}\n",
+        )],
+    );
+
+    let mut request = request();
+    request.repository = repo_path.clone();
+    request.agents = Some(vec!["correctness".to_owned()]);
+
+    // The model asks for the same file twice; the second ask must be
+    // answered inline without another base-tree read or evidence copy.
+    let finding = finding_json("correctness", "return left - right;", 2, "caused-by-patch");
+    let (mut clients, _logs) = clients_for(&[], vec![synth_ok()]);
+    let (transport, log) = ScriptedTransport::new(vec![
+        Step::Ok(tool_call_body(
+            "c1",
+            "read_files",
+            r#"{"paths":"src/caller.c"}"#,
+        )),
+        Step::Ok(tool_call_body(
+            "c2",
+            "read_files",
+            r#"{"paths":"src/caller.c"}"#,
+        )),
+        ok(&finding),
+    ]);
+    clients.insert(
+        "correctness".to_owned(),
+        LlmClient::with_transport(llm_config(), Box::new(transport)),
+    );
+
+    let outcome = run_review_with_clients(&request, clients, None).expect("review runs");
+    assert_eq!(outcome.report.findings.len(), 1);
+
+    // The second tool message is the inline pointer, not file content.
+    let third = log.request(2);
+    let messages = third["messages"].as_array().unwrap();
+    let tool_messages: Vec<_> = messages.iter().filter(|m| m["role"] == "tool").collect();
+    assert_eq!(tool_messages.len(), 2);
+    let repeat = tool_messages[1]["content"].as_str().unwrap();
+    assert!(
+        repeat.contains("already served earlier in this review"),
+        "repeat answered inline: {repeat}"
+    );
+}

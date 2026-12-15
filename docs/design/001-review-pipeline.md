@@ -143,6 +143,17 @@ specialist-side evidence check and the synthesizer-side
 re-verification only — they are never rendered into any prompt and
 never shared between agents.
 
+Tool budget and manifest. `MAX_TOOL_CALLS` (24) bounds executed
+tool calls per agent run — scripts and `read_files` combined, a
+batch of N calls consuming N budget — not LLM rounds. Exhausting it
+never fails the agent: calls that do not fit the remaining budget
+are answered with a `[tool not executed: …]` marker, a forced final
+completion (no tools) produces the reply, and the manifest records
+`tool_calls_exhausted: true` plus one *Checks Not Performed* entry
+per exhausted agent (`Agent <id> exhausted its tool-call budget…`).
+Served files join the synthesizer's re-verification channel de-duplicated
+by path, so the same base file read by several specialists lands once.
+
 Without the base tree and without skill scripts, specialist and
 synthesizer requests stream and request
 `response_format: {"type": "json_object"}` when

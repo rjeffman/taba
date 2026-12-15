@@ -51,7 +51,10 @@ design 001). Skill-bound agents receive no `read_files` guidance
 automatically: their system prompt replaces the built-in one, so the
 skill author must tell the model about the tool themselves (or not —
 the tool is offered either way, but undescribed tools are misused or
-ignored).
+ignored). Served files are de-duplicated per agent run (a repeated
+request is answered inline with a pointer at the earlier result) and
+capped at 16 distinct files per run; a request beyond the cap is
+answered with a skip note and never reaches the evidence channel.
 
 The tool-call loop (`agents::attempt_round`) pushes the assistant's
 tool calls and each script's result back as `role: "tool"` messages
@@ -60,10 +63,17 @@ direct spawn of the script file with cwd = the repository under
 review, `args` on stdin, the `TABA_*` environment, a 30 s timeout
 (kill at the deadline), and output capped at 16 KiB — stdout, then
 stderr after a `[stderr]` marker, plus `[exit status: N]` on
-failure. At most 8 executions per agent run (`MAX_TOOL_ROUNDS`);
-exceeding the limit fails the agent. With tools active the request
-is non-streaming and omits `response_format`; a provider without
-tool support answers plain content and no script runs.
+failure. The tool budget is 24 executions per agent run
+(`MAX_TOOL_CALLS`) and counts every requested tool call that was
+executed, not LLM rounds — a batch of five calls consumes five. When
+the remaining budget is smaller than the model's requested batch, the
+calls that do not fit are answered with a `[tool not executed: …]`
+marker and the loop ends with one forced final completion (no tools,
+plus a nudge to answer from what is already known); the agent's
+reply is parsed through the usual validation path, and the manifest
+records `tool_calls_exhausted: true` for that agent. A provider
+without tool support answers plain content and no script runs. With
+tools active the request is non-streaming and omits `response_format`.
 
 ## Preflight runner
 

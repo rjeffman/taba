@@ -9,7 +9,7 @@
 
 use std::path::Path;
 
-use crate::llm::{ChatMessage, LlmClient, LlmHooks, openai::ToolDef};
+use crate::llm::{ChatMessage, LlmClient, LlmHooks, LlmOutput, openai::ToolDef};
 
 pub(crate) const PLANNER_ID: &str = "planner";
 
@@ -28,9 +28,10 @@ pub(crate) fn planner_wanted(
         && selected.is_none_or(|selected| selected.iter().any(|id| id == PLANNER_ID))
 }
 
-/// Maximum number of read_files tool rounds in one planner run
-/// (matches the specialist tool-round budget).
-const MAX_TOOL_ROUNDS: u32 = 24;
+/// Maximum number of `read_files` tool executions in one planner run
+/// (matches the specialist tool-call budget). Exhausting it ends the
+/// tool loop with a forced final answer; the planner does not fail.
+const MAX_TOOL_CALLS: u32 = 24;
 /// Per-file read cap; larger files truncate with a marker.
 const FILE_READ_CAP: usize = 16 * 1024;
 /// Combined output cap for one read_files tool result.
@@ -185,8 +186,12 @@ pub(crate) struct PreparationOutcome {
 
 /// Run the planner: one LLM conversation with the read_files tool
 /// (and the reporizer graph seeded into the prompt when available),
-/// returning the distilled notes. Errors are fatal here; the pipeline
-/// decides how to degrade.
+/// returning the distilled notes. The read_files budget does not
+/// fail the planner: when it is exhausted, remaining tool calls are
+/// refused with a marker and a final forced completion (no tools)
+/// produces the reply; the outcome records `tool_calls_exhausted`.
+/// Parse/validation errors are still fatal; the pipeline decides how
+/// to degrade.
 pub(crate) fn run_planner(
     client: &LlmClient,
     system_prompt: &str,
@@ -221,7 +226,18 @@ pub(crate) fn run_planner(
         ..Default::default()
     };
     let wall_started_ms = crate::agents::epoch_ms();
-    let reply = loop {
+    let mut exhausted = false;
+    // Roll up usage across the tool rounds so the manifest reports the
+    // honest total, not just the final plain reply (mirrors the
+    // specialist loop).
+    let mut acc_prompt: Option<u64> = None;
+    let mut acc_completion: Option<u64> = None;
+    let mut acc_latency = std::time::Duration::ZERO;
+    let mut acc_attempts = 0u32;
+    // The final answer is produced after the loop, either by a plain
+    // content reply or by one forced completion without tools.
+    let final_output: Option<LlmOutput>;
+    loop {
         let output = tooled.complete(
             &messages,
             &LlmHooks {
@@ -229,19 +245,23 @@ pub(crate) fn run_planner(
                 progress: None,
             },
         )?;
+        accumulate_round(
+            &mut acc_prompt,
+            &mut acc_completion,
+            &mut acc_latency,
+            &mut acc_attempts,
+            &output,
+        );
         if output.tool_calls.is_empty() {
-            break output;
+            final_output = Some(output);
+            break;
         }
-        executed = executed
-            .checked_add(output.tool_calls.len() as u32)
-            .expect("tool call count");
-        if executed > MAX_TOOL_ROUNDS {
-            anyhow::bail!("planner exceeded tool round limit ({MAX_TOOL_ROUNDS})");
-        }
+        let allowed = MAX_TOOL_CALLS.saturating_sub(executed);
         messages.push(ChatMessage::assistant_with_tool_calls(
             output.tool_calls.clone(),
         ));
-        for call in &output.tool_calls {
+        for (index, call) in output.tool_calls.iter().enumerate() {
+            let index = index as u32;
             if let Some(tx) = events {
                 let _ = tx.send(ReviewEvent::AgentToolCall {
                     agent: PLANNER_ID.to_owned(),
@@ -249,10 +269,16 @@ pub(crate) fn run_planner(
                     args: call.function.arguments.clone(),
                 });
             }
-            let result = if call.function.name == "read_files" {
-                run_read_files(repository, &call.function.arguments)
+            let result = if index < allowed {
+                executed = executed.saturating_add(1);
+                if call.function.name == "read_files" {
+                    run_read_files(repository, &call.function.arguments)
+                } else {
+                    r#"{"error": "unknown tool"}"#.to_owned()
+                }
             } else {
-                r#"{"error": "unknown tool"}"#.to_owned()
+                exhausted = true;
+                "[tool not executed: the tool budget for this review is exhausted]".to_owned()
             };
             messages.push(ChatMessage::tool(
                 result,
@@ -260,20 +286,63 @@ pub(crate) fn run_planner(
                 Some(call.function.name.clone()),
             ));
         }
-    };
-    stats.attempts = reply.attempts;
+        if exhausted {
+            messages.push(ChatMessage::user(
+                crate::agents::TOOL_BUDGET_EXHAUSTED_NUDGE,
+            ));
+            let forced = client.complete(
+                &messages,
+                &LlmHooks {
+                    retry: Some(&retry_hook),
+                    progress: None,
+                },
+            )?;
+            accumulate_round(
+                &mut acc_prompt,
+                &mut acc_completion,
+                &mut acc_latency,
+                &mut acc_attempts,
+                &forced,
+            );
+            final_output = Some(forced);
+            break;
+        }
+    }
+    let mut output = final_output.expect("loop broke with no final output");
+    crate::agents::roll_totals(
+        &mut output,
+        acc_prompt,
+        acc_completion,
+        acc_latency,
+        acc_attempts,
+    );
+    stats.attempts = output.attempts;
     stats.tool_calls = executed;
-    stats.latency_ms = Some(reply.latency.as_millis() as u64);
-    stats.prompt_tokens = reply.usage.as_ref().and_then(|u| u.prompt_tokens);
-    stats.completion_tokens = reply.usage.as_ref().and_then(|u| u.completion_tokens);
+    stats.tool_calls_exhausted = exhausted;
+    stats.latency_ms = Some(output.latency.as_millis() as u64);
+    stats.prompt_tokens = output.usage.as_ref().and_then(|u| u.prompt_tokens);
+    stats.completion_tokens = output.usage.as_ref().and_then(|u| u.completion_tokens);
     stats.wall_started_ms = Some(wall_started_ms);
     stats.wall_ended_ms = Some(crate::agents::epoch_ms());
-    let PreparationReply { notes, files } = parse_planner_reply(&reply.content)?;
+    let PreparationReply { notes, files } = parse_planner_reply(&output.content)?;
     Ok(PreparationOutcome {
         notes,
         files,
         stats,
     })
+}
+
+/// Fold one round's usage/latency/attempts into the accumulators.
+fn accumulate_round(
+    prompt: &mut Option<u64>,
+    completion: &mut Option<u64>,
+    latency: &mut std::time::Duration,
+    attempts: &mut u32,
+    output: &LlmOutput,
+) {
+    crate::agents::accumulate_usage(prompt, completion, &output.usage);
+    *latency += output.latency;
+    *attempts = attempts.saturating_add(output.attempts);
 }
 
 /// The planner's distilled reply: notes for the specialists and the

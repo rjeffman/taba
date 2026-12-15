@@ -1045,10 +1045,14 @@ fn run_review_with_clients_inner(
     let mut findings: Vec<Finding> = Vec::new();
     let mut questions: Vec<Question> = Vec::new();
     let mut agent_stats: Vec<AgentStats> = Vec::new();
+    let mut tool_budget_exhausted: Vec<String> = Vec::new();
     let mut all_served: Vec<crate::context::FileContext> = Vec::new();
     for def in &defs {
         match results.remove(def.id).expect("result for every agent") {
             Ok(outcome) => {
+                if outcome.stats.tool_calls_exhausted {
+                    tool_budget_exhausted.push(def.id.to_owned());
+                }
                 findings.extend(outcome.findings);
                 questions.extend(outcome.questions);
                 agent_stats.push(outcome.stats);
@@ -1057,6 +1061,10 @@ fn run_review_with_clients_inner(
             Err(err) => return Err(anyhow::anyhow!("agent {} failed: {err}", def.id)),
         }
     }
+    // The same base-revision file can be requested by several agents;
+    // the synthesizer's re-verification channel only needs one copy.
+    let mut seen_served = std::collections::HashSet::new();
+    all_served.retain(|file| seen_served.insert(file.path.clone()));
 
     // Served base-tree files join the evidence-validation channel for
     // synthesis re-verification only; they are not rendered into the
@@ -1109,6 +1117,11 @@ fn run_review_with_clients_inner(
     if let Some(reason) = &base_unavailable_reason {
         report.checks_not_performed.push(format!(
             "Base repository tree unavailable ({reason}); the `read_files` tool was not offered to specialist agents."
+        ));
+    }
+    for id in &tool_budget_exhausted {
+        report.checks_not_performed.push(format!(
+            "Agent `{id}` exhausted its tool-call budget; its findings rely on the files it read before the budget ran out."
         ));
     }
     for def in registry() {

@@ -22,8 +22,14 @@ use validate::{RawFinding, Validated};
 /// the provider's default model is used.
 pub const DEFAULT_MODEL_LABEL: &str = "(provider default)";
 
-/// Maximum model-requested script executions per specialist run.
-pub(crate) const MAX_TOOL_ROUNDS: u32 = 24;
+/// Maximum model-requested tool executions per specialist run. Counts
+/// every executed tool call (a batch of five counts as five), not LLM
+/// rounds; when the budget is exhausted the tool loop ends the round
+/// with a forced final answer instead of failing the agent.
+pub(crate) const MAX_TOOL_CALLS: u32 = 24;
+/// User nudge appended when the tool budget is exhausted: the final
+/// forced answer must come from what the model already knows.
+pub(crate) const TOOL_BUDGET_EXHAUSTED_NUDGE: &str = "The tool budget for this run is exhausted. Return your findings JSON now, using only what you already know. Do not request more tool calls.";
 
 /// One specialist definition: prompt + limits.
 #[derive(Debug, Clone)]
@@ -131,6 +137,10 @@ pub struct AgentStats {
     pub repaired: bool,
     /// Number of skill scripts executed via model tool calls.
     pub tool_calls: u32,
+    /// Set when the tool budget ran out before the final answer; the
+    /// answer comes from a forced final completion with no tools.
+    #[serde(skip_serializing_if = "is_false", default)]
+    pub tool_calls_exhausted: bool,
     /// Preflight scripts run before the first LLM round.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub preflight: Vec<PreflightStat>,
@@ -381,7 +391,8 @@ pub(crate) fn run_specialist(
     user = append_user_instructions(user, extra_prompt);
 
     let wall_started_ms = epoch_ms();
-    let (parsed, first_out, tool_calls) = attempt_round(def, client, &user, run, &mut served)?;
+    let (parsed, first_out, tool_calls, mut exhausted) =
+        attempt_round(def, client, &user, run, &mut served)?;
     let mut total_attempts = first_out.attempts;
     let mut rounds = 1u32;
     let mut latency_ms = first_out.latency.as_millis() as u64;
@@ -393,13 +404,14 @@ pub(crate) fn run_specialist(
     let mut errors = collect_errors(&result);
     let mut output = AgentRunOutcome::default();
     if !errors.is_empty() {
-        let (repaired, repair_out, repair_tools) = attempt_round(
+        let (repaired, repair_out, repair_tools, repair_exhausted) = attempt_round(
             def,
             client,
             &repair_message(&user, &errors),
             run,
             &mut served,
         )?;
+        exhausted = exhausted || repair_exhausted;
         stats.repaired = true;
         total_attempts += repair_out.attempts;
         rounds += 1;
@@ -431,6 +443,7 @@ pub(crate) fn run_specialist(
     stats.attempts = total_attempts;
     stats.rounds = rounds;
     stats.latency_ms = Some(latency_ms);
+    stats.tool_calls_exhausted = exhausted;
     stats.wall_started_ms = Some(wall_started_ms);
     stats.wall_ended_ms = Some(epoch_ms());
     stats.prompt_tokens = prompt_tokens;
@@ -565,14 +578,22 @@ pub(crate) fn emit_usage(
 /// `read_files` tool is available, first run the tool-call loop
 /// (scripts execute only if the model requests them; a provider
 /// without tool support answers plain content and the loop ends
-/// immediately), then parse the final content reply.
+/// immediately), then parse the final content reply. Exhausting the
+/// tool budget does not fail the round: remaining tool calls are
+/// answered with a refusal marker and a final forced completion with
+/// no tools produces the answer (`true` in the fourth tuple slot).
 fn attempt_round(
     def: &AgentDefinition,
     client: &LlmClient,
     user_message: &str,
     run: &SpecialistRun<'_>,
     served: &mut Vec<crate::context::FileContext>,
-) -> anyhow::Result<(Result<validate::RawSubAgentResult, String>, LlmOutput, u32)> {
+) -> anyhow::Result<(
+    Result<validate::RawSubAgentResult, String>,
+    LlmOutput,
+    u32,
+    bool,
+)> {
     let SpecialistRun {
         script_env,
         events,
@@ -622,7 +643,7 @@ fn attempt_round(
                 progress: Some(&progress_hook),
             },
         )?;
-        return Ok((validate::parse_reply(&reply.content), reply, 0));
+        return Ok((validate::parse_reply(&reply.content), reply, 0, false));
     }
 
     // Tools active: run non-streaming without response_format (many
@@ -639,7 +660,16 @@ fn attempt_round(
         ChatMessage::user(user_message),
     ];
     let mut executed = 0u32;
-    let reply = loop {
+    let mut exhausted = false;
+    let mut reply: Option<LlmOutput> = None;
+    // Roll up usage across every tool round (each tool round is a
+    // completion like any other) so the manifest sees the honest total
+    // instead of only the final plain reply's usage.
+    let mut acc_prompt: Option<u64> = None;
+    let mut acc_completion: Option<u64> = None;
+    let mut acc_latency = std::time::Duration::ZERO;
+    let mut acc_attempts = 0u32;
+    loop {
         let output = tooled.complete(
             &messages,
             &crate::llm::LlmHooks {
@@ -647,24 +677,21 @@ fn attempt_round(
                 progress: None,
             },
         )?;
+        accumulate_usage(&mut acc_prompt, &mut acc_completion, &output.usage);
+        acc_latency += output.latency;
+        acc_attempts = acc_attempts.saturating_add(output.attempts);
         if output.tool_calls.is_empty() {
             // Plain content reply: the final answer (also the path a
             // provider without tool support takes).
-            break output;
+            reply = Some(output);
+            break;
         }
-        executed = executed
-            .checked_add(output.tool_calls.len() as u32)
-            .expect("tool call count");
-        if executed > MAX_TOOL_ROUNDS {
-            anyhow::bail!(
-                "agent {} exceeded tool round limit ({MAX_TOOL_ROUNDS})",
-                def.id
-            );
-        }
+        let allowed = MAX_TOOL_CALLS.saturating_sub(executed);
         messages.push(ChatMessage::assistant_with_tool_calls(
             output.tool_calls.clone(),
         ));
-        for call in &output.tool_calls {
+        for (index, call) in output.tool_calls.iter().enumerate() {
+            let index = index as u32;
             let args = parse_tool_args(&call.function.arguments);
             if let Some(tx) = events {
                 let _ = tx.send(ReviewEvent::AgentToolCall {
@@ -673,21 +700,27 @@ fn attempt_round(
                     args: args.clone(),
                 });
             }
-            let result = if call.function.name == "read_files"
-                && let Some(base) = base
-            {
-                let (output, files) = base.run_read_files(&call.function.arguments);
-                served.extend(files);
-                output
-            } else {
-                match def
-                    .scripts
-                    .iter()
-                    .find(|s| s.tool_name == call.function.name)
+            let result = if index < allowed {
+                executed = executed.saturating_add(1);
+                if call.function.name == "read_files"
+                    && let Some(base) = base
                 {
-                    Some(script) => script.run(&args, repository, script_env),
-                    None => r#"{"error": "unknown tool"}"#.to_owned(),
+                    let (output, files) = base.run_read_files(&call.function.arguments);
+                    served.extend(files);
+                    output
+                } else {
+                    match def
+                        .scripts
+                        .iter()
+                        .find(|s| s.tool_name == call.function.name)
+                    {
+                        Some(script) => script.run(&args, repository, script_env),
+                        None => r#"{"error": "unknown tool"}"#.to_owned(),
+                    }
                 }
+            } else {
+                exhausted = true;
+                "[tool not executed: the tool budget for this review is exhausted]".to_owned()
             };
             messages.push(ChatMessage::tool(
                 result,
@@ -695,8 +728,71 @@ fn attempt_round(
                 Some(call.function.name.clone()),
             ));
         }
+        if exhausted {
+            break;
+        }
+    }
+    // The final answer comes from either a plain content reply or one
+    // forced completion without tools. Either way, roll the per-round
+    // totals into the returned output so the stats channel reports the
+    // whole tool loop's usage instead of only the last round's.
+    let mut reply = if exhausted {
+        messages.push(ChatMessage::user(TOOL_BUDGET_EXHAUSTED_NUDGE));
+        client.complete(
+            &messages,
+            &crate::llm::LlmHooks {
+                retry: Some(&retry_hook),
+                progress: None,
+            },
+        )?
+    } else {
+        reply.expect("loop broke with no reply and no exhaustion")
     };
-    Ok((validate::parse_reply(&reply.content), reply, executed))
+    if exhausted {
+        accumulate_usage(&mut acc_prompt, &mut acc_completion, &reply.usage);
+        acc_latency += reply.latency;
+        acc_attempts = acc_attempts.saturating_add(reply.attempts);
+    }
+    roll_totals(
+        &mut reply,
+        acc_prompt,
+        acc_completion,
+        acc_latency,
+        acc_attempts,
+    );
+    Ok((
+        validate::parse_reply(&reply.content),
+        reply,
+        executed,
+        exhausted,
+    ))
+}
+
+/// Fold the per-round usage/latency/attempts accumulators into the
+/// returned output's fields, so the stats channel reports the whole
+/// tool loop rather than the final round alone.
+pub(crate) fn roll_totals(
+    reply: &mut crate::llm::LlmOutput,
+    acc_prompt: Option<u64>,
+    acc_completion: Option<u64>,
+    acc_latency: std::time::Duration,
+    acc_attempts: u32,
+) {
+    reply.usage = match (acc_prompt, acc_completion) {
+        (None, None) => reply.usage.take(),
+        (prompt, completion) => Some(crate::llm::openai::Usage {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: match (prompt, completion) {
+                (Some(p), Some(c)) => Some(p.saturating_add(c)),
+                _ => None,
+            },
+        }),
+    };
+    if !acc_latency.is_zero() {
+        reply.latency = acc_latency;
+    }
+    reply.attempts = acc_attempts.max(reply.attempts);
 }
 
 /// Extract the string `args` field from a tool call's JSON arguments;
@@ -767,6 +863,10 @@ fn demote(
             reasons.join("; ")
         ),
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Empty string -> `None`, so optional fields are omitted rather than

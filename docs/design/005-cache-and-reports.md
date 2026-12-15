@@ -107,7 +107,9 @@ the verdict is derived.
   that did not run in the review, and — when the base revision cannot
   be resolved for specialist file access — one line of the form
   "Base repository tree unavailable (<reason>); the `read_files` tool
-  was not offered to specialist agents."
+  was not offered to specialist agents." Per exhausted agent: "Agent
+  `<id>` exhausted its tool-call budget; its findings rely on the
+  files it read before the budget ran out."
 - `metadata.model` is the comma-joined sorted set of model names
   used; `metadata.config_source` the config file path when one was
   loaded.
@@ -122,7 +124,8 @@ optional `ContextSummary` (`toolchains`, `expanded_files`,
 `truncated_files`), and per-agent `AgentStats`: model, rounds
 (initial + repair), attempts, latency, wall-clock start/end epoch
 ms, prompt/completion tokens, findings accepted/demoted, repair
-flag, tool-call count, and preflight entries (`script`, `ok`,
+flag, tool-call count (and `tool_calls_exhausted`, omitted on the
+common path), and preflight entries (`script`, `ok`,
 `seconds`, `result` — a one-line distillation of the gate output).
 The manifest is serialize-only; nothing reads it back.
 

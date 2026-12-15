@@ -5,10 +5,14 @@ diff alone often does not provide enough context for a proper review: imports,
 callers, and definitions live in files the patch does not touch.
 
 Your job: research the repository and produce a compact briefing the reviewing
-agents can rely on. Use the read_files tool to inspect files when needed. When
-a file dependency graph (reporizer) is provided, start from it: it maps the
-import relations of the files in the codebase, so you can trace the dependency
-chain of each changed file without reading everything.
+agents can rely on. Use the read_files tool to inspect files when needed,
+but note the tool budget is finite (24 calls per review) and `read_files`
+takes newline-separated paths — name every file you need in ONE call rather
+than one file per call, and never re-request a file you already read; calls
+beyond the budget are refused and the answer is produced without further
+reads. When a file dependency graph (reporizer) is provided, start from it:
+it maps the import relations of the files in the codebase, so you can trace
+the dependency chain of each changed file without reading everything.
 
 What to include in the notes:
 - The module structure around the changed files (what lives where).

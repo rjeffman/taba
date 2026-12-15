@@ -9,7 +9,9 @@
 //! Performed* entry. There is deliberately no fallback to the working
 //! tree or to the head revision.
 
+use std::collections::HashSet;
 use std::path::{Component, Path};
+use std::sync::Mutex;
 
 use crate::context::{ContextLine, FileContext};
 use crate::llm::openai::ToolDef;
@@ -21,6 +23,11 @@ const TOOL_RESULT_CAP: usize = 48 * 1024;
 /// Blobs larger than this are refused outright (memory guard); the
 /// per-file output cap is far smaller anyway.
 const BLOB_SIZE_CAP: u64 = 4 * 1024 * 1024;
+/// Maximum distinct base-revision files served per agent run. Paths
+/// beyond the cap are answered inline and do not extend the evidence
+/// channel; this bounds both the tool-result size and the evidence
+/// re-verification cost at synthesis time.
+pub(crate) const MAX_SERVED_FILES: usize = 16;
 
 /// A git tree pinned to the review's base revision, opened once per
 /// review. All reads go through libgit2 objects; the filesystem is
@@ -31,6 +38,12 @@ pub(crate) struct BaseTree {
     /// "HEAD" (local reviews) or the base SHA (pull requests); used in
     /// diagnostics.
     label: String,
+    /// Files already served this run. A repeat request is answered
+    /// inline without touching the git object store or the evidence
+    /// channel again.
+    served_paths: Mutex<HashSet<String>>,
+    /// Distinct files served so far; capped at [`MAX_SERVED_FILES`].
+    served_count: Mutex<usize>,
 }
 
 impl BaseTree {
@@ -72,6 +85,8 @@ impl BaseTree {
                     tree_oid,
                     repo,
                     label: "HEAD".to_owned(),
+                    served_paths: Mutex::new(HashSet::new()),
+                    served_count: Mutex::new(0),
                 })
             }
             crate::ReviewMode::PullRequest { base, .. } => {
@@ -91,6 +106,8 @@ impl BaseTree {
                     tree_oid,
                     repo,
                     label: base.clone(),
+                    served_paths: Mutex::new(HashSet::new()),
+                    served_count: Mutex::new(0),
                 })
             }
         }
@@ -121,6 +138,22 @@ impl BaseTree {
             if out.len() > TOOL_RESULT_CAP {
                 out.push_str(&format!(
                     "\n[{requested}]: omitted: tool result cap reached\n"
+                ));
+                continue;
+            }
+            if let Ok(served_paths) = self.served_paths.lock()
+                && served_paths.contains(requested)
+            {
+                out.push_str(&format!(
+                    "\n[{requested}]: already served earlier in this review; reuse it instead of re-reading\n"
+                ));
+                continue;
+            }
+            if let Ok(served_count) = self.served_count.lock()
+                && *served_count >= MAX_SERVED_FILES
+            {
+                out.push_str(&format!(
+                    "\n[{requested}]: skipped: per-agent file cap ({MAX_SERVED_FILES} distinct files) reached\n"
                 ));
                 continue;
             }
@@ -240,6 +273,12 @@ impl BaseTree {
                 line: index as u32 + 1,
                 text: line.to_owned(),
             });
+        }
+        if let Ok(mut served_paths) = self.served_paths.lock() {
+            served_paths.insert(requested.to_owned());
+        }
+        if let Ok(mut served_count) = self.served_count.lock() {
+            *served_count += 1;
         }
         served.push(file_context);
     }

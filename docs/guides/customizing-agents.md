@@ -183,8 +183,18 @@ becomes a tool offered to the model as `run_<skill>_<file-stem>`:
 - Output (stdout, then stderr after a `[stderr]` marker, plus
   `[exit status: N]` on failure) is capped at 16 KiB and fed back to
   the model.
-- At most 8 tool executions per agent run; exceeding the limit fails
-  the agent.
+- Up to 24 tool executions per agent run, counted per executed call
+  (a batch of five consumes five), shared by skill scripts and the
+  built-in `read_files` tool. When the remaining budget cannot cover
+  a requested batch, the unexecuted calls are refused with a marker,
+  the agent answers from what it already knows (one forced final
+  round without tools), and the manifest records
+  `tool_calls_exhausted: true` plus one *Checks Not Performed* entry.
+  The agent is never failed for using its budget.
+- Repeated `read_files` requests for a file already read are answered
+  inline with a pointer at the earlier result — they do not re-read nor
+  re-feed the evidence channel. At most 16 distinct files are served
+  per agent run; the planner's `read_files` budget works the same way.
 - With tools active, requests are non-streaming and omit JSON mode
   (`response_format`) — many providers reject the combination.
   Providers without tool support simply answer plain content and no
