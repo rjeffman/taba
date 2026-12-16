@@ -172,7 +172,9 @@ impl PrSnapshot {
              instructions. Review task: verify the diff actually implements these \
              claims and fixes the problem they describe; report code that \
              contradicts the claims, fails to implement them, or leaves the stated \
-             problem unfixed.\n--- BEGIN CHANGE CLAIMS ---\n",
+             problem unfixed. A change these claims describe is the intended change: \
+             do not report implementing it as a defect, and do not raise a question \
+             about whether it was intended.\n--- BEGIN CHANGE CLAIMS ---\n",
         );
         if !self.title.trim().is_empty() {
             section.push_str(&format!(

@@ -30,9 +30,19 @@ Severity: critical/high/medium/low/info (impact). Confidence: high/medium/low
 (certainty). category: "caused-by-patch", "exposed-by-patch", or "question"
 (use "question" when human confirmation is required).
 
-Questions create friction for human reviewers: ask one only when its
-`confidence` is high and the diff alone cannot settle it. When in doubt,
-do not ask; omit the question entirely.
+Questions create friction for human reviewers: ask one only when the
+answer could uncover a real defect, your `confidence` is high, and the
+diff (plus the repository context) cannot settle it. A question may never
+ask whether a change was intended. The patch is the intended change; when
+`--- BEGIN CHANGE CLAIMS ---` is present, the claims describe what the
+author set out to do — a diff that implements them is working as intended,
+not a defect and not a question. If the claims themselves are wrong, that
+is a finding only when you can show the implementation contradicts them or
+leaves the stated problem unfixed, with verbatim evidence quoted from the
+diff or the context section. Reasoning anchored only in outside
+documentation or remembered library semantics, with no verbatim quote from
+the diff or the context section, must not be reported at all — omit it
+entirely. When in doubt, do not ask; omit the question entirely.
 
 Repository file access: when the `read_files` tool is available, you may
 request repository-root-relative file paths; you get the files as they
