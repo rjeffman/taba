@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use git2::Repository;
 use ratatui::style::Color;
 use reviewer::{
-    self, Config as ReviewerConfig, Finding, Question, ReviewEvent, ReviewRequest, Severity,
+    self, Config as ReviewerConfig, Finding, Question, ReviewEvent, ReviewRequest, Severity, agents,
 };
 
 use crate::{App, Modal, Pane, PrData, provider::ProviderSpec};
@@ -122,6 +122,9 @@ pub struct ReviewState {
     agent_round_done: BTreeMap<String, ()>,
     /// Agents enabled for this review (disabled angles are hidden).
     enabled_agents: Vec<String>,
+    /// Whether the reviewed pull request carries existing review
+    /// comments; gates the comment-evaluation agent in the monitor.
+    has_review_comments: bool,
     /// Scope size reported by `ReviewEvent::Started`.
     scope_files: usize,
     scope_hunks: usize,
@@ -192,6 +195,7 @@ impl ReviewState {
         self.preparation_start = None;
         self.preflight_done.clear();
         self.enabled_agents = enabled_agents;
+        self.has_review_comments = false;
         self.scope_files = 0;
         self.scope_hunks = 0;
         self.context_running = false;
@@ -565,6 +569,9 @@ impl ReviewState {
         for def in reviewer::registry()
             .into_iter()
             .filter(|def| self.agent_enabled(def.id))
+            // An agent that cannot run in this review never shows as
+            // queued: comment-evaluation needs a PR with comments.
+            .filter(|def| def.id != agents::COMMENT_EVALUATION_ID || self.has_review_comments)
         {
             let line = if let Some(progress) = self.agent_counts.get(def.id) {
                 if let (Some(prompt), Some(completion)) =
@@ -575,7 +582,7 @@ impl ReviewState {
                     any_tokens = true;
                 }
                 format!(
-                    "✓ {:<15} {:>2} finding(s) · {} question(s){}{}",
+                    "✓ {:<18} {:>2} finding(s) · {} question(s){}{}",
                     def.id,
                     progress.findings,
                     progress.questions,
@@ -587,7 +594,7 @@ impl ReviewState {
                     .agent_starts
                     .get(def.id)
                     .map_or(0, |started| started.elapsed().as_secs());
-                let mut line = format!("● {:<15} running… {running}s", def.id);
+                let mut line = format!("● {:<18} running… {running}s", def.id);
                 let label = if self.agent_round_done.contains_key(def.id) {
                     "  · checking output…".to_owned()
                 } else if let Some(stream) = self.streaming_label(def.id) {
@@ -607,7 +614,7 @@ impl ReviewState {
                 }
                 line
             } else {
-                format!("○ {:<15} queued", def.id)
+                format!("○ {:<18} queued", def.id)
             };
             out.push_str(&line);
             out.push('\n');
@@ -616,7 +623,7 @@ impl ReviewState {
             let running = self
                 .synthesis_started_at
                 .map_or(0, |started| started.elapsed().as_secs());
-            let mut line = format!("● synthesizer     running… {running}s");
+            let mut line = format!("● synthesizer      running… {running}s");
             let label = if self.agent_round_done.contains_key(SYNTHESIZER_KEY) {
                 "  · checking output…".to_owned()
             } else if let Some(stream) = self.streaming_label(SYNTHESIZER_KEY) {
@@ -634,10 +641,10 @@ impl ReviewState {
             line.push('\n');
             line
         } else if self.status == ReviewStatus::Running {
-            "○ synthesizer     queued\n".to_owned()
+            "○ synthesizer      queued\n".to_owned()
         } else {
             format!(
-                "✓ synthesizer     done{}{}\n",
+                "✓ synthesizer      done{}{}\n",
                 format_tokens(&self.synthesis_progress),
                 format_latency(&self.synthesis_progress)
             )
@@ -655,7 +662,7 @@ impl ReviewState {
             let running = self
                 .dedup_started_at
                 .map_or(0, |started| started.elapsed().as_secs());
-            let mut line = format!("● deduplicator    running… {running}s");
+            let mut line = format!("● deduplicator     running… {running}s");
             let label = if self.agent_round_done.contains_key(DEDUPLICATOR_KEY) {
                 "  · checking output…".to_owned()
             } else if let Some(stream) = self.streaming_label(DEDUPLICATOR_KEY) {
@@ -673,10 +680,10 @@ impl ReviewState {
             line.push('\n');
             line
         } else if self.status == ReviewStatus::Running {
-            "○ deduplicator    queued\n".to_owned()
+            "○ deduplicator     queued\n".to_owned()
         } else {
             format!(
-                "✓ deduplicator    done{}{}\n",
+                "✓ deduplicator     done{}{}\n",
                 format_tokens(&self.dedup_progress),
                 format_latency(&self.dedup_progress)
             )
@@ -854,11 +861,19 @@ impl ReviewState {
     /// Number of agent angles running in this review (disabled angles
     /// are not counted).
     fn total_agents(&self) -> usize {
-        if self.enabled_agents.is_empty() {
-            reviewer::registry().len()
+        let counted = if self.enabled_agents.is_empty() {
+            reviewer::registry()
+                .into_iter()
+                .map(|def| def.id.to_owned())
+                .collect::<Vec<_>>()
         } else {
-            self.enabled_agents.len()
-        }
+            self.enabled_agents.clone()
+        };
+        // An agent that cannot run in this review is never counted.
+        counted
+            .iter()
+            .filter(|id| id.as_str() != agents::COMMENT_EVALUATION_ID || self.has_review_comments)
+            .count()
     }
 
     /// Whether an agent angle runs in this review: angles disabled
@@ -997,10 +1012,11 @@ impl ReviewState {
                             finding.title
                         ));
                         out.push_str(&format!(
-                            "     {}:{} · confidence {} · sources: {}\n",
+                            "     {}:{} · confidence {}{} · sources: {}\n",
                             finding.file,
                             finding.line,
                             finding.confidence,
+                            verdict_suffix(finding.comment_verdict),
                             finding.sources.join(", ")
                         ));
                     }
@@ -1013,8 +1029,9 @@ impl ReviewState {
                         if let Some(file) = &question.file {
                             let line = question.line.map(|l| format!(":{l}")).unwrap_or_default();
                             out.push_str(&format!(
-                                "     {file}{line} · confidence {}\n",
-                                question.confidence
+                                "     {file}{line} · confidence {}{}\n",
+                                question.confidence,
+                                verdict_suffix(question.comment_verdict)
                             ));
                         }
                     }
@@ -1154,6 +1171,12 @@ impl ReviewState {
                 if let Some(recommendation) = &finding.recommendation {
                     out.push_str(&format!("\nRecommendation\n{recommendation}\n"));
                 }
+                if let Some(verdict) = finding.comment_verdict {
+                    out.push_str(&format!("\nVerdict\n{}\n", verdict.as_str()));
+                }
+                if let Some(url) = &finding.comment_url {
+                    out.push_str(&format!("\nComment\n{url}\n"));
+                }
                 out.push_str(&format!("\nSources: {}\n", finding.sources.join(", ")));
                 if let Some(patch) = &finding.patch {
                     out.push_str("\nPatch\n");
@@ -1172,6 +1195,12 @@ impl ReviewState {
                 out.push_str(&format!("\nQuestion\n{}\n", question.problem));
                 if let Some(rationale) = &question.rationale {
                     out.push_str(&format!("\nRationale\n{rationale}\n"));
+                }
+                if let Some(verdict) = question.comment_verdict {
+                    out.push_str(&format!("\nVerdict\n{}\n", verdict.as_str()));
+                }
+                if let Some(url) = &question.comment_url {
+                    out.push_str(&format!("\nComment\n{url}\n"));
                 }
             }
         }
@@ -1208,6 +1237,14 @@ pub(crate) struct SelectionGeometry {
     pub(crate) block_height: usize,
     /// Total wrapped height of the modal content.
     pub(crate) total: usize,
+}
+
+/// List-row suffix showing a comment item's verdict inline, so the
+/// results modal shows it without opening the detail view.
+fn verdict_suffix(verdict: Option<reviewer::CommentVerdict>) -> String {
+    verdict.map_or_else(String::new, |verdict| {
+        format!(" · verdict {}", verdict.as_str())
+    })
 }
 
 pub fn severity_color(severity: Severity) -> Color {
@@ -1846,9 +1883,14 @@ impl App {
             previous: previous_report.clone(),
         };
 
+        let has_review_comments = self
+            .pr
+            .as_ref()
+            .is_some_and(|pr| !pr.review_comments.is_empty());
         let (sender, receiver) = std::sync::mpsc::channel();
         self.review
             .begin(scope.clone(), enabled_agents, cache_key, receiver);
+        self.review.has_review_comments = has_review_comments;
         self.review.previous_report = previous_report;
         self.review.diagnostic_context = Some(self.diagnostic_context(
             repo,

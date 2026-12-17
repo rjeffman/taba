@@ -44,6 +44,8 @@ fn valid_finding_passes_schema() {
         impact: "i".into(),
         evidence: "return left - right;".into(),
         recommendation: "r".into(),
+        verdict: None,
+        comment_id: None,
     };
     match validate_finding(&raw) {
         Validated::Confirmed { severity, .. } => assert_eq!(severity, Severity::High),
@@ -66,6 +68,8 @@ fn bad_enums_and_fields_are_invalid() {
         impact: "i".into(),
         evidence: " ".into(),
         recommendation: "r".into(),
+        verdict: None,
+        comment_id: None,
     };
     let err = match validate_finding(&raw) {
         Validated::Invalid(err) => err,
@@ -163,4 +167,64 @@ fn line_check_respects_hunk_ranges() {
     assert_eq!(line_in_diff(2, &files, "src/example.c"), Some(true));
     assert_eq!(line_in_diff(99, &files, "src/example.c"), Some(false));
     assert_eq!(line_in_diff(2, &files, "not/a/file.c"), None);
+}
+
+#[test]
+fn missing_text_fields_parse_and_fail_validation_not_deserialization() {
+    // Regression: `problem`/`impact` used to be required wire fields, so
+    // a terse comment verdict failed to deserialize and killed the agent
+    // outright (no repair round could fix it).
+    let reply = r#"{"agent":"comment-evaluation","findings":[{"title":"t","severity":"high","confidence":"high","file":"f","line":1,"category":"caused-by-patch","verdict":"accept","comment_id":101,"rationale":"r","evidence":"e"}]}"#;
+    let parsed = parse_reply(reply).expect("missing problem/impact must still parse");
+    let err = match validate_finding(&parsed.findings[0]) {
+        Validated::Invalid(err) => err,
+        other => panic!("expected invalid, got {other:?}"),
+    };
+    assert!(err.contains("problem is empty"), "{err}");
+}
+
+#[test]
+fn explicit_null_fields_are_defaults_not_deserialization_failures() {
+    // Regression: `#[serde(default)]` covers an absent key, not an
+    // explicit `null`. A model that emits `"rationale": null` for an
+    // accept verdict used to kill the agent with
+    // "invalid type: null, expected a string".
+    let reply = r#"{"agent":"comment-evaluation","findings":[{"title":"t","severity":"high","confidence":"high","file":"f","line":1,"category":"caused-by-patch","verdict":"accept","comment_id":101,"rationale":null,"problem":null,"impact":null,"evidence":null,"recommendation":null,"reproducer":null,"reproducer_extra":null}]}"#;
+    let parsed = parse_reply(reply).expect("null string fields must parse as empty");
+    let raw = &parsed.findings[0];
+    assert_eq!(raw.rationale, "");
+    assert_eq!(raw.problem, "");
+    assert_eq!(raw.impact, "");
+    assert_eq!(raw.evidence, "");
+    assert_eq!(raw.recommendation, "");
+    assert_eq!(raw.reproducer, None);
+    assert_eq!(raw.comment_id, Some(101));
+    assert_eq!(raw.verdict.as_deref(), Some("accept"));
+}
+
+#[test]
+fn null_collections_and_scalars_parse_as_empty() {
+    let parsed = parse_reply(r#"{"agent":null,"findings":null}"#)
+        .expect("null collection fields must parse as empty");
+    assert!(parsed.findings.is_empty());
+    assert_eq!(parsed.agent, None);
+
+    let parsed = parse_reply(
+        r#"{"agent":null,"findings":[{"title":null,"severity":null,"confidence":null,"file":null,"category":null,"rationale":null,"problem":null,"impact":null,"evidence":null,"recommendation":null}]}"#,
+    )
+    .expect("every null required field must parse");
+    assert_eq!(parsed.findings.len(), 1);
+    assert!(matches!(
+        validate_finding(&parsed.findings[0]),
+        Validated::Invalid(_)
+    ));
+}
+
+#[test]
+fn commented_id_accepts_a_numeric_string() {
+    let parsed = parse_reply(
+        r#"{"agent":"comment-evaluation","findings":[{"title":"t","severity":"high","confidence":"high","file":"f","line":1,"category":"question","verdict":"reject","comment_id":"101","rationale":"r","problem":"p","impact":"i","evidence":"e"}]}"#,
+    )
+    .expect("quoted comment id must parse");
+    assert_eq!(parsed.findings[0].comment_id, Some(101));
 }

@@ -192,7 +192,7 @@ in [`docs/guides/headless-cli.md`](docs/guides/headless-cli.md);
 
 ## Customizing the reviewing agents
 
-Each of the six specialist agents is tuned with an
+Each of the seven specialist agents is tuned with an
 `[agents.<id>]` table in `reviewer.toml`:
 
 ```toml

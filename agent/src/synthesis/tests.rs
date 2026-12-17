@@ -23,6 +23,8 @@ fn finding(
         recommendation: Some("r".to_owned()),
         sources: vec![source.to_owned()],
         patch: None,
+        comment_verdict: None,
+        comment_url: None,
     }
 }
 

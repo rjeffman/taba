@@ -121,6 +121,48 @@ impl FindingCategory {
     }
 }
 
+/// The comment-evaluation agent's verdict on one pre-existing PR
+/// review comment. `Accept` items ship as findings; `Reject`,
+/// `Addressed`, and `Undecided` items ship as questions (all three
+/// require a rationale). `Addressed` is for a comment this patch has
+/// already fixed — it is not a rejection: the comment was right, and
+/// the code now reflects it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CommentVerdict {
+    Accept,
+    Reject,
+    Addressed,
+    Undecided,
+}
+
+impl CommentVerdict {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CommentVerdict::Accept => "accept",
+            CommentVerdict::Reject => "reject",
+            CommentVerdict::Addressed => "addressed",
+            CommentVerdict::Undecided => "undecided",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "accept" => Some(CommentVerdict::Accept),
+            "reject" => Some(CommentVerdict::Reject),
+            "addressed" => Some(CommentVerdict::Addressed),
+            "undecided" => Some(CommentVerdict::Undecided),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for CommentVerdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// One confirmed finding, per the finding contract.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
@@ -152,6 +194,14 @@ pub struct Finding {
     /// findings.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub patch: Option<String>,
+    /// Set only for items the comment-evaluation agent produced (the
+    /// engine stamps it, never the model); the item came from a
+    /// pre-existing PR review comment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment_verdict: Option<CommentVerdict>,
+    /// Permalink to that review comment, attached by the engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment_url: Option<String>,
 }
 
 impl Finding {
@@ -242,6 +292,13 @@ pub struct Question {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rationale: Option<String>,
     pub problem: String,
+    /// Set only for comment-evaluation items (engine-stamped): the
+    /// verdict on the pre-existing review comment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment_verdict: Option<CommentVerdict>,
+    /// Permalink to that review comment, attached by the engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment_url: Option<String>,
 }
 
 /// Aggregate LLM usage for one model across all agents that used it.
@@ -390,6 +447,12 @@ impl Report {
                 out.push_str(&format!("- Line: {}\n", finding.line));
                 out.push_str(&format!("- Confidence: {}\n", finding.confidence));
                 out.push_str(&format!("- Category: {}\n", finding.category.as_str()));
+                if let Some(verdict) = finding.comment_verdict {
+                    out.push_str(&format!("- Verdict: {}\n", verdict.as_str()));
+                }
+                if let Some(url) = &finding.comment_url {
+                    out.push_str(&format!("- Link: {url}\n"));
+                }
                 out.push_str(&format!("- Problem: {}\n", finding.problem));
                 out.push_str(&format!("- Impact: {}\n", finding.impact));
                 out.push_str(&format!("- Evidence: {}\n", finding.evidence));
@@ -420,6 +483,12 @@ impl Report {
                     out.push_str(&format!("  - File: `{file}` line {line}\n"));
                 }
                 out.push_str(&format!("  - Confidence: {}\n", question.confidence));
+                if let Some(verdict) = question.comment_verdict {
+                    out.push_str(&format!("  - Verdict: {}\n", verdict.as_str()));
+                }
+                if let Some(url) = &question.comment_url {
+                    out.push_str(&format!("  - Link: {url}\n"));
+                }
                 out.push_str(&format!("  - {}\n", question.problem));
                 if let Some(rationale) = &question.rationale {
                     out.push_str(&format!("  - Rationale: {rationale}\n"));

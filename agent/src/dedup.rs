@@ -28,12 +28,14 @@ pub(crate) struct DedupOutcome {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawDedupResult {
+    #[serde(default, deserialize_with = "validate::null_as_default")]
     groups: Vec<RawGroup>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawGroup {
+    #[serde(default, deserialize_with = "validate::null_as_default")]
     items: Vec<String>,
 }
 
@@ -288,6 +290,10 @@ fn merge_finding_with_previous(current: Finding, previous: &Finding) -> Finding 
             .or_else(|| current.recommendation.clone()),
         sources,
         patch: None,
+        // A comment item merged with its cached previous entry keeps the
+        // permalink and verdict, so re-reviews never lose the link.
+        comment_verdict: current.comment_verdict.or(previous.comment_verdict),
+        comment_url: current.comment_url.or_else(|| previous.comment_url.clone()),
     }
 }
 
@@ -304,6 +310,8 @@ fn merge_question_with_previous(current: Question, previous: &Question) -> Quest
         confidence: max_confidence(current.confidence, previous.confidence),
         rationale,
         problem: non_empty(previous.problem.clone()).unwrap_or(current.problem.clone()),
+        comment_verdict: current.comment_verdict.or(previous.comment_verdict),
+        comment_url: current.comment_url.or_else(|| previous.comment_url.clone()),
     }
 }
 
@@ -401,6 +409,8 @@ fn finalize_dedup(
                 recommendation: None,
                 sources: Vec::new(),
                 patch: None,
+                comment_verdict: None,
+                comment_url: None,
             },
         )
     };
@@ -414,6 +424,8 @@ fn finalize_dedup(
                 confidence: Confidence::Low,
                 rationale: None,
                 problem: String::new(),
+                comment_verdict: None,
+                comment_url: None,
             },
         )
     };

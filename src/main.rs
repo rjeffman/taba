@@ -385,6 +385,9 @@ struct PrReviewComment {
     body: String,
     author: String,
     created_at: String,
+    /// Permalink to the comment on the provider's web UI; always set
+    /// (the API's `html_url` when present, else a constructed anchor).
+    url: String,
 }
 
 struct PrData {
@@ -533,6 +536,7 @@ struct GithubReviewComment {
     created_at: String,
     commit_id: Option<String>,
     original_commit_id: Option<String>,
+    html_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -637,6 +641,7 @@ struct FjReviewComment {
     created_at: String,
     commit_id: Option<String>,
     original_commit_id: Option<String>,
+    html_url: Option<String>,
 }
 
 struct App {
@@ -1238,6 +1243,12 @@ impl App {
                     if let Some(recommendation) = &finding.recommendation {
                         message.push_str(&format!("    Recommendation: {recommendation}\n"));
                     }
+                    if let Some(verdict) = finding.comment_verdict {
+                        message.push_str(&format!("    Verdict: {}\n", verdict.as_str()));
+                    }
+                    if let Some(url) = &finding.comment_url {
+                        message.push_str(&format!("    Comment: {url}\n"));
+                    }
                 }
                 review::Entry::Question(question) => {
                     message.push_str(&format!("🤖 [question] {}\n", question.title));
@@ -1245,6 +1256,12 @@ impl App {
                     message.push_str(&format!("    Confidence: {}\n", question.confidence));
                     if let Some(rationale) = &question.rationale {
                         message.push_str(&format!("    Rationale: {rationale}\n"));
+                    }
+                    if let Some(verdict) = question.comment_verdict {
+                        message.push_str(&format!("    Verdict: {}\n", verdict.as_str()));
+                    }
+                    if let Some(url) = &question.comment_url {
+                        message.push_str(&format!("    Comment: {url}\n"));
                     }
                 }
             }
@@ -2874,6 +2891,15 @@ fn fetch_pr_data_github(spec: &PrSpec, token: Option<&str>) -> Result<PrData> {
             .map(|label| (label.name, label.color)),
     );
 
+    // The PR's web URL, reused for the comment permalinks and the
+    // snapshot's `url`.
+    let provider_kind = provider.kind.clone();
+    let pr_url = pull.html_url.clone().unwrap_or_else(|| {
+        format!(
+            "{}/{}/{}/pull/{}",
+            provider.url, spec.owner, spec.repository, spec.number
+        )
+    });
     let mut comments = HashMap::<String, Vec<PrCommentAnchor>>::new();
     let mut review_comments = HashMap::<String, Vec<PrReviewComment>>::new();
     let mut review_comment_counts = HashMap::<String, usize>::new();
@@ -2919,6 +2945,9 @@ fn fetch_pr_data_github(spec: &PrSpec, token: Option<&str>) -> Result<PrData> {
                             .map_or_else(|| "Unknown reviewer".to_owned(), |user| user.login),
                     ),
                     created_at: sanitize_terminal_text(&comment.created_at),
+                    url: sanitize_terminal_text(&comment.html_url.unwrap_or_else(|| {
+                        provider::comment_fallback_url(&pr_url, comment.id, provider_kind.clone())
+                    })),
                 });
         }
         if page_len < 100 {
@@ -2948,12 +2977,7 @@ fn fetch_pr_data_github(spec: &PrSpec, token: Option<&str>) -> Result<PrData> {
             .and_then(|date| date.get(..10))
             .unwrap_or("unknown")
             .to_owned(),
-        url: pull.html_url.unwrap_or_else(|| {
-            format!(
-                "{}/{}/{}/pull/{}",
-                provider.url, spec.owner, spec.repository, spec.number
-            )
-        }),
+        url: pr_url,
         commits,
         files,
         labels,
@@ -3029,10 +3053,18 @@ fn fetch_pr_data_forgejo(spec: &PrSpec, token: Option<&str>) -> Result<PrData> {
             .map(|label| (label.name, label.color)),
     );
 
+    // The PR's web URL, reused for the comment permalinks and the
+    // snapshot's `url`.
+    let pr_url = parts.html_url.clone().unwrap_or_else(|| {
+        format!(
+            "{}/{}/{}/pulls/{}",
+            provider.url, spec.owner, spec.repository, spec.number
+        )
+    });
     // Review comments: Forgejo has no flat pull-request comments
     // endpoint; comments live on individual reviews. List the reviews,
     // then fetch the comments of every review that carries any.
-    let comment_maps = fetch_forgejo_review_comments(provider, &client, &base_url, spec)?;
+    let comment_maps = fetch_forgejo_review_comments(provider, &client, &base_url, spec, &pr_url)?;
 
     Ok(forgejo_pr_data(
         ForgejoFetched {
@@ -3041,6 +3073,7 @@ fn fetch_pr_data_forgejo(spec: &PrSpec, token: Option<&str>) -> Result<PrData> {
             files,
             labels,
             comment_maps,
+            pr_url,
         },
         client,
         spec,
@@ -3061,6 +3094,7 @@ fn fetch_forgejo_review_comments(
     client: &reqwest::blocking::Client,
     base_url: &str,
     spec: &PrSpec,
+    pr_url: &str,
 ) -> Result<CommentMaps> {
     let mut comments = HashMap::<String, Vec<PrCommentAnchor>>::new();
     let mut review_comments = HashMap::<String, Vec<PrReviewComment>>::new();
@@ -3087,6 +3121,8 @@ fn fetch_forgejo_review_comments(
                 &mut review_comments,
                 &mut review_comment_counts,
             ),
+            pr_url,
+            &provider.kind,
         );
     }
     Ok(CommentMaps {
@@ -3103,6 +3139,9 @@ struct ForgejoFetched {
     files: Vec<PrFile>,
     labels: Vec<PrLabel>,
     comment_maps: CommentMaps,
+    /// The pull request's web URL: the snapshot's `url` and the base
+    /// for comment permalinks.
+    pr_url: String,
 }
 
 /// Assemble the Forgejo [`PrData`]; the only provider-specific part
@@ -3130,8 +3169,8 @@ fn forgejo_pr_data(
         files,
         labels,
         comment_maps,
+        pr_url,
     } = fetched;
-    let provider = &spec.provider;
     PrData {
         owner: spec.owner.clone(),
         repository: spec.repository.clone(),
@@ -3149,12 +3188,7 @@ fn forgejo_pr_data(
             .and_then(|date| date.get(..10))
             .unwrap_or("unknown")
             .to_owned(),
-        url: pull.html_url.unwrap_or_else(|| {
-            format!(
-                "{}/{}/{}/pulls/{}",
-                provider.url, spec.owner, spec.repository, spec.number
-            )
-        }),
+        url: pr_url,
         commits,
         files,
         labels,
@@ -3184,7 +3218,12 @@ fn comment_sinks<'a>(
     }
 }
 
-fn absorb_forgejo_review_comments(list: Vec<FjReviewComment>, sinks: &mut CommentSinks<'_>) {
+fn absorb_forgejo_review_comments(
+    list: Vec<FjReviewComment>,
+    sinks: &mut CommentSinks<'_>,
+    pr_url: &str,
+    kind: &provider::ProviderKind,
+) {
     for comment in list {
         if let Some(commit_id) = comment
             .commit_id
@@ -3224,6 +3263,9 @@ fn absorb_forgejo_review_comments(list: Vec<FjReviewComment>, sinks: &mut Commen
                         .map_or_else(|| "Unknown reviewer".to_owned(), |user| user.login),
                 ),
                 created_at: sanitize_terminal_text(&comment.created_at),
+                url: sanitize_terminal_text(&comment.html_url.unwrap_or_else(|| {
+                    provider::comment_fallback_url(pr_url, comment.id, kind.clone())
+                })),
             });
     }
 }
@@ -3251,13 +3293,15 @@ fn forgejo_files(
 /// Map fetched PR data to the reviewer's [`reviewer::PrSnapshot`].
 /// All text was sanitized at fetch time; no truncation here — the
 /// claims renderer owns the caps. Review threads are flattened and
-/// sorted by path so the serialized JSON is deterministic.
+/// sorted by `(path, id)` so the serialized JSON is deterministic and
+/// the comment-evaluation agent's ids and links are stable.
 pub(crate) fn pr_snapshot(pr: &PrData) -> reviewer::PrSnapshot {
     let mut review_threads: Vec<reviewer::PrReviewComment> = pr
         .review_comments
         .iter()
         .flat_map(|(path, comments)| {
             comments.iter().map(|comment| reviewer::PrReviewComment {
+                id: comment.id,
                 path: path.clone(),
                 line: comment.line,
                 side: match comment.side {
@@ -3268,10 +3312,11 @@ pub(crate) fn pr_snapshot(pr: &PrData) -> reviewer::PrSnapshot {
                 author: comment.author.clone(),
                 created_at: comment.created_at.clone(),
                 in_reply_to: comment.in_reply_to_id,
+                url: comment.url.clone(),
             })
         })
         .collect();
-    review_threads.sort_by(|a, b| a.path.cmp(&b.path));
+    review_threads.sort_by(|a, b| a.path.cmp(&b.path).then(a.id.cmp(&b.id)));
     reviewer::PrSnapshot {
         number: pr.number,
         title: pr.title.clone(),

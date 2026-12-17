@@ -2,45 +2,94 @@
 //! evidence matching. Nothing an LLM returns is trusted until it passes
 //! here.
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use crate::diff::FileDiff;
 use crate::report::{Confidence, FindingCategory, Severity};
 
+/// Treat an explicit `null` as the type's default. Models emit
+/// `"field": null` to mean "nothing to say", which `#[serde(default)]`
+/// does not cover — it only handles an *absent* key — so a plain
+/// `String` or `Vec` field would fail to deserialize and kill the agent
+/// before the repair round could help.
+pub fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Raw sub-agent reply after JSON extraction.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RawSubAgentResult {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub agent: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub findings: Vec<RawFinding>,
 }
 
+/// One raw finding. Every field defaults when absent so a missing key
+/// is a *validation* error the repair round can fix, not a deserialize
+/// failure that kills the agent outright.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RawFinding {
+    #[serde(default, deserialize_with = "null_as_default")]
     pub title: String,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub severity: String,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub confidence: String,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub file: String,
+    #[serde(default)]
     pub line: serde_json::Value,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub category: String,
     /// Why flagged: reasoning from evidence to conclusion. Optional on
     /// the wire — the prompt requests it, but a provider that cannot
     /// emit it (e.g. guided decoding with a fixed schema) must not
     /// fail the review.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub rationale: String,
     /// How to reproduce/demonstrate the issue. Optional.
     #[serde(default)]
     pub reproducer: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub problem: String,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub impact: String,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub evidence: String,
     /// How to fix the issue. Optional on the wire — the prompt
     /// requests it, but a provider that cannot emit it (e.g. guided
     /// decoding with a fixed schema) must not fail the review.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub recommendation: String,
+    /// comment-evaluation only: the verdict on the cited comment.
+    /// Ignored by every other agent.
+    #[serde(default)]
+    pub verdict: Option<String>,
+    /// comment-evaluation only: the id of the reviewed comment. Accepts
+    /// a quoted id (`"101"`) because models echo the bracketed
+    /// `[comment id=101]` form; anything unparseable is `None`, which
+    /// validation reports repairably.
+    #[serde(default, deserialize_with = "lenient_comment_id")]
+    pub comment_id: Option<u64>,
+}
+
+/// Parse a comment id from a number or a numeric string; anything else
+/// is `None` (validation then reports the missing id, repairably).
+fn lenient_comment_id<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(serde_json::Value::Number(number)) => number.as_u64(),
+        Some(serde_json::Value::String(text)) => text.trim().parse().ok(),
+        _ => None,
+    })
 }
 
 /// Extract the JSON object from a model reply: strips Markdown code

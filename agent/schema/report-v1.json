@@ -17,6 +17,7 @@
     "severity": { "enum": ["critical", "high", "medium", "low", "info"] },
     "confidence": { "enum": ["high", "medium", "low"] },
     "category": { "enum": ["caused-by-patch", "exposed-by-patch"] },
+    "comment_verdict": { "enum": ["accept", "reject", "addressed", "undecided"] },
     "finding": {
       "type": "object",
       "required": [
@@ -36,7 +37,9 @@
         "impact": { "type": "string" },
         "evidence": { "type": "string" },
         "recommendation": { "type": "string" },
-        "sources": { "type": "array", "items": { "type": "string" }, "uniqueItems": true }
+        "sources": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+        "comment_verdict": { "$ref": "#/definitions/comment_verdict" },
+        "comment_url": { "type": "string" }
       }
     },
     "question": {
@@ -48,7 +51,9 @@
         "line": { "type": ["integer", "null"], "minimum": 1 },
         "confidence": { "$ref": "#/definitions/confidence" },
         "rationale": { "type": ["string", "null"] },
-        "problem": { "type": "string" }
+        "problem": { "type": "string" },
+        "comment_verdict": { "$ref": "#/definitions/comment_verdict" },
+        "comment_url": { "type": "string" }
       }
     },
     "metadata": {

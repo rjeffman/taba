@@ -1,7 +1,7 @@
 # Customizing agents
 
 How to tune, filter, and replace taba's review agents. The review
-engine ships six built-in specialist agents; configuration selects,
+engine ships seven built-in specialist agents; configuration selects,
 tunes, and can entirely replace each one. All configuration lives in
 `reviewer.toml` (see `docs/reviewer.toml.example` for a commented
 reference). Every specialist that runs can also read files as they
@@ -27,19 +27,24 @@ agents in that order, and agents run concurrently up to
 | `api-compat` | breaking signature changes, renamed/removed public items, serialization format changes, configuration or CLI contract changes | 10 | `agent/prompts/api-compat.md` |
 | `performance` | algorithmic complexity regressions, hot-path allocation/copying, N+1 I/O or query patterns, unbounded growth | 10 | `agent/prompts/performance.md` |
 | `maintainability` | dead code added by the patch, introduced duplication, misleading names, swallowed errors | 10 | `agent/prompts/maintainability.md` |
+| `comment-evaluation` | evaluates the PR's **existing review comments** (verdict per comment: accept/reject/addressed/undecided, with a mandatory rationale for reject/addressed/undecided); **PR reviews only**, and only when the PR has comments | 10 | `agent/prompts/comment-evaluation.md` |
 
-A seventh model call, the synthesizer, orders and summarizes the
+The `comment-evaluation` agent runs only for pull-request reviews that
+carry at least one existing review comment; local and `--patch`
+reviews never see comments and never run it, and a comment-free PR
+does not spend a model call on it. Accepted comments become findings
+(titled `[comment] …`, with the comment's permalink); rejected,
+addressed, and undecided ones become questions that bypass
+`limits.min_question_confidence`, so every comment always gets a
+verdict in the report. An accepted comment whose evidence cannot be
+verified against the diff ships as an (unverified) question instead.
+
+An eighth model call, the synthesizer, orders and summarizes the
 specialists' findings (it does not merge duplicates); it has no
 `[agents.<id>]` entry and is configured via `[roles]`/`provider`
 only.
 
-A ninth model call, the deduplicator, groups same-defect findings
-(across agents and, on re-run, against the cached report) and
-discards the duplicates; it is configured via `[roles] deduplicator`
-(falls back to `[roles] synthesizer.model`, then
-`provider.default_model`) and never rewrites finding text.
-
-An eighth model call, the `planner`, runs before the six review
+A ninth model call, the `planner`, runs before the seven review
 angles (and before both synthesizer and deduplicator). It researches the repository — with a `read_files` tool, and
 seeded by the `reporizer` file-dependency graph when that binary is
 installed — from PyPI: `pip install reporizer` or `uv tool install
@@ -65,6 +70,12 @@ participating agent has an unlimited output cap (`0`), the engine
 refuses to fabricate a reserve for the unbounded output share and
 falls back to the legacy 60 000 ceiling (or an explicit
 `max_diff_tokens`), recording no model-aware budget in the manifest.
+
+A tenth model call, the deduplicator, groups same-defect findings
+(across agents and, on re-run, against the cached report) and
+discards the duplicates; it is configured via `[roles] deduplicator`
+(falls back to `[roles] synthesizer.model`, then
+`provider.default_model`) and never rewrites finding text.
 
 Configure it with a regular `[agents.planner]`
 entry (model, effort, output cap; `max_findings` and `skill` do not

@@ -154,6 +154,7 @@ fn review_comment_modal_groups_replies_into_a_thread() {
             body: "Please clarify this change.".to_owned(),
             author: "reviewer".to_owned(),
             created_at: "2026-10-27T10:00:00Z".to_owned(),
+            url: "https://github.com/owner/repo/pull/1#discussion_r10".to_owned(),
         },
         PrReviewComment {
             id: 11,
@@ -163,6 +164,7 @@ fn review_comment_modal_groups_replies_into_a_thread() {
             body: "Updated with more detail.".to_owned(),
             author: "author".to_owned(),
             created_at: "2026-10-27T11:00:00Z".to_owned(),
+            url: "https://github.com/owner/repo/pull/1#discussion_r11".to_owned(),
         },
     ];
     let (line, thread) = review_thread_for_row(&comments, &rows[0]).unwrap();
@@ -469,6 +471,7 @@ fn worktree_entries_precede_history_and_selection_updates_details() {
                     body: "Review note".to_owned(),
                     author: "reviewer".to_owned(),
                     created_at: "2026-10-27T12:00:00Z".to_owned(),
+                    url: "https://github.com/owner/repo/pull/1#discussion_r100".to_owned(),
                 }],
             )]),
             review_comment_counts: HashMap::from([(
@@ -1248,6 +1251,8 @@ fn modal_help_line_stays_pinned_above_the_footer() {
             recommendation: Some("rec".to_owned()),
             sources: vec!["correctness".to_owned()],
             patch: None,
+            comment_verdict: None,
+            comment_url: None,
         })
         .collect();
     app.review.status = crate::review::ReviewStatus::Finished;
@@ -1561,6 +1566,7 @@ fn pr_snapshot_maps_fields_and_sorts_review_threads() {
                     body: "Consider the left side.".to_owned(),
                     author: "reviewer".to_owned(),
                     created_at: "2026-10-27T10:00:00Z".to_owned(),
+                    url: "https://github.com/owner/repo/pull/1#discussion_r2".to_owned(),
                 }],
             ),
             (
@@ -1574,6 +1580,7 @@ fn pr_snapshot_maps_fields_and_sorts_review_threads() {
                         body: "Please clarify.".to_owned(),
                         author: "reviewer".to_owned(),
                         created_at: "2026-10-27T09:00:00Z".to_owned(),
+                        url: "https://github.com/owner/repo/pull/1#discussion_r10".to_owned(),
                     },
                     PrReviewComment {
                         id: 11,
@@ -1583,6 +1590,7 @@ fn pr_snapshot_maps_fields_and_sorts_review_threads() {
                         body: "Updated.".to_owned(),
                         author: "author".to_owned(),
                         created_at: "2026-10-27T11:00:00Z".to_owned(),
+                        url: "https://github.com/owner/repo/pull/1#discussion_r11".to_owned(),
                     },
                 ],
             ),
@@ -1626,6 +1634,11 @@ fn pr_snapshot_maps_fields_and_sorts_review_threads() {
         .collect();
     assert_eq!(paths, vec!["src/alpha.rs", "src/alpha.rs", "src/zeta.rs"]);
     let first = &snapshot.review_threads[0];
+    assert_eq!(first.id, 10);
+    assert_eq!(
+        first.url,
+        "https://github.com/owner/repo/pull/1#discussion_r10"
+    );
     assert_eq!(first.in_reply_to, None);
     assert_eq!(first.side, "right");
     assert_eq!(first.line, Some(1));
@@ -1642,6 +1655,8 @@ fn pr_snapshot_maps_fields_and_sorts_review_threads() {
         "\"description\":\"Two sessions could drop the token.\"",
         "\"side\":\"left\"",
         "\"in_reply_to\":10",
+        "\"id\":10",
+        "\"url\":\"https://github.com/owner/repo/pull/1#discussion_r10\"",
     ] {
         assert!(json.contains(expected), "missing {expected} in:\n{json}");
     }
@@ -1943,6 +1958,8 @@ fn forgejo_comment_mapping_counts_and_positions() {
     absorb_forgejo_review_comments(
         list,
         &mut comment_sinks(&mut comments, &mut review_comments, &mut counts),
+        "https://git.example.com/o/r/pulls/7",
+        &provider::ProviderKind::Forgejo,
     );
     assert_eq!(comments["a.rs"][0].line, 107);
     assert_eq!(comments["a.rs"][0].side, CommentSide::Right);

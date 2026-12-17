@@ -24,6 +24,8 @@ fn finding(
         recommendation: Some("r".to_owned()),
         sources: vec![source.to_owned()],
         patch: None,
+        comment_verdict: None,
+        comment_url: None,
     }
 }
 
@@ -35,6 +37,8 @@ fn question(title: &str, file: Option<&str>, line: Option<u32>) -> Question {
         confidence: Confidence::High,
         rationale: Some("why".to_owned()),
         problem: "p".to_owned(),
+        comment_verdict: None,
+        comment_url: None,
     }
 }
 

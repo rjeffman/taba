@@ -132,12 +132,12 @@ context_expansion_lines = 5
 preflight_timeout_secs = 3600
 
 # ---------------------------------------------------------------------------
-# Per-agent tuning. The six ids below are the built-in review angles;
+# Per-agent tuning. The seven ids below are the built-in review angles;
 # every key is optional. `correctness` is shown fully populated; the
-# other five follow the same pattern.
+# other six follow the same pattern.
 # ---------------------------------------------------------------------------
 
-# The context-preparation planner. It runs BEFORE the six review
+# The context-preparation planner. It runs BEFORE the seven review
 # angles, researches the repository (with a read_files tool, seeded by
 # `reporizer`'s file-dependency graph when that binary is on PATH
 # — installable from PyPI, e.g. `pip install reporizer` or `uv tool
@@ -151,6 +151,14 @@ preflight_timeout_secs = 3600
 # review runs exactly as before, diff plus hunk expansion only.
 [agents.planner]
 enabled = true
+
+# The review-comment evaluator. It runs ONLY for pull-request reviews
+# that carry existing review comments (local and --patch reviews never
+# run it, and a comment-free PR does not spend a model call on it).
+# Disable it here to skip comment evaluation on dense pull requests.
+# It accepts the same keys as every other agent below.
+# [agents.comment-evaluation]
+# enabled = true
 
 [agents.correctness]
 # Run this agent at all. Default true. The `-a/--agents LIST` CLI

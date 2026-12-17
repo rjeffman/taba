@@ -74,6 +74,13 @@ looping until a page returns fewer than 100 items. GitHub sends
 `Accept: application/vnd.github+json`; Forgejo sends
 `Accept: application/json`.
 
+Each comment's own `id` and its provider `html_url` are captured per
+comment and carried into the engine snapshot (`PrReviewComment.id`,
+`.url`), so the review detail view always links to the comment. When
+the API omits `html_url`, the fetch layer builds a best-effort anchor
+from the PR's web URL: `{pr}#discussion_r{id}` (GitHub),
+`{pr}#issuecomment-{id}` (Forgejo).
+
 Forgejo review comments carry no `in_reply_to`; each comment is a
 thread root in the UI. `position` is the new-file line number and
 `original_position` the old-file line number (verified against

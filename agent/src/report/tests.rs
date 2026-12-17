@@ -41,6 +41,8 @@ fn findings_render_with_contract_fields() {
             recommendation: Some("r".to_owned()),
             sources: vec!["correctness".into(), "security".into()],
             patch: Some("@@ -10,3 +10,3 @@\n context\n-return 1;\n+return 0;\n".into()),
+            comment_verdict: None,
+            comment_url: None,
         }],
         questions: vec![Question {
             title: "Is the flag documented?".into(),
@@ -49,6 +51,8 @@ fn findings_render_with_contract_fields() {
             confidence: Confidence::High,
             rationale: Some("why".into()),
             problem: "q".into(),
+            comment_verdict: None,
+            comment_url: None,
         }],
         checks_not_performed: vec![],
         metadata: ReviewMetadata {
@@ -100,6 +104,8 @@ fn json_output_matches_schema_shape() {
             recommendation: Some("r".to_owned()),
             sources: vec!["correctness".into()],
             patch: None,
+            comment_verdict: None,
+            comment_url: None,
         }],
         questions: vec![],
         checks_not_performed: vec!["c".into()],
@@ -161,6 +167,8 @@ fn sample_report_with_fence_in_patch() -> Report {
             recommendation: None,
             sources: vec![],
             patch: Some("before\n```\npatch with a fence\n```\nafter\n".into()),
+            comment_verdict: None,
+            comment_url: None,
         }],
         questions: vec![Question {
             title: "Is the flag documented?".into(),
@@ -169,6 +177,8 @@ fn sample_report_with_fence_in_patch() -> Report {
             confidence: Confidence::High,
             rationale: Some("why".into()),
             problem: "q".into(),
+            comment_verdict: None,
+            comment_url: None,
         }],
         checks_not_performed: vec![],
         metadata: ReviewMetadata {
@@ -203,4 +213,73 @@ fn extract_report_accepts_raw_json() {
 #[test]
 fn extract_report_rejects_plain_markdown() {
     assert!(extract_report("just markdown").is_none());
+}
+
+#[test]
+fn report_renders_verdict_and_link() {
+    let mut report = sample_report_with_fence_in_patch();
+    report.questions = vec![Question {
+        title: "Is the flag documented?".into(),
+        file: Some("README.md".into()),
+        line: Some(3),
+        confidence: Confidence::High,
+        rationale: Some("why".into()),
+        problem: "q".into(),
+        comment_verdict: None,
+        comment_url: None,
+    }];
+    report.findings[0].comment_verdict = Some(CommentVerdict::Accept);
+    report.findings[0].comment_url = Some("https://github.com/o/r/pull/1#discussion_r7".to_owned());
+    report.questions[0].comment_verdict = Some(CommentVerdict::Reject);
+    report.questions[0].comment_url =
+        Some("https://github.com/o/r/pull/1#discussion_r8".to_owned());
+    report.questions[0].rationale = Some("The comment is already fixed.".to_owned());
+
+    let markdown = report.render_markdown();
+    assert!(markdown.contains("- Verdict: accept\n"), "{markdown}");
+    assert!(
+        markdown.contains("- Link: https://github.com/o/r/pull/1#discussion_r7\n"),
+        "{markdown}"
+    );
+    assert!(markdown.contains("  - Verdict: reject\n"), "{markdown}");
+    assert!(
+        markdown.contains("  - Link: https://github.com/o/r/pull/1#discussion_r8\n"),
+        "{markdown}"
+    );
+
+    // extract_report round-trips the embedded JSON with the fields intact.
+    let extracted = extract_report(&report.render_shareable_markdown()).expect("report extracted");
+    assert_eq!(
+        extracted.findings[0].comment_verdict,
+        Some(CommentVerdict::Accept)
+    );
+    assert_eq!(
+        extracted.questions[0].comment_verdict,
+        Some(CommentVerdict::Reject)
+    );
+    assert_eq!(
+        extracted.questions[0].comment_url,
+        report.questions[0].comment_url
+    );
+}
+
+#[test]
+fn comment_verdict_parses_every_variant() {
+    // `addressed` is a distinct verdict from `reject`: a comment the
+    // patch already fixed was correct, so it is never a rejection.
+    for (text, verdict) in [
+        ("accept", CommentVerdict::Accept),
+        ("reject", CommentVerdict::Reject),
+        ("addressed", CommentVerdict::Addressed),
+        ("undecided", CommentVerdict::Undecided),
+        ("  ADDRESSED ", CommentVerdict::Addressed),
+    ] {
+        assert_eq!(CommentVerdict::parse(text), Some(verdict), "{text}");
+        assert_eq!(verdict.to_string(), verdict.as_str());
+    }
+    assert_eq!(CommentVerdict::parse("fixed"), None);
+    assert_eq!(
+        serde_json::to_string(&CommentVerdict::Addressed).unwrap(),
+        "\"addressed\""
+    );
 }

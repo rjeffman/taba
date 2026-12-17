@@ -52,6 +52,19 @@ on `run_review_with_clients_inner`.
    recorded, not dropped. Findings beyond `max_findings` are
    dropped. Questions carry the confidence the reporting agent
    assigned (demotions inherit the finding's confidence).
+
+   A `comment-evaluation` specialist runs in pull-request reviews
+   that carry existing review comments: it sees only the comments
+   section (`PrSnapshot::render_review_comments_section`, every
+   comment keyed by id with its permalink) and emits exactly one
+   verdict item per comment — `accept` (category
+   `caused-by-patch`/`exposed-by-patch`, so it flows as a finding),
+   `addressed` (the patch already fixed it), or `reject`/`undecided` —
+   the last three with category `question` and a mandatory rationale.
+   The engine, not the model, prefixes `[comment]` and attaches the
+   comment's permalink; reject/addressed/undecided questions bypass
+   `limits.min_question_confidence` so every comment always gets a
+   verdict in the report.
 5. **Deterministic pre-merge** — `synthesis::pre_merge`: findings
    citing the same file within ±3 lines with equal
    (whitespace-normalized) evidence or a title Jaccard similarity

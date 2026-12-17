@@ -539,6 +539,8 @@ fn findings_modal_and_markers_render() {
         recommendation: Some("r".to_owned()),
         sources: vec!["correctness".to_owned()],
         patch: Some(patch),
+        comment_verdict: None,
+        comment_url: None,
     }];
     app.review.findings_selection = 0;
 
@@ -692,6 +694,8 @@ fn jump_to_finding_selects_file_and_line() {
         recommendation: Some("r".to_owned()),
         sources: vec!["correctness".to_owned()],
         patch: None,
+        comment_verdict: None,
+        comment_url: None,
     }];
     app.review.findings_selection = 0;
     app.open_findings_modal();
@@ -726,6 +730,8 @@ fn findings_modal_selection_scrolls_to_stay_visible() {
             recommendation: Some("rec".to_owned()),
             sources: vec!["correctness".to_owned()],
             patch: None,
+            comment_verdict: None,
+            comment_url: None,
         })
         .collect();
     app.review.status = ReviewStatus::Finished;
@@ -815,6 +821,8 @@ fn findings_modal_selection_scrolls_with_verdict_badge_and_usage() {
             recommendation: Some("rec".to_owned()),
             sources: vec!["correctness".to_owned()],
             patch: None,
+            comment_verdict: None,
+            comment_url: None,
         })
         .collect();
     app.review.status = ReviewStatus::Finished;
@@ -903,6 +911,8 @@ fn findings_modal_shows_whole_multi_line_entries() {
             recommendation: Some("rec".to_owned()),
             sources: vec!["correctness".to_owned(), "security".to_owned()],
             patch: None,
+            comment_verdict: None,
+            comment_url: None,
         })
         .collect();
     app.review.status = ReviewStatus::Finished;
@@ -969,6 +979,8 @@ fn questions_are_selectable_and_jump_from_their_detail() {
         recommendation: Some("r".to_owned()),
         sources: vec!["correctness".to_owned()],
         patch: None,
+        comment_verdict: None,
+        comment_url: None,
     }];
     app.review.questions = vec![Question {
         title: "Why rewrite?".to_owned(),
@@ -977,6 +989,8 @@ fn questions_are_selectable_and_jump_from_their_detail() {
         confidence: Confidence::High,
         rationale: Some("reasoning".to_owned()),
         problem: "Is the rewrite intentional?".to_owned(),
+        comment_verdict: None,
+        comment_url: None,
     }];
     app.open_findings_modal();
 
@@ -1036,6 +1050,8 @@ fn questions_are_selectable_and_jump_from_their_detail() {
         confidence: Confidence::High,
         rationale: Some("reasoning".to_owned()),
         problem: "Is the rewrite intentional?".to_owned(),
+        comment_verdict: None,
+        comment_url: None,
     }];
     app.open_findings_modal();
     app.handle_key(crate::KeyCode::Down, &repo).unwrap(); // no-op: one entry
@@ -1521,6 +1537,8 @@ fn cached_review_round_trips_and_marks_lines() {
             recommendation: Some("r".to_owned()),
             sources: vec!["correctness".to_owned()],
             patch: None,
+            comment_verdict: None,
+            comment_url: None,
         }],
         questions: vec![Question {
             title: "Why?".to_owned(),
@@ -1529,6 +1547,8 @@ fn cached_review_round_trips_and_marks_lines() {
             confidence: Confidence::High,
             rationale: None,
             problem: "q".to_owned(),
+            comment_verdict: None,
+            comment_url: None,
         }],
         checks_not_performed: Vec::new(),
         metadata: reviewer::ReviewMetadata {
@@ -1630,6 +1650,8 @@ fn import_report_restores_findings_and_markers() {
             recommendation: Some("r".to_owned()),
             sources: vec!["correctness".to_owned()],
             patch: None,
+            comment_verdict: None,
+            comment_url: None,
         }],
         questions: vec![Question {
             title: "Why?".to_owned(),
@@ -1638,6 +1660,8 @@ fn import_report_restores_findings_and_markers() {
             confidence: Confidence::High,
             rationale: None,
             problem: "q".to_owned(),
+            comment_verdict: None,
+            comment_url: None,
         }],
         checks_not_performed: Vec::new(),
         metadata: reviewer::ReviewMetadata {
@@ -1728,6 +1752,8 @@ fn rerun_with_cache_asks_confirmation_and_compares_results() {
             recommendation: None,
             sources: vec!["correctness".to_owned()],
             patch: None,
+            comment_verdict: None,
+            comment_url: None,
         }],
         questions: vec![Question {
             title: "Old question".to_owned(),
@@ -1736,6 +1762,8 @@ fn rerun_with_cache_asks_confirmation_and_compares_results() {
             confidence: Confidence::High,
             rationale: None,
             problem: "q".to_owned(),
+            comment_verdict: None,
+            comment_url: None,
         }],
         checks_not_performed: Vec::new(),
         metadata: reviewer::ReviewMetadata {
@@ -1883,6 +1911,8 @@ fn rerun_with_cache_asks_confirmation_and_compares_results() {
             recommendation: None,
             sources: vec!["correctness".to_owned()],
             patch: None,
+            comment_verdict: None,
+            comment_url: None,
         }],
         questions: vec![Question {
             title: "Old question".to_owned(),
@@ -1891,6 +1921,8 @@ fn rerun_with_cache_asks_confirmation_and_compares_results() {
             confidence: Confidence::High,
             rationale: None,
             problem: "q".to_owned(),
+            comment_verdict: None,
+            comment_url: None,
         }],
         checks_not_performed: Vec::new(),
         metadata: reviewer::ReviewMetadata {
@@ -1962,6 +1994,8 @@ fn comparison_matches_carried_over_findings_on_file_and_title() {
             recommendation: None,
             sources: vec!["correctness".to_owned()],
             patch: None,
+            comment_verdict: None,
+            comment_url: None,
         }],
         questions: vec![Question {
             title: "Old question".to_owned(),
@@ -1970,6 +2004,8 @@ fn comparison_matches_carried_over_findings_on_file_and_title() {
             confidence: Confidence::High,
             rationale: None,
             problem: "q".to_owned(),
+            comment_verdict: None,
+            comment_url: None,
         }],
         checks_not_performed: Vec::new(),
         metadata: reviewer::ReviewMetadata {
@@ -2000,6 +2036,8 @@ fn comparison_matches_carried_over_findings_on_file_and_title() {
             recommendation: None,
             sources: vec!["correctness".to_owned()],
             patch: None,
+            comment_verdict: None,
+            comment_url: None,
         }],
         questions: vec![Question {
             title: "Old question".to_owned(),
@@ -2008,6 +2046,8 @@ fn comparison_matches_carried_over_findings_on_file_and_title() {
             confidence: Confidence::Low,
             rationale: None,
             problem: "q".to_owned(),
+            comment_verdict: None,
+            comment_url: None,
         }],
         checks_not_performed: Vec::new(),
         metadata: reviewer::ReviewMetadata {
@@ -2165,4 +2205,102 @@ fn poll_stores_stats_on_finished() {
     let stats = app.review.stats.as_ref().expect("stats stored on Finished");
     assert_eq!(stats.findings_final, 1);
     assert_eq!(stats.considerations_emitted, 2);
+}
+
+#[test]
+fn detail_view_shows_comment_link_and_verdict() {
+    let (_temp, repo) = test_repo();
+    let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
+    app.move_selection(1, &repo).unwrap(); // STAGED: files and rows exist
+    app.review.status = ReviewStatus::Finished;
+    app.review.findings = vec![Finding {
+        title: "[comment] Sum should be a difference".to_owned(),
+        severity: Severity::High,
+        confidence: reviewer::Confidence::High,
+        file: "tracked.txt".to_owned(),
+        line: 1,
+        category: reviewer::FindingCategory::CausedByPatch,
+        rationale: "reasoning".to_owned(),
+        reproducer: None,
+        problem: "p".to_owned(),
+        impact: "i".to_owned(),
+        evidence: "committed version".to_owned(),
+        recommendation: Some("r".to_owned()),
+        sources: vec!["comment-evaluation".to_owned()],
+        patch: None,
+        comment_verdict: Some(reviewer::CommentVerdict::Reject),
+        comment_url: Some("https://github.com/o/r/pull/1#discussion_r7".to_owned()),
+    }];
+    app.review.questions = vec![Question {
+        title: "[comment] Rename this".to_owned(),
+        file: Some("tracked.txt".to_owned()),
+        line: Some(1),
+        confidence: Confidence::High,
+        rationale: Some("reasoning".to_owned()),
+        problem: "Is the rewrite intentional?".to_owned(),
+        comment_verdict: Some(reviewer::CommentVerdict::Undecided),
+        comment_url: Some("https://github.com/o/r/pull/1#discussion_r8".to_owned()),
+    }];
+    app.review.findings_selection = 0;
+    app.review.detail_open = true;
+
+    let detail = app.review.detail_message();
+    assert!(detail.contains("Verdict\nreject"));
+    assert!(detail.contains("Comment\nhttps://github.com/o/r/pull/1#discussion_r7"));
+
+    app.review.findings_selection = 1;
+    let detail = app.review.detail_message();
+    assert!(detail.contains("Verdict\nundecided"));
+    assert!(detail.contains("Comment\nhttps://github.com/o/r/pull/1#discussion_r8"));
+
+    // The list row shows the verdict without opening the detail.
+    let list = app.review.modal_message();
+    assert!(list.contains("verdict reject"));
+    assert!(list.contains("verdict undecided"));
+}
+
+#[test]
+fn progress_modal_hides_comment_agent_without_pr_comments() {
+    let (_temp, repo) = test_repo();
+    let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
+    app.review.status = ReviewStatus::Running;
+    app.review.has_review_comments = false;
+    let message = app.review.progress_message();
+    assert!(!message.contains("comment-evaluation"));
+    assert!(message.contains("correctness"));
+
+    app.review.has_review_comments = true;
+    let message = app.review.progress_message();
+    assert!(message.contains("comment-evaluation"));
+}
+
+#[test]
+fn detail_view_renders_addressed_verdict() {
+    let (_temp, repo) = test_repo();
+    let mut app = App::new(&repo, None, &LaunchOptions::default()).unwrap();
+    app.move_selection(1, &repo).unwrap();
+    app.review.status = ReviewStatus::Finished;
+    app.review.questions = vec![Question {
+        title: "[comment] Sum should be a difference".to_owned(),
+        file: Some("tracked.txt".to_owned()),
+        line: Some(1),
+        confidence: Confidence::High,
+        rationale: Some("The diff replaces the difference with a sum.".to_owned()),
+        problem: "The comment asked for a sum.".to_owned(),
+        comment_verdict: Some(reviewer::CommentVerdict::Addressed),
+        comment_url: Some("https://github.com/o/r/pull/1#discussion_r9".to_owned()),
+    }];
+    app.review.findings_selection = 0;
+    app.review.detail_open = true;
+
+    let detail = app.review.detail_message();
+    assert!(detail.contains("Verdict\naddressed"), "{detail}");
+    assert!(
+        detail.contains("Comment\nhttps://github.com/o/r/pull/1#discussion_r9"),
+        "{detail}"
+    );
+    assert!(
+        app.review.modal_message().contains("verdict addressed"),
+        "the list row shows the verdict without opening the detail"
+    );
 }

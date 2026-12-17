@@ -349,6 +349,17 @@ pub(crate) fn forgejo_comment_position(
     }
 }
 
+/// Best-effort web anchor for a review comment whose API payload
+/// carried no `html_url`: GitHub anchors inline review comments as
+/// `#discussion_r{id}`, Forgejo/Gitea as `#issuecomment-{id}`.
+/// `pr_url` is the pull request's web URL.
+pub(crate) fn comment_fallback_url(pr_url: &str, id: u64, kind: ProviderKind) -> String {
+    match kind {
+        ProviderKind::Github => format!("{pr_url}#discussion_r{id}"),
+        ProviderKind::Forgejo => format!("{pr_url}#issuecomment-{id}"),
+    }
+}
+
 /// Normalize a Forgejo file-status value to the vocabulary GitHub
 /// uses (`added`/`removed`/`renamed`/`copied`/`modified`).
 pub(crate) fn forgejo_status(status: &str) -> String {
@@ -631,6 +642,22 @@ diff --git a/normal.rs b/normal.rs
         assert_eq!(
             by_path["normal.rs"].as_deref(),
             Some("@@ -1,1 +1,1 @@\n-x\n+y\n")
+        );
+    }
+
+    #[test]
+    fn github_and_forgejo_fallback_comment_urls() {
+        assert_eq!(
+            comment_fallback_url("https://github.com/o/r/pull/7", 9, ProviderKind::Github),
+            "https://github.com/o/r/pull/7#discussion_r9"
+        );
+        assert_eq!(
+            comment_fallback_url(
+                "https://git.example.com/o/r/pulls/7",
+                9,
+                ProviderKind::Forgejo
+            ),
+            "https://git.example.com/o/r/pulls/7#issuecomment-9"
         );
     }
 

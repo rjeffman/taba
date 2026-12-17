@@ -18,30 +18,39 @@ pub const SYNTHESIZER_ID: &str = "synthesizer";
 /// Raw synthesizer reply after JSON extraction.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RawSynthesisResult {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "validate::null_as_default")]
     pub summary: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "validate::null_as_default")]
     pub findings: Vec<RawSynthesisFinding>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RawSynthesisFinding {
+    #[serde(default, deserialize_with = "validate::null_as_default")]
     pub title: String,
+    #[serde(default, deserialize_with = "validate::null_as_default")]
     pub severity: String,
+    #[serde(default, deserialize_with = "validate::null_as_default")]
     pub confidence: String,
+    #[serde(default, deserialize_with = "validate::null_as_default")]
     pub file: String,
-    pub line: serde_json::Value,
-    pub category: String,
     #[serde(default)]
+    pub line: serde_json::Value,
+    #[serde(default, deserialize_with = "validate::null_as_default")]
+    pub category: String,
+    #[serde(default, deserialize_with = "validate::null_as_default")]
     pub rationale: String,
     #[serde(default)]
     pub reproducer: Option<String>,
+    #[serde(default, deserialize_with = "validate::null_as_default")]
     pub problem: String,
+    #[serde(default, deserialize_with = "validate::null_as_default")]
     pub impact: String,
+    #[serde(default, deserialize_with = "validate::null_as_default")]
     pub evidence: String,
     /// How to fix. Optional on the wire (same rationale as the
     /// specialist schema).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "validate::null_as_default")]
     pub recommendation: String,
 }
 
@@ -245,6 +254,13 @@ fn finalize_synthesis(
         let mut sources: Vec<String> = matched.iter().flat_map(|f| f.sources.clone()).collect();
         sources.sort();
         sources.dedup();
+        // Comment items carry the engine-stamped verdict and permalink;
+        // the first matched input that has one wins (they share a stable
+        // `[comment]` title, so they do not merge with other findings).
+        let comment_source = matched
+            .iter()
+            .find(|input| input.comment_url.is_some())
+            .copied();
 
         let evidence = raw_finding.evidence.trim().to_owned();
         let finding = Finding {
@@ -268,9 +284,17 @@ fn finalize_synthesis(
                 .then(|| raw_finding.recommendation.trim().to_owned()),
             sources,
             patch: None,
+            comment_verdict: comment_source.and_then(|f| f.comment_verdict),
+            comment_url: comment_source.and_then(|f| f.comment_url.clone()),
         };
 
         let mut finding = finding;
+        // The `[comment]` prefix is engine-owned: the synthesizer may
+        // reword a title but must not drop the marker that ties the item
+        // to its review comment.
+        if finding.comment_url.is_some() && !finding.title.starts_with("[comment] ") {
+            finding.title = format!("[comment] {}", finding.title);
+        }
         finding.attach_patch(files);
         if validate::evidence_found(&evidence, files, context, &finding.file)
             && validate::line_in_diff(line, files, &finding.file).unwrap_or(true)
@@ -287,6 +311,8 @@ fn finalize_synthesis(
                     "{} (demoted after synthesis: evidence could not be re-verified)",
                     finding.problem
                 ),
+                comment_verdict: finding.comment_verdict,
+                comment_url: finding.comment_url.clone(),
             });
         }
     }

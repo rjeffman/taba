@@ -103,9 +103,15 @@ Findings require `title, severity, confidence, file, line, category,
 problem, impact, evidence, sources` (unique); `rationale`,
 `reproducer`, `recommendation`, `patch` are optional and omitted
 when empty. Questions require `title, problem, confidence`; optional
-`file`, `line`, `rationale`. Questions below
-`limits.min_question_confidence` (default `high`) are dropped before
-the verdict is derived.
+`file`, `line`, `rationale`, `comment_verdict`, `comment_url`.
+Questions below `limits.min_question_confidence` (default `high`) are
+dropped before the verdict is derived — except comment items, which
+always survive so every pre-existing review comment gets a verdict.
+Both findings and questions accept the optional `comment_verdict`
+(`accept|reject|addressed|undecided`) and `comment_url`, stamped by the engine
+(never the model) for items titled `[comment] …` that came from the
+`comment-evaluation` agent; older cached reports lack both fields and
+deserialize with them absent.
 
 - Verdict derivation (`ReviewVerdict::from_report`): any finding →
   `request-changes`; else any question → `clarifying-questions`; else

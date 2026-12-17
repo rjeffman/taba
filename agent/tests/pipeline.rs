@@ -3038,6 +3038,8 @@ fn deduplicator_carries_over_matching_cached_finding_with_current_location() {
         recommendation: Some("cached recommendation".to_owned()),
         sources: vec!["correctness".to_owned()],
         patch: None,
+        comment_verdict: None,
+        comment_url: None,
     };
     let mut cached = reviewer::Report::empty_with_scope(1, 1, 2, std::path::Path::new("."));
     cached.findings = vec![cached_finding];
@@ -3129,6 +3131,8 @@ fn deduplicator_drops_previous_only_findings() {
         recommendation: None,
         sources: vec!["correctness".to_owned()],
         patch: None,
+        comment_verdict: None,
+        comment_url: None,
     };
     let mut cached = reviewer::Report::empty_with_scope(1, 1, 2, std::path::Path::new("."));
     cached.findings = vec![cached_finding];
@@ -3168,6 +3172,8 @@ fn deduplicator_rewording_does_not_create_added_and_removed_entries() {
         recommendation: None,
         sources: vec!["correctness".to_owned()],
         patch: None,
+        comment_verdict: None,
+        comment_url: None,
     };
     let mut cached = reviewer::Report::empty_with_scope(1, 1, 2, std::path::Path::new("."));
     cached.findings = vec![cached_finding];
@@ -3385,6 +3391,8 @@ fn deduplicator_runs_and_merges_questions() {
         confidence: reviewer::Confidence::Medium,
         rationale: Some("cached rationale".to_owned()),
         problem: "cached problem".to_owned(),
+        comment_verdict: None,
+        comment_url: None,
     };
     let mut cached = reviewer::Report::empty_with_scope(1, 1, 2, std::path::Path::new("."));
     cached.questions = vec![cached_question];
@@ -3421,6 +3429,8 @@ fn deduplicator_drops_previous_only_question() {
         confidence: reviewer::Confidence::High,
         rationale: None,
         problem: "cached problem".to_owned(),
+        comment_verdict: None,
+        comment_url: None,
     };
     let mut cached = reviewer::Report::empty_with_scope(1, 1, 2, std::path::Path::new("."));
     cached.questions = vec![cached_question];
@@ -3461,4 +3471,760 @@ fn deduplicator_skips_llm_call_when_nothing_to_do() {
     let outcome = run_review_with_clients(&request(), clients, None).expect("review runs");
     assert_eq!(outcome.report.findings.len(), 1);
     assert_eq!(logs.get("deduplicator").unwrap().request_count(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// comment-evaluation: verdicts over the PR's existing review comments.
+// ---------------------------------------------------------------------------
+
+/// [`pr_snapshot`] plus two review comments on `src/example.c`.
+fn pr_snapshot_with_comments() -> reviewer::PrSnapshot {
+    reviewer::PrSnapshot {
+        review_threads: vec![
+            reviewer::PrReviewComment {
+                id: 101,
+                path: "src/example.c".to_owned(),
+                line: Some(1),
+                side: "right".to_owned(),
+                body: "This computes a difference, not a sum.".to_owned(),
+                author: "reviewer".to_owned(),
+                created_at: "2026-10-27".to_owned(),
+                in_reply_to: None,
+                url: "https://github.com/owner/repo/pull/42#discussion_r101".to_owned(),
+            },
+            reviewer::PrReviewComment {
+                id: 102,
+                path: "src/example.c".to_owned(),
+                line: Some(2),
+                side: "right".to_owned(),
+                body: "Rename this.".to_owned(),
+                author: "author".to_owned(),
+                created_at: "2026-10-27".to_owned(),
+                in_reply_to: None,
+                url: "https://github.com/owner/repo/pull/42#discussion_r102".to_owned(),
+            },
+        ],
+        ..pr_snapshot()
+    }
+}
+
+/// One comment-evaluation item, per the prompt's reply schema.
+fn comment_item(
+    id: u64,
+    verdict: &str,
+    category: &str,
+    confidence: &str,
+    rationale: &str,
+    line: u32,
+) -> String {
+    format!(
+        r#"{{"title":"Comment {id}","severity":"high","confidence":"{confidence}","file":"src/example.c","line":{line},"category":"{category}","verdict":"{verdict}","comment_id":{id},"rationale":"{rationale}","reproducer":null,"problem":"The reviewer flagged line {line}.","impact":"Callers receive the wrong value.","evidence":"return left - right;","recommendation":"Restore the addition operator."}}"#
+    )
+}
+
+fn comment_reply(items: &[String]) -> Step {
+    ok(&format!(
+        r#"{{"agent":"comment-evaluation","findings":[{}]}}"#,
+        items.join(",")
+    ))
+}
+
+/// A PR-mode request whose snapshot carries the two review comments.
+fn request_with_comments() -> ReviewRequest {
+    ReviewRequest {
+        pr: Some(pr_snapshot_with_comments()),
+        mode: ReviewMode::PullRequest {
+            base: "basesha".to_owned(),
+            head: "headsha".to_owned(),
+        },
+        ..request()
+    }
+}
+
+#[test]
+fn comment_agent_emits_accept_reject_undecided() {
+    let (clients, logs) = clients_for(
+        &[
+            (
+                "comment-evaluation",
+                vec![comment_reply(&[
+                    comment_item(101, "accept", "caused-by-patch", "high", "", 1),
+                    comment_item(
+                        102,
+                        "reject",
+                        "question",
+                        "high",
+                        "The rename is cosmetic and already applied in this patch.",
+                        2,
+                    ),
+                ])],
+            ),
+            ("correctness", vec![ok(&empty_json())]),
+        ],
+        vec![ok(&synth_body(
+            r#"[{"title":"Comment 101","severity":"high","confidence":"high","file":"src/example.c","line":1,"category":"caused-by-patch","rationale":"The operator contradicts the addition contract.","problem":"The changed line computes a difference where a sum is required.","impact":"All callers computing sums return wrong results.","evidence":"return left - right;","recommendation":"Restore the addition operator."}]"#,
+            "One accepted review comment.",
+        ))],
+    );
+    let outcome =
+        run_review_with_clients(&request_with_comments(), clients, None).expect("review runs");
+    let report = &outcome.report;
+
+    assert_eq!(report.findings.len(), 1);
+    let finding = &report.findings[0];
+    assert!(finding.title.starts_with("[comment] "), "{}", finding.title);
+    assert_eq!(
+        finding.comment_verdict,
+        Some(reviewer::CommentVerdict::Accept)
+    );
+    assert_eq!(
+        finding.comment_url.as_deref(),
+        Some("https://github.com/owner/repo/pull/42#discussion_r101")
+    );
+    assert_eq!(finding.sources, vec!["comment-evaluation".to_owned()]);
+
+    assert_eq!(report.questions.len(), 1);
+    let question = &report.questions[0];
+    assert!(
+        question.title.starts_with("[comment] "),
+        "{}",
+        question.title
+    );
+    assert_eq!(
+        question.comment_verdict,
+        Some(reviewer::CommentVerdict::Reject)
+    );
+    assert_eq!(
+        question.comment_url.as_deref(),
+        Some("https://github.com/owner/repo/pull/42#discussion_r102")
+    );
+    assert!(
+        question
+            .rationale
+            .as_deref()
+            .is_some_and(|rationale| !rationale.trim().is_empty())
+    );
+    assert_eq!(report.verdict, ReviewVerdict::RequestChanges);
+
+    // The comments section is scoped to the comment-evaluation agent.
+    let comment_log = logs.get("comment-evaluation").unwrap();
+    assert_eq!(comment_log.request_count(), 1);
+    let content = comment_log.request(0)["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "user")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(content.contains("--- BEGIN REVIEW COMMENTS ---"));
+    assert!(content.contains("[comment id=101]"));
+    assert!(content.contains("link: https://github.com/owner/repo/pull/42#discussion_r101"));
+
+    let correctness = logs.get("correctness").unwrap().request(0)["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "user")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!correctness.contains("BEGIN REVIEW COMMENTS"));
+}
+
+#[test]
+fn undecided_verdict_requires_rationale() {
+    let (clients, logs) = clients_for(
+        &[
+            (
+                "comment-evaluation",
+                vec![
+                    comment_reply(&[
+                        comment_item(101, "undecided", "question", "high", "", 1),
+                        comment_item(
+                            102,
+                            "reject",
+                            "question",
+                            "high",
+                            "The name is unchanged and already clear.",
+                            2,
+                        ),
+                    ]),
+                    comment_reply(&[
+                        comment_item(
+                            101,
+                            "undecided",
+                            "question",
+                            "high",
+                            "The diff does not show the callers, so the sum cannot be confirmed.",
+                            1,
+                        ),
+                        comment_item(
+                            102,
+                            "reject",
+                            "question",
+                            "high",
+                            "The name is unchanged and already clear.",
+                            2,
+                        ),
+                    ]),
+                ],
+            ),
+            ("correctness", vec![ok(&empty_json())]),
+        ],
+        vec![synth_empty()],
+    );
+    let outcome =
+        run_review_with_clients(&request_with_comments(), clients, None).expect("review runs");
+
+    let comment_log = logs.get("comment-evaluation").unwrap();
+    assert_eq!(comment_log.request_count(), 2);
+    let repair = comment_log.request(1)["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "user")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(repair.contains("rationale is mandatory for verdict undecided"));
+
+    let undecided = outcome
+        .report
+        .questions
+        .iter()
+        .find(|question| question.comment_verdict == Some(reviewer::CommentVerdict::Undecided))
+        .expect("undecided question present");
+    assert!(undecided.title.starts_with("[comment] "));
+    assert_eq!(
+        undecided.comment_url.as_deref(),
+        Some("https://github.com/owner/repo/pull/42#discussion_r101")
+    );
+}
+
+#[test]
+fn unknown_comment_id_is_rejected_without_repair_success() {
+    let reply = comment_reply(&[
+        comment_item(
+            999,
+            "reject",
+            "question",
+            "high",
+            "The comment does not apply to this patch.",
+            1,
+        ),
+        comment_item(
+            102,
+            "reject",
+            "question",
+            "high",
+            "The name is unchanged and already clear.",
+            2,
+        ),
+    ]);
+    let (clients, _logs) = clients_for(
+        &[("comment-evaluation", vec![reply.clone(), reply])],
+        vec![synth_empty()],
+    );
+    let error = run_review_with_clients(&request_with_comments(), clients, None)
+        .expect_err("unknown comment id fails the agent");
+    assert!(
+        format!("{error:#}").contains("unknown comment_id 999"),
+        "got: {error:#}"
+    );
+
+    // Coverage: omitting a rendered comment fails the same way.
+    let partial = comment_reply(&[comment_item(
+        101,
+        "accept",
+        "caused-by-patch",
+        "high",
+        "",
+        1,
+    )]);
+    let (clients, _logs) = clients_for(
+        &[("comment-evaluation", vec![partial.clone(), partial])],
+        vec![synth_empty()],
+    );
+    let error = run_review_with_clients(&request_with_comments(), clients, None)
+        .expect_err("missing verdict fails the agent");
+    assert!(
+        format!("{error:#}").contains("no verdict for comment id 102"),
+        "got: {error:#}"
+    );
+}
+
+#[test]
+fn comment_questions_bypass_question_gate() {
+    let mut config = Config::default();
+    config.limits.min_question_confidence = reviewer::Confidence::High;
+    let request = ReviewRequest {
+        config,
+        ..request_with_comments()
+    };
+    let low_question = r#"{"agent":"correctness","findings":[{"title":"Why not sum?","severity":"low","confidence":"low","file":"src/example.c","line":2,"category":"question","rationale":"Uncertain.","problem":"Is the change intentional?","impact":"Unknown.","evidence":"return left - right;","recommendation":"None."}]}"#;
+    let (clients, _logs) = clients_for(
+        &[
+            (
+                "comment-evaluation",
+                vec![comment_reply(&[
+                    comment_item(101, "accept", "caused-by-patch", "high", "", 1),
+                    comment_item(
+                        102,
+                        "reject",
+                        "question",
+                        "low",
+                        "The rename is cosmetic and already applied in this patch.",
+                        2,
+                    ),
+                ])],
+            ),
+            ("correctness", vec![ok(low_question)]),
+        ],
+        vec![synth_empty()],
+    );
+    let outcome = run_review_with_clients(&request, clients, None).expect("review runs");
+    let report = &outcome.report;
+
+    let comment_question = report
+        .questions
+        .iter()
+        .find(|question| question.comment_url.is_some())
+        .expect("rejected comment survives the gate");
+    assert_eq!(
+        comment_question.comment_verdict,
+        Some(reviewer::CommentVerdict::Reject)
+    );
+    assert!(
+        !report
+            .questions
+            .iter()
+            .any(|question| question.comment_url.is_none()),
+        "the low-confidence correctness question is gated out"
+    );
+    assert_eq!(outcome.stats.questions_dropped_gate, 1);
+}
+
+#[test]
+fn comment_agent_skipped_without_pr_or_comments() {
+    let steps = || {
+        vec![
+            ("comment-evaluation", vec![comment_reply(&[])]),
+            ("correctness", vec![ok(&empty_json())]),
+        ]
+    };
+
+    // (i) Local review: no PR at all.
+    let (clients, logs) = clients_for(&[], vec![synth_empty()]);
+    let mut clients = clients;
+    let mut logs = logs;
+    let (transport, log) = ScriptedTransport::new(vec![comment_reply(&[])]);
+    clients.insert(
+        "comment-evaluation".to_owned(),
+        LlmClient::with_transport(llm_config(), Box::new(transport)),
+    );
+    logs.insert("comment-evaluation".to_owned(), log);
+    let (transport, log) = ScriptedTransport::new(vec![ok(&empty_json())]);
+    clients.insert(
+        "correctness".to_owned(),
+        LlmClient::with_transport(llm_config(), Box::new(transport)),
+    );
+    logs.insert("correctness".to_owned(), log);
+    let outcome = run_review_with_clients(&request(), clients, None).expect("review runs");
+    assert_eq!(logs.get("comment-evaluation").unwrap().request_count(), 0);
+    assert!(
+        !outcome
+            .report
+            .checks_not_performed
+            .iter()
+            .any(|check| check.contains("comment-evaluation")),
+        "{:?}",
+        outcome.report.checks_not_performed
+    );
+
+    // (ii) PR review with zero comments.
+    let (clients, logs) = clients_for(&steps(), vec![synth_empty()]);
+    let mut review_request = request();
+    review_request.pr = Some(pr_snapshot());
+    review_request.mode = ReviewMode::PullRequest {
+        base: "basesha".to_owned(),
+        head: "headsha".to_owned(),
+    };
+    let outcome = run_review_with_clients(&review_request, clients, None).expect("review runs");
+    assert_eq!(logs.get("comment-evaluation").unwrap().request_count(), 0);
+    assert!(
+        !outcome
+            .report
+            .checks_not_performed
+            .iter()
+            .any(|check| check.contains("comment-evaluation")),
+        "{:?}",
+        outcome.report.checks_not_performed
+    );
+}
+
+#[test]
+fn comment_items_survive_re_review_dedup() {
+    let mut previous = reviewer::Report::empty_with_scope(1, 1, 2, std::path::Path::new("/repo"));
+    previous.questions = vec![reviewer::Question {
+        title: "[comment] Comment 102".to_owned(),
+        file: Some("src/example.c".to_owned()),
+        line: Some(2),
+        confidence: reviewer::Confidence::High,
+        rationale: Some("Cached rationale.".to_owned()),
+        problem: "The reviewer flagged line 2.".to_owned(),
+        comment_verdict: Some(reviewer::CommentVerdict::Reject),
+        comment_url: Some("https://github.com/owner/repo/pull/42#discussion_r102".to_owned()),
+    }];
+    let request = ReviewRequest {
+        previous: Some(previous),
+        ..request_with_comments()
+    };
+    let (clients, _logs) = clients_for_with_dedup(
+        &[
+            (
+                "comment-evaluation",
+                vec![comment_reply(&[
+                    comment_item(
+                        101,
+                        "accept",
+                        "exposed-by-patch",
+                        "high",
+                        "The comment correctly identifies the wrong operator.",
+                        1,
+                    ),
+                    comment_item(
+                        102,
+                        "reject",
+                        "question",
+                        "high",
+                        "The rename is cosmetic and already applied in this patch.",
+                        2,
+                    ),
+                ])],
+            ),
+            ("correctness", vec![ok(&empty_json())]),
+        ],
+        vec![synth_empty()],
+        vec![ok(r#"{"groups":[{"items":["cq1","pq1"]}]}"#)],
+    );
+    let outcome = run_review_with_clients(&request, clients, None).expect("review runs");
+    let merged = outcome
+        .report
+        .questions
+        .iter()
+        .find(|question| question.title.contains("Comment 102"))
+        .expect("merged comment question present");
+    assert_eq!(
+        merged.comment_verdict,
+        Some(reviewer::CommentVerdict::Reject)
+    );
+    assert_eq!(
+        merged.comment_url.as_deref(),
+        Some("https://github.com/owner/repo/pull/42#discussion_r102")
+    );
+}
+
+/// A verdict item with only the fields a terse model emits: no
+/// `problem`, `impact`, or `evidence`. Regression: this used to fail
+/// the whole review as "missing field `problem`" after both rounds.
+fn terse_comment_item(id: u64, verdict: &str, category: &str) -> String {
+    format!(
+        r#"{{"title":"Comment {id}","severity":"high","confidence":"high","file":"src/example.c","line":1,"category":"{category}","verdict":"{verdict}","comment_id":{id},"rationale":"The comment correctly identifies the wrong operator."}}"#
+    )
+}
+
+#[test]
+fn terse_comment_items_are_completed_from_the_comment() {
+    let reply = ok(&format!(
+        r#"{{"agent":"comment-evaluation","findings":[{},{}]}}"#,
+        terse_comment_item(101, "accept", "caused-by-patch"),
+        terse_comment_item(102, "reject", "question"),
+    ));
+    let (clients, logs) = clients_for(
+        &[
+            ("comment-evaluation", vec![reply]),
+            ("correctness", vec![ok(&empty_json())]),
+        ],
+        vec![synth_empty()],
+    );
+    let outcome =
+        run_review_with_clients(&request_with_comments(), clients, None).expect("review runs");
+    assert_eq!(logs.get("comment-evaluation").unwrap().request_count(), 1);
+    assert!(
+        outcome.report.findings.is_empty(),
+        "a terse accept quotes the comment, which cannot verify its evidence"
+    );
+
+    // The accepted comment ships as an unverified question that keeps
+    // its verdict and permalink, with the missing text filled in.
+    let accepted = outcome
+        .report
+        .questions
+        .iter()
+        .find(|question| question.comment_verdict == Some(reviewer::CommentVerdict::Accept))
+        .expect("unverified accepted comment present");
+    assert!(accepted.title.starts_with("[comment] "));
+    assert!(
+        accepted
+            .problem
+            .contains("This computes a difference, not a sum.")
+    );
+    assert_eq!(
+        accepted.comment_url.as_deref(),
+        Some("https://github.com/owner/repo/pull/42#discussion_r101")
+    );
+
+    let rejected = outcome
+        .report
+        .questions
+        .iter()
+        .find(|question| question.comment_verdict == Some(reviewer::CommentVerdict::Reject))
+        .expect("rejected comment question present");
+    assert!(
+        rejected.problem.contains("Rename this."),
+        "{}",
+        rejected.problem
+    );
+    assert_eq!(
+        rejected.comment_url.as_deref(),
+        Some("https://github.com/owner/repo/pull/42#discussion_r102")
+    );
+}
+
+#[test]
+fn reply_missing_required_fields_is_repairable_not_fatal() {
+    // A reply whose item omits `problem` must reach validation (and the
+    // repair round), not fail deserialization.
+    let broken = ok(
+        r#"{"agent":"comment-evaluation","findings":[{"title":"t","severity":"high","confidence":"high","file":"src/example.c","line":1,"category":"caused-by-patch","verdict":"accept","comment_id":101,"rationale":"r","impact":"i","evidence":"return left - right;"}]}"#,
+    );
+    let fixed = comment_reply(&[
+        comment_item(101, "accept", "caused-by-patch", "high", "", 1),
+        comment_item(
+            102,
+            "reject",
+            "question",
+            "high",
+            "The rename is cosmetic and already applied in this patch.",
+            2,
+        ),
+    ]);
+    let (clients, logs) = clients_for(
+        &[
+            ("comment-evaluation", vec![broken, fixed]),
+            ("correctness", vec![ok(&empty_json())]),
+        ],
+        vec![synth_empty()],
+    );
+    let outcome =
+        run_review_with_clients(&request_with_comments(), clients, None).expect("review runs");
+    assert_eq!(logs.get("comment-evaluation").unwrap().request_count(), 2);
+    assert_eq!(outcome.report.questions.len(), 1);
+
+    // A comment item that omits `problem`/`impact` is completed from the
+    // comment, so one round suffices — no repair, no failure.
+    let terse = ok(&format!(
+        r#"{{"agent":"comment-evaluation","findings":[{},{}]}}"#,
+        r#"{"title":"Comment 101","severity":"high","confidence":"high","file":"src/example.c","line":1,"category":"caused-by-patch","verdict":"accept","comment_id":101,"rationale":"The operator is wrong.","evidence":"return left - right;"}"#,
+        r#"{"title":"Comment 102","severity":"high","confidence":"high","file":"src/example.c","line":2,"category":"question","verdict":"reject","comment_id":102,"rationale":"The rename is already applied."}"#,
+    ));
+    let (clients, logs) = clients_for(
+        &[
+            ("comment-evaluation", vec![terse]),
+            ("correctness", vec![ok(&empty_json())]),
+        ],
+        vec![synth_empty()],
+    );
+    let outcome = run_review_with_clients(&request_with_comments(), clients, None)
+        .expect("a terse but complete verdict reply is accepted");
+    assert_eq!(logs.get("comment-evaluation").unwrap().request_count(), 1);
+    assert!(
+        !outcome
+            .report
+            .checks_not_performed
+            .iter()
+            .any(|check| check.contains("comment-evaluation")),
+        "{:?}",
+        outcome.report.checks_not_performed
+    );
+}
+
+#[test]
+fn null_fields_in_comment_reply_do_not_kill_the_review() {
+    // The shape from the field report: an `accept` with explicit nulls
+    // in the optional text fields. This used to fail deserialization and
+    // abort the whole review.
+    let reply = ok(
+        r#"{"agent":"comment-evaluation","findings":[{"title":"Comment 101","severity":"high","confidence":"high","file":"src/example.c","line":1,"category":"caused-by-patch","verdict":"accept","comment_id":101,"rationale":null,"problem":null,"impact":null,"evidence":null,"recommendation":null,"reproducer":null},{"title":"Comment 102","severity":"high","confidence":"high","file":"src/example.c","line":2,"category":"question","verdict":"reject","comment_id":102,"rationale":"The rename is cosmetic and already applied in this patch.","problem":null,"impact":null,"evidence":null,"recommendation":null,"reproducer":null}]}"#,
+    );
+    let (clients, logs) = clients_for(
+        &[
+            ("comment-evaluation", vec![reply]),
+            ("correctness", vec![ok(&empty_json())]),
+        ],
+        vec![synth_empty()],
+    );
+    let outcome = run_review_with_clients(&request_with_comments(), clients, None)
+        .expect("null text fields must not fail the agent");
+    assert_eq!(logs.get("comment-evaluation").unwrap().request_count(), 1);
+
+    // Both comments get a verdict item; the accepted one is unverified
+    // (its evidence was null and filled from the comment), so it ships
+    // as a question keeping its verdict and link.
+    let all: Vec<_> = outcome
+        .report
+        .findings
+        .iter()
+        .map(|finding| (finding.comment_verdict, finding.comment_url.clone()))
+        .chain(
+            outcome
+                .report
+                .questions
+                .iter()
+                .map(|question| (question.comment_verdict, question.comment_url.clone())),
+        )
+        .collect();
+    assert!(all.contains(&(
+        Some(reviewer::CommentVerdict::Accept),
+        Some("https://github.com/owner/repo/pull/42#discussion_r101".to_owned())
+    )));
+    assert!(all.contains(&(
+        Some(reviewer::CommentVerdict::Reject),
+        Some("https://github.com/owner/repo/pull/42#discussion_r102".to_owned())
+    )));
+}
+
+#[test]
+fn addressed_verdict_ships_as_question_not_reject() {
+    // A comment the patch already fixed gets `addressed`, never
+    // `reject`: the comment was right and the code now reflects it.
+    let (clients, _logs) = clients_for(
+        &[
+            (
+                "comment-evaluation",
+                vec![comment_reply(&[
+                    comment_item(
+                        101,
+                        "addressed",
+                        "question",
+                        "high",
+                        "The diff replaces the difference with a sum, so the comment is resolved.",
+                        1,
+                    ),
+                    comment_item(
+                        102,
+                        "reject",
+                        "question",
+                        "high",
+                        "The rename is cosmetic and already applied in this patch.",
+                        2,
+                    ),
+                ])],
+            ),
+            ("correctness", vec![ok(&empty_json())]),
+        ],
+        vec![synth_empty()],
+    );
+    let outcome =
+        run_review_with_clients(&request_with_comments(), clients, None).expect("review runs");
+    assert!(outcome.report.findings.is_empty());
+
+    let addressed = outcome
+        .report
+        .questions
+        .iter()
+        .find(|question| question.comment_verdict == Some(reviewer::CommentVerdict::Addressed))
+        .expect("addressed comment present");
+    assert_eq!(
+        addressed.comment_url.as_deref(),
+        Some("https://github.com/owner/repo/pull/42#discussion_r101")
+    );
+    assert_eq!(
+        addressed.confidence,
+        reviewer::Confidence::High,
+        "addressed is not a low-confidence rejection"
+    );
+    assert!(addressed.title.starts_with("[comment] "));
+
+    // The two verdicts are distinct items, not merged by dedup.
+    assert!(
+        outcome
+            .report
+            .questions
+            .iter()
+            .any(|question| { question.comment_verdict == Some(reviewer::CommentVerdict::Reject) })
+    );
+
+    let markdown = outcome.report.render_markdown();
+    assert!(markdown.contains("  - Verdict: addressed"), "{markdown}");
+    assert!(markdown.contains("  - Verdict: reject"), "{markdown}");
+}
+
+#[test]
+fn addressed_verdict_requires_a_rationale_naming_the_fix() {
+    let bare = comment_reply(&[
+        comment_item(101, "addressed", "question", "high", "", 1),
+        comment_item(
+            102,
+            "reject",
+            "question",
+            "high",
+            "The rename is cosmetic and already applied in this patch.",
+            2,
+        ),
+    ]);
+    let fixed = comment_reply(&[
+        comment_item(
+            101,
+            "addressed",
+            "question",
+            "high",
+            "The diff replaces the difference with a sum, so the comment is resolved.",
+            1,
+        ),
+        comment_item(
+            102,
+            "reject",
+            "question",
+            "high",
+            "The rename is cosmetic and already applied in this patch.",
+            2,
+        ),
+    ]);
+    let (clients, logs) = clients_for(
+        &[
+            ("comment-evaluation", vec![bare, fixed]),
+            ("correctness", vec![ok(&empty_json())]),
+        ],
+        vec![synth_empty()],
+    );
+    let outcome =
+        run_review_with_clients(&request_with_comments(), clients, None).expect("review runs");
+    assert_eq!(logs.get("comment-evaluation").unwrap().request_count(), 2);
+    let repair = logs.get("comment-evaluation").unwrap().request(1)["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "user")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        repair.contains("rationale is mandatory for verdict addressed"),
+        "{repair}"
+    );
+    assert!(
+        repair.contains("state where in this patch the comment was addressed"),
+        "{repair}"
+    );
+    assert!(
+        outcome.report.questions.iter().any(|question| {
+            question.comment_verdict == Some(reviewer::CommentVerdict::Addressed)
+        })
+    );
 }
